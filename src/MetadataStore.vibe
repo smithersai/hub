@@ -146,7 +146,7 @@ export const MetadataStoreMemory = Layer.effect(MetadataStore) {
   }
 }
 
-export function MetadataStoreSqlite(filePath: string) {
+export function MetadataStoreSqlite(filePath: string): Layer.Layer<MetadataStore, HubStorageError> {
   return Layer.effect(MetadataStore) {
     const handle = try(
       (p) => openHubSqlite(p),
@@ -198,7 +198,7 @@ export function MetadataStoreSqlite(filePath: string) {
   }
 }
 
-export function MetadataStoreSql(executor: SqlExecutor) {
+export function MetadataStoreSql(executor: SqlExecutor): Layer.Layer<MetadataStore> {
   return Layer.succeed(MetadataStore, {
     get(namespace, key) {
       return try(

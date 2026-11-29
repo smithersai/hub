@@ -1,0 +1,6 @@
+name = "hub_formal"
+version = "0.1.0"
+defaultTargets = ["HubFormal"]
+
+[[lean_lib]]
+name = "HubFormal"

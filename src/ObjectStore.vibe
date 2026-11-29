@@ -36,7 +36,7 @@ function verifyIntegrity(expectedHex: string, bytes: Uint8Array): Uint8Array!Hub
   return bytes
 }
 
-export function ObjectStoreMemory(maxBytes = DEFAULT_MAX_BLOB_BYTES) {
+export function ObjectStoreMemory(maxBytes = DEFAULT_MAX_BLOB_BYTES): Layer.Layer<ObjectStore> {
   return Layer.effect(ObjectStore) {
     const map = sync(() => new Map<string, Uint8Array>())
     return {
@@ -97,7 +97,7 @@ export function ObjectStoreMemory(maxBytes = DEFAULT_MAX_BLOB_BYTES) {
   }
 }
 
-export function ObjectStoreDisk(directory: string, maxBytes = DEFAULT_MAX_BLOB_BYTES) {
+export function ObjectStoreDisk(directory: string, maxBytes = DEFAULT_MAX_BLOB_BYTES): Layer.Layer<ObjectStore> {
   return Layer.succeed(ObjectStore, {
     put(bytes, expectedSha256) {
       if (bytes.byteLength > maxBytes) {
@@ -163,7 +163,7 @@ export function ObjectStoreDisk(directory: string, maxBytes = DEFAULT_MAX_BLOB_B
   })
 }
 
-export function ObjectStoreR2(bucket: R2BucketBinding, prefix = "blobs/", maxBytes = DEFAULT_MAX_BLOB_BYTES) {
+export function ObjectStoreR2(bucket: R2BucketBinding, prefix = "blobs/", maxBytes = DEFAULT_MAX_BLOB_BYTES): Layer.Layer<ObjectStore> {
   return Layer.succeed(ObjectStore, {
     put(bytes, expectedSha256) {
       if (bytes.byteLength > maxBytes) {

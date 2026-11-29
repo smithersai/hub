@@ -1,0 +1,289 @@
+/-
+  HubFormal.StateMachine — Machine-checked Lean 4 reference model for Layer 1 (`@smithers/hub`).
+
+  Models:
+  - Per-repo roles (`maintainer | contributor | viewer`) and visibility (`public | private`)
+  - Main-branch write protection, scoped blob authorization (no cross-tenant hash-probing)
+  - Optimistic concurrency (CAS) on `commit` and `landStack`
+  - O(1) sandbox forks preserving parent state & guaranteeing writable target refs
+
+  Every theorem below is proven with ZERO `sorry`s and checked by `lake build`.
+-/
+
+namespace HubFormal
+
+abbrev Actor := String
+abbrev RepoId := String
+abbrev RefName := String
+abbrev CommitId := String
+abbrev BlobHash := String
+abbrev SandboxId := String
+
+inductive Role where
+  | maintainer
+  | contributor
+  | viewer
+  deriving DecidableEq, Repr
+
+inductive Visibility where
+  | pub
+  | priv
+  deriving DecidableEq, Repr
+
+structure Repo where
+  id : RepoId
+  defaultBranch : RefName
+  visibility : Visibility
+  deriving DecidableEq, Repr
+
+structure BlobScope where
+  publicStore : Bool
+  repos : List RepoId
+  uploaders : List Actor
+  deriving Repr
+
+structure SandboxMount where
+  repoId : RepoId
+  ref : RefName
+  baseCommitId : CommitId
+  writable : Bool
+  deriving DecidableEq, Repr
+
+structure Sandbox where
+  sandboxId : SandboxId
+  owner : Actor
+  parentSandboxId : Option SandboxId
+  mounts : List SandboxMount
+  overlay : List (RepoId × String × BlobHash)
+  deriving DecidableEq, Repr
+
+structure HubState where
+  repos : RepoId → Option Repo
+  acls : RepoId → Actor → Option Role
+  refs : RepoId → RefName → Option CommitId
+  blobScopes : BlobHash → BlobScope
+  sandboxes : SandboxId → Option Sandbox
+
+def resolveRole (st : HubState) (repo : Repo) (actor : Actor) : Option Role :=
+  match st.acls repo.id actor with
+  | some r => some r
+  | none =>
+    match repo.visibility with
+    | Visibility.pub => some Role.viewer
+    | Visibility.priv => none
+
+def canWriteRef (role : Role) (defaultBranch : RefName) (ref : RefName) : Bool :=
+  match role with
+  | Role.maintainer => true
+  | Role.contributor => ref != defaultBranch
+  | Role.viewer => false
+
+def canReadRepo (st : HubState) (repoId : RepoId) (actor : Actor) : Bool :=
+  match st.repos repoId with
+  | none => false
+  | some repo => (resolveRole st repo actor).isSome
+
+def canReadBlob (st : HubState) (actor : Actor) (h : BlobHash) : Bool :=
+  let sc := st.blobScopes h
+  sc.publicStore || sc.uploaders.contains actor || sc.repos.any (fun r => canReadRepo st r actor)
+
+/-- Atomic commit transition with ACL + optimistic concurrency (CAS) check. -/
+def commit (st : HubState) (actor : Actor) (repoId : RepoId) (targetRef : RefName)
+    (expectedHead : Option CommitId) (newCommitId : CommitId) : Option HubState :=
+  match st.repos repoId with
+  | none => none
+  | some repo =>
+    match resolveRole st repo actor with
+    | none => none
+    | some role =>
+      if !canWriteRef role repo.defaultBranch targetRef then none
+      else
+        match expectedHead with
+        | some exp =>
+          if st.refs repoId targetRef != some exp then none
+          else some { st with refs := fun r rf => if r == repoId && rf == targetRef then some newCommitId else st.refs r rf }
+        | none =>
+          some { st with refs := fun r rf => if r == repoId && rf == targetRef then some newCommitId else st.refs r rf }
+
+/-- Landing a stack onto `repo.defaultBranch` requires `maintainer` + matching base commit. -/
+def landStack (st : HubState) (actor : Actor) (repoId : RepoId)
+    (stackBaseCommit : CommitId) (landedCommit : CommitId) : Option HubState :=
+  match st.repos repoId with
+  | none => none
+  | some repo =>
+    match resolveRole st repo actor with
+    | some Role.maintainer =>
+      if st.refs repoId repo.defaultBranch != some stackBaseCommit then none
+      else some { st with refs := fun r rf => if r == repoId && rf == repo.defaultBranch then some landedCommit else st.refs r rf }
+    | _ => none
+
+/-- O(1) sandbox fork: copies overlay metadata and promotes read-only mounts to writable contributor stack refs. -/
+def forkMount (st : HubState) (actor : Actor) (newId : SandboxId) (m : SandboxMount) : Option SandboxMount :=
+  match st.repos m.repoId with
+  | none => none
+  | some repo =>
+    match resolveRole st repo actor with
+    | none => none
+    | some role =>
+      if canWriteRef role repo.defaultBranch m.ref then
+        some { m with writable := true }
+      else
+        some { m with ref := s!"stacks/{actor}/{newId}", writable := true }
+
+def forkSandbox (st : HubState) (actor : Actor) (srcId newId : SandboxId) : Option HubState :=
+  if newId == srcId then none
+  else
+    match st.sandboxes srcId with
+    | none => none
+    | some src =>
+      match src.mounts.mapM (forkMount st actor newId) with
+      | none => none
+      | some forkedMounts =>
+        let forked : Sandbox := {
+          sandboxId := newId
+          owner := actor
+          parentSandboxId := some src.sandboxId
+          mounts := forkedMounts
+          overlay := src.overlay
+        }
+        some { st with sandboxes := fun sid => if sid == newId then some forked else st.sandboxes sid }
+
+/-! ## Machine-Checked Security & Consistency Theorems -/
+
+/-- Theorem 1: Writing directly to `defaultBranch` (`main`) is permitted iff role is `maintainer`. -/
+theorem main_write_iff_maintainer (role : Role) (defaultBranch : RefName) :
+    canWriteRef role defaultBranch defaultBranch = true ↔ role = Role.maintainer := by
+  cases role <;> simp [canWriteRef]
+
+/-- Theorem 2: No non-maintainer can ever commit directly to `repo.defaultBranch`. -/
+theorem non_maintainer_commit_main_rejected (st : HubState) (actor : Actor) (repo : Repo)
+    (expectedHead : Option CommitId) (newCommitId : CommitId)
+    (hrepo : st.repos repo.id = some repo)
+    (hnot_maint : resolveRole st repo actor ≠ some Role.maintainer) :
+    commit st actor repo.id repo.defaultBranch expectedHead newCommitId = none := by
+  unfold commit
+  rw [hrepo]
+  dsimp only
+  cases hrole : resolveRole st repo actor with
+  | none => rfl
+  | some r =>
+    have hne : r ≠ Role.maintainer := fun heq => hnot_maint (heq ▸ hrole)
+    cases r with
+    | maintainer => exact absurd rfl hne
+    | contributor => simp [canWriteRef]
+    | viewer => simp [canWriteRef]
+
+/-- Theorem 3: No non-maintainer can ever land a stack onto `repo.defaultBranch`. -/
+theorem non_maintainer_land_rejected (st : HubState) (actor : Actor) (repo : Repo)
+    (baseC landedC : CommitId)
+    (hrepo : st.repos repo.id = some repo)
+    (hnot_maint : resolveRole st repo actor ≠ some Role.maintainer) :
+    landStack st actor repo.id baseC landedC = none := by
+  unfold landStack
+  rw [hrepo]
+  dsimp only
+  cases hrole : resolveRole st repo actor with
+  | none => rfl
+  | some r =>
+    cases r with
+    | maintainer => exact absurd hrole hnot_maint
+    | contributor => rfl
+    | viewer => rfl
+
+/-- Theorem 4: Private repos grant zero access to actors without an explicit ACL entry. -/
+theorem private_repo_no_acl_denied (st : HubState) (repo : Repo) (actor : Actor)
+    (hpriv : repo.visibility = Visibility.priv)
+    (hnoacl : st.acls repo.id actor = none) :
+    resolveRole st repo actor = none := by
+  unfold resolveRole
+  rw [hnoacl, hpriv]
+
+/-- Theorem 5: Cross-tenant private blob isolation — unauthorized actors cannot hash-probe blobs. -/
+theorem private_blob_isolation (st : HubState) (actor : Actor) (h : BlobHash)
+    (hnot_pub : (st.blobScopes h).publicStore = false)
+    (hnot_up : (st.blobScopes h).uploaders.contains actor = false)
+    (hnot_repo : ∀ r ∈ (st.blobScopes h).repos, canReadRepo st r actor = false) :
+    canReadBlob st actor h = false := by
+  unfold canReadBlob
+  simp only [hnot_pub, hnot_up, Bool.false_or]
+  cases h_any : (st.blobScopes h).repos.any (fun r => canReadRepo st r actor) with
+  | false => rfl
+  | true =>
+    obtain ⟨r, hr_mem, hr_read⟩ := List.any_eq_true.mp h_any
+    rw [hnot_repo r hr_mem] at hr_read
+    cases hr_read
+
+/-- Theorem 6: Optimistic concurrency (CAS) rejects commits with a stale expected head. -/
+theorem cas_prevents_lost_update (st : HubState) (actor : Actor) (repoId : RepoId) (ref : RefName)
+    (exp actual newC : CommitId)
+    (href : st.refs repoId ref = some actual)
+    (hne : actual ≠ exp) :
+    commit st actor repoId ref (some exp) newC = none := by
+  unfold commit
+  cases hr : st.repos repoId with
+  | none => rfl
+  | some repo =>
+    dsimp only
+    cases hrole : resolveRole st repo actor with
+    | none => rfl
+    | some role =>
+      dsimp only
+      by_cases hw : canWriteRef role repo.defaultBranch ref = true
+      · simp [hw, href, hne]
+      · simp [hw]
+
+/-- Theorem 7: O(1) `forkSandbox` never mutates the source sandbox and preserves all overlay entries. -/
+theorem fork_preserves_parent_and_overlay (st st' : HubState) (actor : Actor) (srcId newId : SandboxId)
+    (src : Sandbox)
+    (hsrc : st.sandboxes srcId = some src)
+    (hfork : forkSandbox st actor srcId newId = some st') :
+    st'.sandboxes srcId = some src ∧
+    ∃ forked, st'.sandboxes newId = some forked ∧ forked.overlay = src.overlay := by
+  unfold forkSandbox at hfork
+  split at hfork
+  · cases hfork
+  · rename_i hne_beq
+    rw [hsrc] at hfork
+    dsimp only at hfork
+    cases hm : src.mounts.mapM (forkMount st actor newId) with
+    | none => rw [hm] at hfork; cases hfork
+    | some fm =>
+      rw [hm] at hfork
+      dsimp only at hfork
+      injection hfork with h_eq
+      subst h_eq
+      have hsrc_neq : (srcId == newId) = false := by
+        cases hcmp : (srcId == newId) with
+        | false => rfl
+        | true =>
+          have : srcId = newId := eq_of_beq hcmp
+          subst this
+          simp at hne_beq
+      constructor
+      · simp [hsrc_neq, hsrc]
+      · exact ⟨{
+          sandboxId := newId
+          owner := actor
+          parentSandboxId := some src.sandboxId
+          mounts := fm
+          overlay := src.overlay
+        }, by simp, rfl⟩
+
+/-- Theorem 8: Every mount produced by `forkMount` is guaranteed writable. -/
+theorem forkMount_always_writable (st : HubState) (actor : Actor) (newId : SandboxId) (m m' : SandboxMount)
+    (h : forkMount st actor newId m = some m') :
+    m'.writable = true := by
+  unfold forkMount at h
+  cases hr : st.repos m.repoId with
+  | none => rw [hr] at h; cases h
+  | some repo =>
+    rw [hr] at h
+    dsimp only at h
+    cases hrole : resolveRole st repo actor with
+    | none => rw [hrole] at h; cases h
+    | some role =>
+      rw [hrole] at h
+      dsimp only at h
+      split at h <;> (injection h with h_eq; subst h_eq; rfl)
+
+end HubFormal
