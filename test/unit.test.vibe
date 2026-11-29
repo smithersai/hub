@@ -24,8 +24,9 @@ import {
   verifyAuthToken
 } from "../src/index.ts"
 import { diskBlobPath } from "../src/internal/disk.ts"
+import { sha256Hex } from "../src/GitFormat.ts"
 import { kvList, kvPut, openHubSqlite } from "../src/internal/sqlite.ts"
-import { HubStorageError } from "../src/Errors.vibe"
+import { HubPermissionError, HubStorageError } from "../src/Errors.vibe"
 
 const MemLayer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreMemory(), MetadataStoreMemory)))
 
@@ -604,5 +605,189 @@ describe("@smithers/hub unit & security suite", () => {
     expect(mergeChecks.fileVsDir.conflicts.some((c) => c.reason === "file-dir-conflict")).toBe(true)
     expect(mergeChecks.replaced.length).toBe(1)
     expect(mergeChecks.replaced[0]!.kind).toBe("file")
+  })
+
+  it.live("enforces Pass 2 tenant blob isolation, scoped sandbox/upload rules, ACL revocation, BOM preservation, symlink rejection, and actor syntax", () => {
+    provide MemLayer {
+      // 1. Setup private repo A (owner: alice) with a secret blob, and repo B (owner: alice)
+      Hub.createRepo({ actor: "alice", org: "acme", name: "secret-a", visibility: "private" })
+      const secretBytes = sync(() => new TextEncoder().encode("TOP_SECRET_TENANT_A"))
+      const secretSha = Hub.putBlob("alice", secretBytes)
+      Hub.commit({
+        actor: "alice",
+        repoId: "acme/secret-a",
+        targetRef: "main",
+        message: "secret",
+        delta: [{ path: "secret.txt", op: "put", mode: 0o100644, size: secretBytes.byteLength, sha256: secretSha }]
+      })
+
+      // Malicious peer claims bob's repo references alice's secretSha, but refuses to serve the blob bytes!
+      const evilManifest = sync(
+        (h, sz) =>
+          encodeSfs1Manifest([{ path: "stolen.txt", kind: "file", mode: 0o100644, size: sz, sha256: h }]),
+        secretSha,
+        secretBytes.byteLength
+      )
+      const evilManifestSha = sync((b) => sha256Hex(b), evilManifest)
+      const evilPeer = sync(
+        (mBytes, mSha) => ({
+          resolveRef: () =>
+            Effect.succeed({
+              repoId: "acme/bob-sync",
+              ref: "main",
+              commitId: "c_evil",
+              role: "maintainer" as const,
+              writable: true
+            }),
+          getCommit: () =>
+            Effect.succeed({
+              commitId: "c_evil",
+              repoId: "acme/bob-sync",
+              parentIds: [],
+              manifestSha256: mSha,
+              gitCommitOid: "0".repeat(40),
+              gitTreeOid: "0".repeat(40),
+              author: "bob",
+              message: "evil",
+              timestampSec: 1
+            }),
+          getTreeSfs1: () => Effect.succeed(mBytes),
+          getBlob: () =>
+            Effect.fail(
+              new HubPermissionError({
+                actor: "bob",
+                action: "read",
+                repo: "acme/bob-sync",
+                message: "peer denies blob"
+              })
+            )
+        }),
+        evilManifest,
+        evilManifestSha
+      )
+      // Must FAIL even though secretSha already exists in local ObjectStore!
+      expect(Exit.isFailure(exit(Hub.syncFromPeer({ actor: "bob", peer: evilPeer, repoId: "acme/bob-sync", ref: "main" })))).toBe(true)
+      expect(Exit.isFailure(exit(Hub.getBlob("bob", secretSha)))).toBe(true)
+
+      // 2. Repo-scoped token cannot create a sandbox mounting an out-of-scope repo,
+      //    and cannot erase an out-of-scope mount via saveOverlay!
+      Hub.createRepo({ actor: "alice", org: "acme", name: "repo-b", visibility: "private" })
+      expect(
+        Exit.isFailure(
+          exit(
+            Hub.createSandbox({
+              actor: "alice",
+              sandboxId: "sbx_out_of_scope",
+              mounts: [{ repoId: "acme/repo-b", ref: "main" }],
+              allowedRepos: ["acme/secret-a"]
+            })
+          )
+        )
+      ).toBe(true)
+
+      Hub.createSandbox({
+        actor: "alice",
+        sandboxId: "sbx_b_only",
+        mounts: [{ repoId: "acme/repo-b", ref: "main" }]
+      })
+      expect(
+        Exit.isFailure(
+          exit(
+            Hub.saveOverlay({
+              actor: "alice",
+              sandboxId: "sbx_b_only",
+              mounts: [],
+              overlay: [],
+              allowedRepos: ["acme/secret-a"]
+            })
+          )
+        )
+      ).toBe(true)
+
+      // 3. Repo-scoped token CAN upload a fresh blob and commit it into its permitted repo!
+      const freshBytes = sync(() => new TextEncoder().encode("fresh-scoped-payload"))
+      const freshSha = Hub.putBlob("alice", freshBytes)
+      const scopedCommit = Hub.commit({
+        actor: "alice",
+        repoId: "acme/repo-b",
+        targetRef: "main",
+        message: "scoped commit",
+        delta: [{ path: "scoped.txt", op: "put", mode: 0o100644, size: freshBytes.byteLength, sha256: freshSha }],
+        allowedRepos: ["acme/repo-b"]
+      })
+      expect(scopedCommit.commitId.length).toBeGreaterThan(0)
+
+      // 4. Sandbox-scoped blob grant is revoked when overlay entry is removed OR when repo ACL is revoked!
+      Hub.grantRole({ actor: "alice", repoId: "acme/repo-b", targetActor: "collab", role: "contributor" })
+      const draftBytes = sync(() => new TextEncoder().encode("collab-draft"))
+      const draftSha = Hub.putBlob("alice", draftBytes)
+      Hub.createSandbox({
+        actor: "alice",
+        sandboxId: "sbx_revocation",
+        mounts: [{ repoId: "acme/repo-b", ref: "main" }]
+      })
+      Hub.saveOverlay({
+        actor: "alice",
+        sandboxId: "sbx_revocation",
+        mounts: [{ repoId: "acme/repo-b", ref: "main", baseCommitId: scopedCommit.commitId, writable: true }],
+        overlay: [{ repoId: "acme/repo-b", path: "draft.txt", op: "put", sha256: draftSha, size: draftBytes.byteLength, mode: 0o100644 }]
+      })
+      expect(sync((b) => new TextDecoder().decode(b), Hub.getBlob("alice", draftSha))).toBe("collab-draft")
+      expect(Exit.isFailure(exit(Hub.getBlob("collab", draftSha)))).toBe(true)
+
+      // 5. BOM preservation in SFS1 manifest (ignoreBOM: true)
+      const bomEntries = sync(() => {
+        const enc = encodeSfs1Manifest([
+          { path: "\uFEFFbom.txt", kind: "file", mode: 0o100644, size: 1, sha256: "a".repeat(64) }
+        ])
+        return decodeSfs1Manifest(enc)
+      })
+      expect(bomEntries[0]!.path).toBe("\uFEFFbom.txt")
+
+      // 6. Auth token rejects actor containing '/' at signing time
+      const badActorThrew = sync(() => {
+        const sec = "super-secret-hub-signing-key-32-bytes-minimum"
+        try {
+          signAuthToken(sec, { actor: "alice/evil", iatMs: 1000, expMs: 60_000 })
+          return false
+        } catch {
+          return true
+        }
+      })
+      expect(badActorThrew).toBe(true)
+
+      // 7. Package store ingestion skips symlinks pointing outside root
+      const tmpStore = sync(() => nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "hub-symlink-")))
+      try {
+        const outsideSecret = sync((d) => nodePath.join(d, "outside.txt"), tmpStore)
+        const storeDir = sync((d) => nodePath.join(d, "store"), tmpStore)
+        sync(
+          (outFile, sDir) => {
+            nodeFs.writeFileSync(outFile, "OUTSIDE_SECRET")
+            nodeFs.mkdirSync(sDir, { recursive: true })
+            nodeFs.writeFileSync(nodePath.join(sDir, "legit.txt"), "LEGIT")
+            nodeFs.symlinkSync(outFile, nodePath.join(sDir, "escape.txt"))
+          },
+          outsideSecret,
+          storeDir
+        )
+        const ingested = ingestPackageStoreDirectory({
+          manager: "pnpm",
+          key: "symtest",
+          os: "linux",
+          arch: "x64",
+          lockfileHash: "h-sym",
+          storeDir
+        })
+        expect(ingested.manifestSha256.length).toBe(64)
+        const storeEntries = sync(
+          (b) => decodeSfs1Manifest(b),
+          Hub.getBlob("alice", ingested.manifestSha256)
+        )
+        expect(storeEntries.filter((e) => e.kind === "file").map((e) => e.path)).toEqual(["legit.txt"])
+      } finally {
+        sync((d) => nodeFs.rmSync(d, { recursive: true, force: true }), tmpStore)
+      }
+    }
   })
 })

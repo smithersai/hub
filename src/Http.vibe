@@ -27,7 +27,57 @@ export interface HubHttpOptions {
   maxBodyBytes?: number
 }
 
-const DEFAULT_MAX_HTTP_BODY_BYTES = 32 * 1024 * 1024
+const DEFAULT_MAX_HTTP_BODY_BYTES = 128 * 1024 * 1024
+
+function readBoundedBodyBytes(request: Request, maxBytes: number, operation: string): Uint8Array!HubStorageError {
+  return try(
+    async (req, max) => {
+      const cl = req.headers.get("content-length")
+      if (cl !== null) {
+        const parsed = Number.parseInt(cl, 10)
+        if (Number.isFinite(parsed) && parsed > max) {
+          throw new Error(`PAYLOAD_TOO_LARGE:${parsed}:${max}`)
+        }
+      }
+      if (!req.body) {
+        const buf = new Uint8Array(await req.arrayBuffer())
+        if (buf.byteLength > max) {
+          throw new Error(`PAYLOAD_TOO_LARGE:${buf.byteLength}:${max}`)
+        }
+        return buf
+      }
+      const reader = req.body.getReader()
+      const chunks: Array<Uint8Array> = []
+      let total = 0
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value) {
+            total += value.byteLength
+            if (total > max) {
+              await reader.cancel()
+              throw new Error(`PAYLOAD_TOO_LARGE:${total}:${max}`)
+            }
+            chunks.push(value)
+          }
+        }
+      } finally {
+        reader.releaseLock()
+      }
+      const out = new Uint8Array(total)
+      let off = 0
+      for (const chunk of chunks) {
+        out.set(chunk, off)
+        off += chunk.byteLength
+      }
+      return out
+    },
+    (cause) => new HubStorageError({ operation, message: String(cause), cause }),
+    request,
+    maxBytes
+  )
+}
 
 interface AuthenticatedPrincipal {
   actor: string
@@ -41,6 +91,7 @@ function errorToStatus(e: HubError): number {
     when HubAuthError: 401
     when HubConflictError: 409
     when HubCorruptionError: 500
+    when HubStorageError: e.message.includes("PAYLOAD_TOO_LARGE:") ? 413 : 400
     default: 400
   }
 }
@@ -116,6 +167,16 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
   }, request)
 
   const { method, segments } = parsed
+  const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_HTTP_BODY_BYTES
+
+  // Early Content-Length guard for all adapters (Node + Cloudflare Worker)
+  const contentLengthHeader = sync((req) => req.headers.get("content-length"), request)
+  if (contentLengthHeader !== null) {
+    const declaredLen = sync((cl) => Number.parseInt(cl, 10), contentLengthHeader)
+    if (Number.isFinite(declaredLen) && declaredLen > maxBodyBytes) {
+      return sync(() => Response.json({ error: "payload too large" }, { status: 413 }))
+    }
+  }
 
   // Health check is public (no secrets or user data)
   if (method === "GET" && segments[0] === "v1" && segments[1] === "health") {
@@ -328,11 +389,7 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
     // PUT /v1/blobs/:sha256
     if (method === "PUT" && segments[0] === "v1" && segments[1] === "blobs" && segments.length === 3) {
       const sha256 = segments[2]!
-      const bytes = try(
-        async (req) => new Uint8Array(await req.arrayBuffer()),
-        (cause) => new HubStorageError({ operation: "http.putBlob.body", message: String(cause), cause }),
-        request
-      )
+      const bytes = readBoundedBodyBytes(request, maxBodyBytes, "http.putBlob.body")
       const stored = Hub.putBlob(actor, bytes, sha256 === "auto" ? undefined : sha256)
       return sync((h, sz) => Response.json({ sha256: h, size: sz }, { status: 201 }), stored, bytes.byteLength)
     }
@@ -354,7 +411,8 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
       const sbx = Hub.createSandbox({
         actor,
         ...(body.sandboxId !== undefined ? { sandboxId: body.sandboxId } : {}),
-        ...(body.mounts !== undefined ? { mounts: body.mounts } : {})
+        ...(body.mounts !== undefined ? { mounts: body.mounts } : {}),
+        ...(allowedRepos !== undefined ? { allowedRepos } : {})
       })
       return sync((s) => Response.json(s, { status: 201 }), sbx)
     }

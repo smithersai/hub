@@ -148,6 +148,7 @@ export service Hub {
     sandboxId?: string
     mounts?: ReadonlyArray<{ repoId: string; ref?: string }>
     allowedActors?: ReadonlyArray<string>
+    allowedRepos?: ReadonlyArray<string>
   }): SandboxRecord!HubError
 
   getSandbox(actor: string, sandboxId: string, allowedRepos?: ReadonlyArray<string>): SandboxRecord!HubError
@@ -273,10 +274,11 @@ function computeSnapshotCommitId(params: {
   manifestSha256: string
   parentIds: ReadonlyArray<string>
   author: string
+  email: string
   timestampSec: number
   message: string
 }): string {
-  const payload = `sfs-commit-v1\0${params.repoId}\0${params.manifestSha256}\0${params.parentIds.join(",")}\0${params.author}\0${params.timestampSec}\0${params.message}`
+  const payload = `sfs-commit-v1\0${params.repoId}\0${params.manifestSha256}\0${params.parentIds.join(",")}\0${params.author}\0${params.email}\0${params.timestampSec}\0${params.message}`
   return sha256Hex(new TextEncoder().encode(payload)).slice(0, 40)
 }
 
@@ -404,8 +406,18 @@ export const HubLive = Layer.effect(Hub) {
     const raw = meta.get(NS_BLOB_SCOPE, sha256)
     const scope = sync((r, parseFn) => parseFn(r), raw, parseBlobScope)
     if (scope.publicStore) return
-    // When token is repo-scoped, only grant access via a repo permitted by that token (or public store)
-    if (allowedRepos === undefined && sync((u, a) => u.includes(a), scope.uploaders, actor)) return
+    // Allow uploader to read/publish their own freshly uploaded blobs even under a repo-scoped token,
+    // unless the blob already belongs exclusively to out-of-scope repos!
+    const isUploader = sync((u, a) => u.includes(a), scope.uploaders, actor)
+    if (isUploader) {
+      if (allowedRepos === undefined) return
+      const allowedFreshOrInScope = sync(
+        (repos, allowed) => repos.length === 0 || repos.some((r) => allowed.includes(r)),
+        scope.repos,
+        allowedRepos
+      )
+      if (allowedFreshOrInScope) return
+    }
     for (const repoId of scope.repos) {
       if (allowedRepos !== undefined && !sync((list, id) => list.includes(id), allowedRepos, repoId)) {
         continue
@@ -416,13 +428,29 @@ export const HubLive = Layer.effect(Hub) {
       const role = resolveActorRole(actor, repo)
       if (role !== undefined) return
     }
-    if (allowedRepos === undefined) {
-      for (const sbxId of scope.sandboxes) {
-        const sbxRaw = meta.get(NS_SANDBOX, sbxId)
-        if (sbxRaw === undefined) continue
-        const sbx = sync((r) => JSON.parse(r) as SandboxRecord, sbxRaw)
-        if (canAccessSandbox(actor, sbx)) return
+    // Sandbox-scoped reads require: (1) sandbox access, (2) blob is STILL active in sbx.overlay,
+    // and (3) actor STILL holds read access to that overlay entry's repository (revocation-safe!).
+    for (const sbxId of scope.sandboxes) {
+      const sbxRaw = meta.get(NS_SANDBOX, sbxId)
+      if (sbxRaw === undefined) continue
+      const sbx = sync((r) => JSON.parse(r) as SandboxRecord, sbxRaw)
+      if (!canAccessSandbox(actor, sbx)) continue
+      const refRepoId = sync(
+        (ov, targetSha) => {
+          const hit = ov.find((e) => e.op === "put" && e.sha256 === targetSha)
+          return hit?.repoId
+        },
+        sbx.overlay,
+        sha256
+      )
+      if (refRepoId === undefined) continue
+      if (allowedRepos !== undefined && !sync((list, id) => list.includes(id), allowedRepos, refRepoId)) {
+        continue
       }
+      const rawRepo = meta.get(NS_REPO, refRepoId)
+      if (rawRepo === undefined) continue
+      const repo = sync((r) => JSON.parse(r) as RepoRecord, rawRepo)
+      if (resolveActorRole(actor, repo) !== undefined) return
     }
     // Fail-closed: prevent hash-probing of private blobs by unauthorized actors.
     throw new HubPermissionError({
@@ -573,13 +601,15 @@ export const HubLive = Layer.effect(Hub) {
       params.message
     )
 
+    const authorEmail = params.email ?? `${params.actor}@smithers.sh`
     const commitId = sync(
-      (fn, repoId, mSha, parents, author, ts, msg) =>
+      (fn, repoId, mSha, parents, author, email, ts, msg) =>
         fn({
           repoId,
           manifestSha256: mSha,
           parentIds: parents,
           author,
+          email,
           timestampSec: ts,
           message: msg
         }),
@@ -588,6 +618,7 @@ export const HubLive = Layer.effect(Hub) {
       manifestSha256,
       params.parentIds,
       params.actor,
+      authorEmail,
       timestampSec,
       params.message
     )
@@ -1087,7 +1118,17 @@ export const HubLive = Layer.effect(Hub) {
         const sandboxId = input.sandboxId ?? nextId("sbx")
         validateIdentifier("sandboxId", sandboxId)
         const mounts: Array<SandboxMountRecord> = []
+        const seenRepos = sync(() => new Set<string>())
         for (const req of input.mounts ?? []) {
+          assertRepoInTokenScope(input.actor, req.repoId, input.allowedRepos)
+          const dup = sync((s, id) => {
+            if (s.has(id)) return true
+            s.add(id)
+            return false
+          }, seenRepos, req.repoId)
+          if (dup) {
+            throw new HubInvalidInputError({ field: "mounts", message: `duplicate mount for repo ${req.repoId}` })
+          }
           const repo = loadRepo(req.repoId)
           const ref = req.ref ?? repo.defaultBranch
           const resolved = resolveRefInternal(input.actor, req.repoId, ref)
@@ -1267,14 +1308,27 @@ export const HubLive = Layer.effect(Hub) {
           })
         }
 
-        // Validate every mount and derive `writable` server-side (ignore caller-supplied writable flag!)
+        // Enforce token scope against ALL existing mounts (so a repo-A token cannot erase repo-B's mounts/overlay!)
+        for (const em of existing.mounts) {
+          assertRepoInTokenScope(input.actor, em.repoId, input.allowedRepos)
+        }
+
+        // Validate every proposed mount (unique repoId, valid ref, valid commit, server-derived writable!)
         const rawMounts = input.mounts ?? existing.mounts
         const validatedMounts: Array<SandboxMountRecord> = []
         const mountedRepoSet = sync(() => new Set<string>())
         for (const m of rawMounts) {
+          const dup = sync((s, id) => {
+            if (s.has(id)) return true
+            s.add(id)
+            return false
+          }, mountedRepoSet, m.repoId)
+          if (dup) {
+            throw new HubInvalidInputError({ field: "mounts", message: `duplicate mount for repo ${m.repoId}` })
+          }
           const { repo, role } = requireRead(input.actor, m.repoId, input.allowedRepos)
+          resolveRefInternal(input.actor, m.repoId, m.ref)
           loadCommitRecord(m.repoId, m.baseCommitId)
-          sync((s, id) => s.add(id), mountedRepoSet, m.repoId)
           sync(
             (arr, item) => arr.push(item),
             validatedMounts,
@@ -1287,9 +1341,13 @@ export const HubLive = Layer.effect(Hub) {
           )
         }
 
-        // Validate every overlay entry path, mount membership, and blob provenance BEFORE mutation!
+        // Validate every overlay entry op, path, mount membership, and blob provenance BEFORE mutation!
         const validatedOverlay: Array<OverlayEntryRecord> = []
         for (const entry of input.overlay) {
+          const validOp = entry.op === "put" || entry.op === "mkdir" || entry.op === "symlink" || entry.op === "tombstone"
+          if (!validOp) {
+            throw new HubInvalidInputError({ field: "overlay.op", message: `invalid overlay op` })
+          }
           const isMounted = sync((s, id) => s.has(id), mountedRepoSet, entry.repoId)
           if (!isMounted) {
             throw new HubInvalidInputError({
@@ -1421,6 +1479,14 @@ export const HubLive = Layer.effect(Hub) {
 
     syncFromPeer(input) {
       return withSpan("Hub.syncFromPeer") {
+        // Validate exact canonical `<org>/<name>` repoId on entry
+        const repoParts = sync((id) => id.split("/"), input.repoId)
+        if (repoParts.length !== 2) {
+          throw new HubInvalidInputError({ field: "repoId", message: `invalid repoId: "${input.repoId}"` })
+        }
+        validateIdentifier("org", repoParts[0]!)
+        validateIdentifier("name", repoParts[1]!)
+
         const resolved = input.peer.resolveRef(input.actor, input.repoId, input.ref)
         const remoteCommit = input.peer.getCommit(input.actor, input.repoId, resolved.commitId)
         if (remoteCommit.commitId !== resolved.commitId || remoteCommit.repoId !== input.repoId) {
@@ -1473,15 +1539,18 @@ export const HubLive = Layer.effect(Hub) {
         }
 
         // Fetch and integrity-verify EVERY blob BEFORE publishing metadata!
+        // SECURITY: On a local object-store hit, ONLY skip peer fetch if `actor` ALREADY has local read
+        // authorization for that blob; otherwise MUST fetch + verify bytes from the authenticated peer
+        // so a malicious peer manifest referencing an already-local private digest can NEVER exfiltrate it!
         const fileShas: Array<string> = []
         for (const entry of entries) {
           if (entry.kind !== "file") continue
-          const already = objects.has(entry.sha256)
-          if (!already) {
+          const alreadyLocal = objects.has(entry.sha256)
+          const locallyAuthorized = alreadyLocal && Exit.isSuccess(exit(requireBlobReadAccess(input.actor, entry.sha256)))
+          if (!locallyAuthorized) {
             const bytes = input.peer.getBlob(input.actor, entry.sha256)
             storeBlobWithGitOid(bytes, { expectedSha256: entry.sha256 })
           } else {
-            // Re-verify local integrity rather than trusting `has` blindly
             objects.get(entry.sha256)
           }
           sync((arr, s) => arr.push(s), fileShas, entry.sha256)
@@ -1490,20 +1559,31 @@ export const HubLive = Layer.effect(Hub) {
 
         const nowMs = Clock.currentTimeMillis()
         if (existingRepoRaw === undefined) {
-          const parts = sync((id) => id.split("/"), input.repoId)
-          const org = parts[0] ?? "default"
-          const name = parts[1] ?? input.repoId
           // Default imported repo visibility to PRIVATE (never silently expose private upstream as public!)
           const repoRec: RepoRecord = {
             id: input.repoId,
-            org,
-            name,
+            org: repoParts[0]!,
+            name: repoParts[1]!,
             defaultBranch: "main",
             visibility: input.visibility ?? "private",
             createdAt: nowMs
           }
-          meta.createIfAbsent(NS_REPO, input.repoId, sync((r) => JSON.stringify(r), repoRec))
-          meta.put(NS_ACL, aclKey(input.repoId, input.actor), sync((r) => JSON.stringify({ role: r }), resolved.role))
+          const created = meta.createIfAbsent(NS_REPO, input.repoId, sync((r) => JSON.stringify(r), repoRec))
+          if (created) {
+            meta.put(NS_ACL, aclKey(input.repoId, input.actor), sync((r) => JSON.stringify({ role: r }), resolved.role))
+          } else {
+            // Lost concurrent create race: NEVER grant peer role into winner's repo — re-authorize against winner!
+            const { repo, role } = requireRead(input.actor, input.repoId)
+            if (!canWriteRef(input.actor, role, repo.defaultBranch, input.ref)) {
+              throw new HubPermissionError({
+                actor: input.actor,
+                repo: input.repoId,
+                action: "write",
+                ref: input.ref,
+                message: `${input.actor} cannot write ref ${input.ref} on existing ${input.repoId}`
+              })
+            }
+          }
         }
 
         meta.createIfAbsent(NS_COMMIT, commitKey(input.repoId, remoteCommit.commitId), sync((c) => JSON.stringify(c), remoteCommit))

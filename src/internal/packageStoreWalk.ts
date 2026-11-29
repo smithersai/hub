@@ -7,12 +7,14 @@ export interface WalkedPath {
   readonly kind: "file" | "dir" | "symlink"
   readonly relPath: string
   readonly absPath: string
+  readonly rootRealPath: string
   readonly mode: number
   readonly target?: string | undefined
 }
 
 export function walkLocalPaths(rootDir: string, skipNames: ReadonlySet<string> = new Set()): ReadonlyArray<WalkedPath> {
   const results: WalkedPath[] = []
+  const rootRealPath = nodeFs.realpathSync(rootDir)
 
   function visit(absDir: string, relPrefix: string): void {
     const dirents = nodeFs.readdirSync(absDir, { withFileTypes: true })
@@ -27,6 +29,7 @@ export function walkLocalPaths(rootDir: string, skipNames: ReadonlySet<string> =
           kind: "symlink",
           relPath,
           absPath,
+          rootRealPath,
           mode: 0o120777,
           target: nodeFs.readlinkSync(absPath)
         })
@@ -35,6 +38,7 @@ export function walkLocalPaths(rootDir: string, skipNames: ReadonlySet<string> =
           kind: "dir",
           relPath,
           absPath,
+          rootRealPath,
           mode: 0o040755
         })
         visit(absPath, relPath)
@@ -44,16 +48,22 @@ export function walkLocalPaths(rootDir: string, skipNames: ReadonlySet<string> =
           kind: "file",
           relPath,
           absPath,
+          rootRealPath,
           mode: isExec ? 0o100755 : 0o100644
         })
       }
     }
   }
 
-  visit(rootDir, "")
+  visit(rootRealPath, "")
   return results
 }
 
+/**
+ * Safely reads one walked entry without following symlinks (`O_NOFOLLOW`), verifying
+ * the parent directory stays strictly inside `rootRealPath` and the opened descriptor
+ * is a regular file (prevents TOCTOU symlink-swap exfiltration during ingestion).
+ */
 export function readFileEntryOne(item: WalkedPath): { readonly entry: TreeEntry; readonly bytes?: Uint8Array | undefined } {
   if (item.kind === "dir") {
     return {
@@ -73,16 +83,32 @@ export function readFileEntryOne(item: WalkedPath): { readonly entry: TreeEntry;
       }
     }
   }
-  const buf = nodeFs.readFileSync(item.absPath)
-  const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
-  return {
-    entry: {
-      path: item.relPath,
-      kind: "file",
-      mode: item.mode,
-      size: bytes.byteLength,
-      sha256: sha256Hex(bytes)
-    },
-    bytes
+
+  const parentReal = nodeFs.realpathSync(nodePath.dirname(item.absPath))
+  if (parentReal !== item.rootRealPath && !parentReal.startsWith(`${item.rootRealPath}${nodePath.sep}`)) {
+    throw new Error(`refusing to ingest path outside root directory: ${item.relPath}`)
+  }
+  const safePath = nodePath.join(parentReal, nodePath.basename(item.absPath))
+  const flags = nodeFs.constants.O_RDONLY | (nodeFs.constants.O_NOFOLLOW ?? 0)
+  const fd = nodeFs.openSync(safePath, flags)
+  try {
+    const st = nodeFs.fstatSync(fd)
+    if (!st.isFile()) {
+      throw new Error(`refusing to ingest non-regular file: ${item.relPath}`)
+    }
+    const buf = nodeFs.readFileSync(fd)
+    const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+    return {
+      entry: {
+        path: item.relPath,
+        kind: "file",
+        mode: item.mode,
+        size: bytes.byteLength,
+        sha256: sha256Hex(bytes)
+      },
+      bytes
+    }
+  } finally {
+    nodeFs.closeSync(fd)
   }
 }

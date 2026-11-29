@@ -20,6 +20,7 @@ export type VerifyTokenResult =
 
 const TOKEN_PREFIX = "sh1."
 const MIN_SECRET_BYTES = 16
+const VALID_ACTOR_RE = /^[A-Za-z0-9._@:-]{1,128}$/
 
 function toBase64Url(buf: Uint8Array): string {
   return Buffer.from(buf)
@@ -43,8 +44,8 @@ export function assertValidAuthSecret(secret: string): void {
 
 export function signAuthToken(secret: string, payload: AuthTokenPayload): string {
   assertValidAuthSecret(secret)
-  if (!payload.actor || payload.actor.length > 128) {
-    throw new Error("AuthTokenPayload.actor must be a non-empty string <= 128 chars")
+  if (!payload.actor || !VALID_ACTOR_RE.test(payload.actor)) {
+    throw new Error("AuthTokenPayload.actor must match /^[A-Za-z0-9._@:-]{1,128}$/ (no slashes)")
   }
   if (payload.repos !== undefined) {
     if (!Array.isArray(payload.repos) || !payload.repos.every((r) => typeof r === "string" && r.length > 0)) {
@@ -93,7 +94,7 @@ export function verifyAuthToken(secret: string, token: string, nowMs = Date.now(
     return { ok: false, reason: "invalid_payload_object" }
   }
   const obj = parsed as Record<string, unknown>
-  if (typeof obj.actor !== "string" || obj.actor.length === 0 || obj.actor.length > 128) {
+  if (typeof obj.actor !== "string" || !VALID_ACTOR_RE.test(obj.actor)) {
     return { ok: false, reason: "invalid_actor" }
   }
   if (typeof obj.iatMs !== "number" || typeof obj.expMs !== "number" || !Number.isFinite(obj.expMs)) {

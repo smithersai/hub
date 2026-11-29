@@ -19,17 +19,20 @@ export function blobPath(rootDir: string, sha256: string): string {
 
 export const diskBlobPath = blobPath
 
-function fsyncFileAndDir(filePath: string): void {
-  const dirPath = nodePath.dirname(filePath)
-  try {
-    const dirFd = nodeFs.openSync(dirPath, "r")
+function fsyncDirChain(leafDir: string, stopDir: string): void {
+  const resolvedStop = nodePath.resolve(stopDir)
+  let cur = nodePath.resolve(leafDir)
+  while (true) {
+    const dirFd = nodeFs.openSync(cur, "r")
     try {
       nodeFs.fsyncSync(dirFd)
     } finally {
       nodeFs.closeSync(dirFd)
     }
-  } catch {
-    // Directory fsync may be unsupported on some virtual filesystems; file fsync already completed.
+    if (cur === resolvedStop) break
+    const parent = nodePath.dirname(cur)
+    if (parent === cur) break
+    cur = parent
   }
 }
 
@@ -71,7 +74,7 @@ export function diskPutBlob(
       nodeFs.closeSync(fd)
     }
     nodeFs.renameSync(tmp, dest)
-    fsyncFileAndDir(dest)
+    fsyncDirChain(nodePath.dirname(dest), rootDir)
   } catch (err) {
     try {
       nodeFs.rmSync(tmp, { force: true })

@@ -33,7 +33,7 @@ const MAGIC = new Uint8Array([0x53, 0x46, 0x53, 0x31]) // "SFS1"
 const VERSION = 1
 const ZERO_SHA256 = "0".repeat(64)
 const encoder = new TextEncoder()
-const decoder = new TextDecoder("utf-8", { fatal: true })
+const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true })
 const MAX_SFS1_ENTRIES = 1_000_000
 
 function hasUnpairedSurrogate(str: string): boolean {
@@ -169,6 +169,9 @@ export function canonicalizeTreeEntries(entries: ReadonlyArray<TreeEntry>): Read
 
 export function encodeSfs1Manifest(entries: ReadonlyArray<TreeEntry>): Uint8Array {
   const sorted = canonicalizeTreeEntries(entries)
+  if (sorted.length > MAX_SFS1_ENTRIES) {
+    throw new Error(`SFS1 manifest entry count ${sorted.length} exceeds limit ${MAX_SFS1_ENTRIES}`)
+  }
   const encodedPaths: Uint8Array[] = []
   const encodedTargets: Uint8Array[] = []
   let totalBytes = 16
