@@ -1,0 +1,72 @@
+{
+  "name": "@smithers/piper",
+  "version": "0.1.0",
+  "description": "Platform-agnostic Layer 1 CitC VCS Hub, content-addressed ObjectStore, MetadataStore, hub-to-hub sync, and Smithers pnpm/bun store registry in Effect v4 & VibeLang",
+  "license": "MIT",
+  "type": "module",
+  "main": "./dist/esm/index.js",
+  "types": "./dist/esm/index.d.ts",
+  "exports": {
+    "./package.json": "./package.json",
+    ".": {
+      "types": "./dist/esm/index.d.ts",
+      "import": "./dist/esm/index.js"
+    },
+    "./Errors": {
+      "types": "./dist/esm/Errors.d.ts",
+      "import": "./dist/esm/Errors.js"
+    },
+    "./Manifest": {
+      "types": "./dist/esm/Manifest.d.ts",
+      "import": "./dist/esm/Manifest.js"
+    },
+    "./ObjectStore": {
+      "types": "./dist/esm/ObjectStore.d.ts",
+      "import": "./dist/esm/ObjectStore.js"
+    },
+    "./MetadataStore": {
+      "types": "./dist/esm/MetadataStore.d.ts",
+      "import": "./dist/esm/MetadataStore.js"
+    },
+    "./Piper": {
+      "types": "./dist/esm/Piper.d.ts",
+      "import": "./dist/esm/Piper.js"
+    },
+    "./Http": {
+      "types": "./dist/esm/Http.d.ts",
+      "import": "./dist/esm/Http.js"
+    },
+    "./GitBridge": {
+      "types": "./dist/esm/GitBridge.d.ts",
+      "import": "./dist/esm/GitBridge.js"
+    },
+    "./PackageStore": {
+      "types": "./dist/esm/PackageStore.d.ts",
+      "import": "./dist/esm/PackageStore.js"
+    }
+  },
+  "engines": {
+    "node": ">=22.19.0"
+  },
+  "scripts": {
+    "build": "rm -rf dist && vibelang -p tsconfig.json",
+    "check": "vibelang -p tsconfig.json --noEmit && vibelang -p tsconfig.test.json --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "dependencies": {
+    "vibelang-runtime": "0.0.3"
+  },
+  "peerDependencies": {
+    "effect": "^4.0.0"
+  },
+  "devDependencies": {
+    "@effect/vitest": "4.0.5",
+    "@types/node": "26.4.1",
+    "effect": "4.0.5",
+    "typescript": "5.9.3",
+    "vibelang": "0.0.3",
+    "vibelang-vite": "0.0.3",
+    "vitest": "5.0.0"
+  }
+}

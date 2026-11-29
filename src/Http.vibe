@@ -1,0 +1,400 @@
+/**
+ * Platform-agnostic HTTP Gateway & Peer Client for Layer 1 (Piper).
+ *
+ * `makePiperFetchHandler` returns a Web-standard `(Request) => Promise<Response>`
+ * handler that runs identically inside Cloudflare Workers (Alchemy) or a local Node server.
+ */
+import * as nodeHttp from "node:http"
+import {
+  type PiperError,
+  PiperNotFoundError,
+  PiperPermissionError,
+  PiperStorageError
+} from "./Errors.vibe"
+import type { CommitRecord, OverlayEntryRecord, SandboxMountRecord } from "./MetadataStore.vibe"
+import { type DeltaEntry, type PeerHubClient, Piper, type ResolvedRef } from "./Piper.vibe"
+
+function errorToStatus(e: PiperError): number {
+  return match (e) {
+    when PiperNotFoundError: 404
+    when PiperPermissionError: 403
+    default: 400
+  }
+}
+
+export function handlePiperRequest(request: Request): Response!!Piper {
+  const parsed = sync((req) => {
+    const url = new URL(req.url)
+    const segments = url.pathname.split("/").filter((s) => s.length > 0).map(decodeURIComponent)
+    const actor = req.headers.get("x-smithers-actor") ?? "anonymous"
+    return { method: req.method.toUpperCase(), pathname: url.pathname, segments, actor }
+  }, request)
+
+  const { method, segments, actor } = parsed
+
+  // GET /v1/health
+  if (method === "GET" && segments[0] === "v1" && segments[1] === "health") {
+    return sync(() => Response.json({ ok: true, service: "piper" }))
+  }
+
+  // GET /v1/repos
+  if (method === "GET" && segments[0] === "v1" && segments[1] === "repos" && segments.length === 2) {
+    return do {
+      const repos = Piper.listRepos(actor)
+      sync((r) => Response.json({ repos: r }), repos)
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  // GET /v1/repos/:org/:repo/refs/:ref...
+  if (method === "GET" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "refs" && segments.length >= 6) {
+    const repoId = `${segments[2]}/${segments[3]}`
+    const ref = sync((segs) => segs.slice(5).join("/"), segments)
+    return do {
+      const resolved = Piper.resolveRef(actor, repoId, ref)
+      sync((r) => Response.json(r), resolved)
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  // GET /v1/repos/:org/:repo/commits/:commitId/tree.sfs1
+  if (
+    method === "GET" &&
+    segments[0] === "v1" &&
+    segments[1] === "repos" &&
+    segments[4] === "commits" &&
+    segments[6] === "tree.sfs1" &&
+    segments.length === 7
+  ) {
+    const repoId = `${segments[2]}/${segments[3]}`
+    const commitId = segments[5]!
+    return do {
+      const bytes = Piper.getTreeSfs1(actor, repoId, commitId)
+      sync(
+        (b) =>
+          new Response(new Uint8Array(b), {
+            status: 200,
+            headers: {
+              "content-type": "application/octet-stream",
+              "cache-control": "public, max-age=31536000, immutable"
+            }
+          }),
+        bytes
+      )
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  // GET /v1/repos/:org/:repo/commits/:commitId/tree.json
+  if (
+    method === "GET" &&
+    segments[0] === "v1" &&
+    segments[1] === "repos" &&
+    segments[4] === "commits" &&
+    segments[6] === "tree.json" &&
+    segments.length === 7
+  ) {
+    const repoId = `${segments[2]}/${segments[3]}`
+    const commitId = segments[5]!
+    return do {
+      const entries = Piper.getTree(actor, repoId, commitId)
+      sync((e) => Response.json({ entries: e }), entries)
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  // GET /v1/repos/:org/:repo/commits/:commitId
+  if (method === "GET" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "commits" && segments.length === 6) {
+    const repoId = `${segments[2]}/${segments[3]}`
+    const commitId = segments[5]!
+    return do {
+      const rec = Piper.getCommit(actor, repoId, commitId)
+      sync((r) => Response.json(r), rec)
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  // POST /v1/repos/:org/:repo/commits
+  if (method === "POST" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "commits" && segments.length === 5) {
+    const repoId = `${segments[2]}/${segments[3]}`
+    return do {
+      const body = try(
+        async (req) =>
+          (await req.json()) as {
+            baseCommitId?: string
+            targetRef: string
+            message: string
+            delta: ReadonlyArray<DeltaEntry>
+          },
+        (cause) => new PiperStorageError({ operation: "http.commit.json", message: String(cause), cause }),
+        request
+      )
+      const commitRec = Piper.commit({
+        actor,
+        repoId,
+        ...(body.baseCommitId !== undefined ? { baseCommitId: body.baseCommitId } : {}),
+        targetRef: body.targetRef,
+        message: body.message,
+        delta: body.delta
+      })
+      sync((r) => Response.json(r, { status: 201 }), commitRec)
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  // GET /v1/blobs/:sha256
+  if (method === "GET" && segments[0] === "v1" && segments[1] === "blobs" && segments.length === 3) {
+    const sha256 = segments[2]!
+    return do {
+      const bytes = Piper.getBlob(actor, sha256)
+      sync(
+        (b) =>
+          new Response(new Uint8Array(b), {
+            status: 200,
+            headers: {
+              "content-type": "application/octet-stream",
+              "cache-control": "public, max-age=31536000, immutable"
+            }
+          }),
+        bytes
+      )
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  // PUT /v1/blobs/:sha256
+  if (method === "PUT" && segments[0] === "v1" && segments[1] === "blobs" && segments.length === 3) {
+    const sha256 = segments[2]!
+    return do {
+      const bytes = try(
+        async (req) => new Uint8Array(await req.arrayBuffer()),
+        (cause) => new PiperStorageError({ operation: "http.putBlob.body", message: String(cause), cause }),
+        request
+      )
+      const stored = Piper.putBlob(bytes, sha256 === "auto" ? undefined : sha256)
+      sync((h, sz) => Response.json({ sha256: h, size: sz }, { status: 201 }), stored, bytes.byteLength)
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  // GET /v1/sandboxes/:id
+  if (method === "GET" && segments[0] === "v1" && segments[1] === "sandboxes" && segments.length === 3) {
+    const sandboxId = segments[2]!
+    return do {
+      const sbx = Piper.getSandbox(actor, sandboxId)
+      sync((s) => Response.json(s), sbx)
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  // POST /v1/sandboxes
+  if (method === "POST" && segments[0] === "v1" && segments[1] === "sandboxes" && segments.length === 2) {
+    return do {
+      const body = try(
+        async (req) => (await req.json()) as { sandboxId?: string; mounts?: ReadonlyArray<{ repoId: string; ref?: string }> },
+        (cause) => new PiperStorageError({ operation: "http.createSandbox.json", message: String(cause), cause }),
+        request
+      )
+      const sbx = Piper.createSandbox({
+        actor,
+        ...(body.sandboxId !== undefined ? { sandboxId: body.sandboxId } : {}),
+        ...(body.mounts !== undefined ? { mounts: body.mounts } : {})
+      })
+      sync((s) => Response.json(s, { status: 201 }), sbx)
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  // POST /v1/sandboxes/:id/fork
+  if (method === "POST" && segments[0] === "v1" && segments[1] === "sandboxes" && segments[3] === "fork" && segments.length === 4) {
+    const sourceSandboxId = segments[2]!
+    return do {
+      const body = try(
+        async (req) => {
+          const text = await req.text()
+          return text.length > 0 ? (JSON.parse(text) as { newSandboxId?: string }) : {}
+        },
+        (cause) => new PiperStorageError({ operation: "http.forkSandbox.json", message: String(cause), cause }),
+        request
+      )
+      const forked = Piper.forkSandbox({
+        actor,
+        sourceSandboxId,
+        ...(body.newSandboxId !== undefined ? { newSandboxId: body.newSandboxId } : {})
+      })
+      sync((s) => Response.json(s, { status: 201 }), forked)
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  // PUT /v1/sandboxes/:id/overlay
+  if (method === "PUT" && segments[0] === "v1" && segments[1] === "sandboxes" && segments[3] === "overlay" && segments.length === 4) {
+    const sandboxId = segments[2]!
+    return do {
+      const body = try(
+        async (req) =>
+          (await req.json()) as {
+            mounts?: ReadonlyArray<SandboxMountRecord>
+            overlay: ReadonlyArray<OverlayEntryRecord>
+          },
+        (cause) => new PiperStorageError({ operation: "http.saveOverlay.json", message: String(cause), cause }),
+        request
+      )
+      const updated = Piper.saveOverlay({
+        actor,
+        sandboxId,
+        ...(body.mounts !== undefined ? { mounts: body.mounts } : {}),
+        overlay: body.overlay
+      })
+      sync((s) => Response.json(s), updated)
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  // GET /v1/stores/:manager/:key/tree.sfs1
+  if (method === "GET" && segments[0] === "v1" && segments[1] === "stores" && segments[4] === "tree.sfs1" && segments.length === 5) {
+    const manager = segments[2] as "pnpm" | "bun"
+    const key = segments[3]!
+    return do {
+      const bytes = Piper.getPackageStoreSfs1(manager, key)
+      sync(
+        (b) =>
+          new Response(new Uint8Array(b), {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" }
+          }),
+        bytes
+      )
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  return sync(() => Response.json({ error: "not found" }, { status: 404 }))
+}
+
+export function makePiperHttpPeer(baseUrl: string): PeerHubClient {
+  const cleanBase = baseUrl.replace(/\/+$/, "")
+  return {
+    resolveRef(actor, repoId, ref) {
+      const [org, repo] = repoId.split("/")
+      return try(
+        async (base, o, r, rf, act) => {
+          const res = await fetch(`${base}/v1/repos/${encodeURIComponent(o!)}/${encodeURIComponent(r!)}/refs/${rf}`, {
+            headers: { "x-smithers-actor": act }
+          })
+          if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`)
+          return (await res.json()) as ResolvedRef
+        },
+        (cause) => new PiperStorageError({ operation: "peer.resolveRef", message: String(cause), cause }),
+        cleanBase,
+        org,
+        repo,
+        ref,
+        actor
+      )
+    },
+    getCommit(actor, repoId, commitId) {
+      const [org, repo] = repoId.split("/")
+      return try(
+        async (base, o, r, cid, act) => {
+          const res = await fetch(`${base}/v1/repos/${encodeURIComponent(o!)}/${encodeURIComponent(r!)}/commits/${encodeURIComponent(cid)}`, {
+            headers: { "x-smithers-actor": act }
+          })
+          if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`)
+          return (await res.json()) as CommitRecord
+        },
+        (cause) => new PiperStorageError({ operation: "peer.getCommit", message: String(cause), cause }),
+        cleanBase,
+        org,
+        repo,
+        commitId,
+        actor
+      )
+    },
+    getTreeSfs1(actor, repoId, commitId) {
+      const [org, repo] = repoId.split("/")
+      return try(
+        async (base, o, r, cid, act) => {
+          const res = await fetch(`${base}/v1/repos/${encodeURIComponent(o!)}/${encodeURIComponent(r!)}/commits/${encodeURIComponent(cid)}/tree.sfs1`, {
+            headers: { "x-smithers-actor": act }
+          })
+          if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`)
+          return new Uint8Array(await res.arrayBuffer())
+        },
+        (cause) => new PiperStorageError({ operation: "peer.getTreeSfs1", message: String(cause), cause }),
+        cleanBase,
+        org,
+        repo,
+        commitId,
+        actor
+      )
+    },
+    getBlob(actor, sha256) {
+      return try(
+        async (base, h, act) => {
+          const res = await fetch(`${base}/v1/blobs/${encodeURIComponent(h)}`, {
+            headers: { "x-smithers-actor": act }
+          })
+          if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`)
+          return new Uint8Array(await res.arrayBuffer())
+        },
+        (cause) => new PiperStorageError({ operation: "peer.getBlob", message: String(cause), cause }),
+        cleanBase,
+        sha256,
+        actor
+      )
+    }
+  }
+}
+
+export interface NodePiperServerHandle {
+  url: string
+  port: number
+  close(): Promise<void>
+}
+
+export function startNodePiperServer(port = 0, host = "127.0.0.1"): NodePiperServerHandle!PiperStorageError!Piper {
+  const piperService = Piper()
+  return try(
+    async (handler, svc, p, h) => {
+      const server = nodeHttp.createServer(async (req, res) => {
+        try {
+          const chunks: Buffer[] = []
+          for await (const chunk of req) {
+            chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)
+          }
+          const bodyBytes = Buffer.concat(chunks)
+          const headers = new Headers()
+          for (const [k, v] of Object.entries(req.headers)) {
+            if (typeof v === "string") headers.set(k, v)
+            else if (Array.isArray(v)) headers.set(k, v.join(", "))
+          }
+          const method = req.method ?? "GET"
+          const webReq = new Request(`http://${h}:${p}${req.url ?? "/"}`, {
+            method,
+            headers,
+            ...(method !== "GET" && method !== "HEAD" ? { body: bodyBytes } : {})
+          })
+          const webRes = await Effect.runPromise(
+            Effect.provideService(handler(webReq), Piper, svc)
+          )
+          res.statusCode = webRes.status
+          webRes.headers.forEach((val, key) => res.setHeader(key, val))
+          const out = Buffer.from(await webRes.arrayBuffer())
+          res.end(out)
+        } catch (err) {
+          res.statusCode = 500
+          res.setHeader("content-type", "application/json")
+          res.end(JSON.stringify({ error: String(err) }))
+        }
+      })
+
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject)
+        server.listen(p, h, () => resolve())
+      })
+      const addr = server.address()
+      const boundPort = typeof addr === "object" && addr !== null ? addr.port : p
+      return {
+        url: `http://${h}:${boundPort}`,
+        port: boundPort,
+        close: () =>
+          new Promise<void>((resolve, reject) => {
+            server.close((err) => (err ? reject(err) : resolve()))
+          })
+      }
+    },
+    (cause) => new PiperStorageError({ operation: "http.listen", message: String(cause), cause }),
+    handlePiperRequest,
+    piperService,
+    port,
+    host
+  )
+}

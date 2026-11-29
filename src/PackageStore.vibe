@@ -1,0 +1,96 @@
+/**
+ * Smithers pnpm/bun content-addressed package store integration with Layer 1 (Piper).
+ *
+ * Mirrors Smithers' Install flow (`FetchPnpm` / `FetchBun` -> `Link`):
+ * ingest a populated pnpm or bun store directory once into Layer 1's ObjectStore,
+ * mount it read-only lazily at `/s/.stores/pnpm` (or `/s/.stores/bun`), and let
+ * each sandbox link `node_modules` offline straight into local scratch disk.
+ */
+import { type PiperError, PiperStorageError } from "./Errors.vibe"
+import type { TreeEntry } from "./Manifest.ts"
+import type { PackageStoreRecord } from "./MetadataStore.vibe"
+import { Piper } from "./Piper.vibe"
+import { walkLocalDirectory } from "./internal/packageStoreWalk.ts"
+
+export function ingestPackageStoreDirectory(input: {
+  manager: "pnpm" | "bun"
+  key: string
+  os: string
+  arch: string
+  lockfileHash: string
+  storeDir: string
+}): PackageStoreRecord!PiperError!Piper {
+  const walked = try(
+    (dir) => walkLocalDirectory(dir),
+    (cause) => new PiperStorageError({ operation: "pkgstore.walk", message: String(cause), cause }),
+    input.storeDir
+  )
+
+  const entries: Array<TreeEntry> = []
+  for (const item of walked) {
+    if (item.bytes !== undefined) {
+      Piper.putBlob(item.bytes, item.entry.sha256)
+    }
+    sync((arr, e) => arr.push(e), entries, item.entry)
+  }
+
+  return Piper.registerPackageStore({
+    manager: input.manager,
+    key: input.key,
+    os: input.os,
+    arch: input.arch,
+    lockfileHash: input.lockfileHash,
+    entries
+  })
+}
+
+export function ingestLocalRepoDirectory(input: {
+  actor: string
+  repoId: string
+  targetRef: string
+  message: string
+  directory: string
+}): void!PiperError!Piper {
+  const walked = try(
+    (dir) => walkLocalDirectory(dir, new Set([".git", ".jj", "node_modules", ".zig-cache", "zig-out", "dist"])),
+    (cause) => new PiperStorageError({ operation: "repo.walk", message: String(cause), cause }),
+    input.directory
+  )
+  const delta: Array<{
+    path: string
+    op: "put" | "mkdir" | "symlink"
+    mode: number
+    size: number
+    sha256?: string
+    target?: string
+  }> = []
+
+  for (const item of walked) {
+    if (item.bytes !== undefined) {
+      Piper.putBlob(item.bytes, item.entry.sha256)
+    }
+    if (item.entry.kind === "file") {
+      sync(
+        (arr, e) => arr.push({ path: e.path, op: "put", mode: e.mode, size: e.size, sha256: e.sha256 }),
+        delta,
+        item.entry
+      )
+    } else if (item.entry.kind === "dir") {
+      sync((arr, e) => arr.push({ path: e.path, op: "mkdir", mode: e.mode, size: 0 }), delta, item.entry)
+    } else {
+      sync(
+        (arr, e) => arr.push({ path: e.path, op: "symlink", mode: e.mode, size: e.size, target: e.target ?? "" }),
+        delta,
+        item.entry
+      )
+    }
+  }
+
+  Piper.commit({
+    actor: input.actor,
+    repoId: input.repoId,
+    targetRef: input.targetRef,
+    message: input.message,
+    delta
+  })
+}

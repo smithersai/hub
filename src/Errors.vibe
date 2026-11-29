@@ -1,0 +1,43 @@
+/**
+ * Typed Effect error hierarchy for Layer 1 (Piper).
+ */
+
+export error PiperNotFoundError {
+  kind: "repo" | "ref" | "commit" | "blob" | "sandbox" | "stack" | "store"
+  id: string
+  message: string
+}
+
+export error PiperPermissionError {
+  actor: string
+  repo: string
+  action: "read" | "write" | "land" | "admin"
+  ref?: string
+  message: string
+}
+
+export error PiperConflictError {
+  repo: string
+  ref: string
+  expected?: string
+  actual?: string
+  message: string
+}
+
+export error PiperStorageError {
+  operation: string
+  message: string
+  cause?: unknown
+}
+
+export error PiperInvalidInputError {
+  field: string
+  message: string
+}
+
+export type PiperError =
+  | PiperNotFoundError
+  | PiperPermissionError
+  | PiperConflictError
+  | PiperStorageError
+  | PiperInvalidInputError

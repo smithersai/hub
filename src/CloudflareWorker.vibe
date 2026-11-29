@@ -1,0 +1,26 @@
+/**
+ * Cloudflare Worker adapter for Layer 1 (Piper).
+ *
+ * Zero hardcoded Cloudflare bindings: Alchemy injects the R2 bucket and SQL/DO
+ * MetadataStore executor at the Worker entrypoint boundary.
+ */
+import { handlePiperRequest } from "./Http.vibe"
+import { MetadataStoreSql, type SqlExecutor } from "./MetadataStore.vibe"
+import { ObjectStoreR2, type R2BucketBinding } from "./ObjectStore.vibe"
+import { PiperLive } from "./Piper.vibe"
+
+export interface CloudflarePiperEnv {
+  OBJECT_STORE_BUCKET: R2BucketBinding
+  METADATA_SQL: SqlExecutor
+}
+
+export function handleCloudflarePiperRequest(env: CloudflarePiperEnv, request: Request): Response!! {
+  const layer = PiperLive.pipe(
+    Layer.provide(Layer.mergeAll(ObjectStoreR2(env.OBJECT_STORE_BUCKET), MetadataStoreSql(env.METADATA_SQL)))
+  )
+  return do {
+    provide layer {
+      handlePiperRequest(request)
+    }
+  }
+}

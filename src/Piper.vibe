@@ -1,0 +1,867 @@
+/**
+ * Layer 1 (Piper): Platform-agnostic CitC VCS Hub built on injected ObjectStore + MetadataStore.
+ *
+ * Zero external cloud or GitHub dependency: runs locally on disk+SQLite, on bare metal,
+ * or on Cloudflare Workers with R2+Postgres/DO. Peer hubs sync commits & blobs cleanly
+ * over the same content-addressed protocol.
+ */
+import {
+  PiperConflictError,
+  type PiperError,
+  PiperInvalidInputError,
+  PiperNotFoundError,
+  PiperPermissionError,
+  PiperStorageError
+} from "./Errors.vibe"
+import { buildGitCommitObject, buildGitTreeFromManifest, gitBlobOid } from "./GitFormat.ts"
+import {
+  applyManifestDelta,
+  decodeSfs1Manifest,
+  encodeSfs1Manifest,
+  type ManifestDeltaEntry,
+  type TreeEntry
+} from "./Manifest.ts"
+import {
+  type CommitRecord,
+  MetadataStore,
+  type OverlayEntryRecord,
+  type PackageStoreRecord,
+  type RefRecord,
+  type RepoRecord,
+  type RepoRole,
+  type SandboxMountRecord,
+  type SandboxRecord,
+  type StackRecord
+} from "./MetadataStore.vibe"
+import { ObjectStore } from "./ObjectStore.vibe"
+
+export type DeltaEntry = ManifestDeltaEntry
+
+export interface CommitInput {
+  actor: string
+  repoId: string
+  baseCommitId?: string
+  targetRef: string
+  message: string
+  delta: ReadonlyArray<DeltaEntry>
+  email?: string
+}
+
+export interface ResolvedRef {
+  repoId: string
+  ref: string
+  commitId: string
+  role: RepoRole
+  writable: boolean
+}
+
+export interface PeerHubClient {
+  resolveRef(actor: string, repoId: string, ref: string): ResolvedRef!PiperError
+  getCommit(actor: string, repoId: string, commitId: string): CommitRecord!PiperError
+  getTreeSfs1(actor: string, repoId: string, commitId: string): Uint8Array!PiperError
+  getBlob(actor: string, sha256: string): Uint8Array!PiperError
+}
+
+export service Piper {
+  createRepo(input: {
+    actor: string
+    org: string
+    name: string
+    visibility?: "public" | "private"
+    defaultBranch?: string
+  }): RepoRecord!PiperError
+
+  grantRole(input: {
+    actor: string
+    repoId: string
+    targetActor: string
+    role: RepoRole
+  }): void!PiperError
+
+  getRole(actor: string, repoId: string): RepoRole | undefined!PiperError
+
+  listRepos(actor: string): ReadonlyArray<RepoRecord>!PiperError
+
+  resolveRef(actor: string, repoId: string, ref: string): ResolvedRef!PiperError
+
+  getCommit(actor: string, repoId: string, commitId: string): CommitRecord!PiperError
+
+  getTree(actor: string, repoId: string, commitId: string): ReadonlyArray<TreeEntry>!PiperError
+
+  getTreeSfs1(actor: string, repoId: string, commitId: string): Uint8Array!PiperError
+
+  putBlob(bytes: Uint8Array, expectedSha256?: string): string!PiperError
+
+  getBlob(actor: string, sha256: string): Uint8Array!PiperError
+
+  commit(input: CommitInput): CommitRecord!PiperError
+
+  createStack(input: {
+    actor: string
+    repoId: string
+    baseRef?: string
+    name?: string
+  }): StackRecord!PiperError
+
+  getStack(actor: string, repoId: string, stackId: string): StackRecord!PiperError
+
+  landStack(input: {
+    actor: string
+    repoId: string
+    stackId: string
+    message?: string
+  }): CommitRecord!PiperError
+
+  createSandbox(input: {
+    actor: string
+    sandboxId?: string
+    mounts?: ReadonlyArray<{ repoId: string; ref?: string }>
+  }): SandboxRecord!PiperError
+
+  getSandbox(actor: string, sandboxId: string): SandboxRecord!PiperError
+
+  forkSandbox(input: {
+    actor: string
+    sourceSandboxId: string
+    newSandboxId?: string
+  }): SandboxRecord!PiperError
+
+  saveOverlay(input: {
+    actor: string
+    sandboxId: string
+    mounts?: ReadonlyArray<SandboxMountRecord>
+    overlay: ReadonlyArray<OverlayEntryRecord>
+  }): SandboxRecord!PiperError
+
+  registerPackageStore(input: {
+    manager: "pnpm" | "bun"
+    key: string
+    os: string
+    arch: string
+    lockfileHash: string
+    entries: ReadonlyArray<TreeEntry>
+  }): PackageStoreRecord!PiperError
+
+  getPackageStoreSfs1(manager: "pnpm" | "bun", key?: string): Uint8Array!PiperError
+
+  syncFromPeer(input: {
+    actor: string
+    peer: PeerHubClient
+    repoId: string
+    ref: string
+    visibility?: "public" | "private"
+  }): CommitRecord!PiperError
+}
+
+const NS_REPO = "repo"
+const NS_ACL = "acl"
+const NS_COMMIT = "commit"
+const NS_REF = "ref"
+const NS_STACK = "stack"
+const NS_SANDBOX = "sandbox"
+const NS_STORE = "pkgstore"
+const NS_BLOB_GIT_OID = "blob_git_oid"
+
+function repoKey(org: string, name: string): string {
+  return `${org}/${name}`
+}
+
+function aclKey(repoId: string, actor: string): string {
+  return `${repoId}:${actor}`
+}
+
+function refKey(repoId: string, ref: string): string {
+  return `${repoId}:${ref}`
+}
+
+function stackKey(repoId: string, stackId: string): string {
+  return `${repoId}:${stackId}`
+}
+
+function storeKey(manager: string, key: string): string {
+  return `${manager}:${key}`
+}
+
+function canWriteRef(role: RepoRole, defaultBranch: string, ref: string): boolean {
+  if (role === "maintainer") return true
+  if (role === "contributor") return ref !== defaultBranch && ref !== `refs/heads/${defaultBranch}`
+  return false
+}
+
+function nextId(prefix: string): string!! {
+  const hi = Random.nextIntBetween(0, 0x7fffffff)
+  const lo = Random.nextIntBetween(0, 0x7fffffff)
+  return sync((p, a, b) => `${p}_${a.toString(16).padStart(8, "0")}${b.toString(16).padStart(8, "0")}`, prefix, hi, lo)
+}
+
+export const PiperLive = Layer.effect(Piper) {
+  const objects = ObjectStore()
+  const meta = MetadataStore()
+
+  function loadRepo(repoId: string): RepoRecord!PiperError {
+    const raw = meta.get(NS_REPO, repoId)
+    if (raw === undefined) {
+      throw new PiperNotFoundError({ kind: "repo", id: repoId, message: `repo ${repoId} not found` })
+    }
+    return sync((r) => JSON.parse(r) as RepoRecord, raw)
+  }
+
+  function resolveActorRole(actor: string, repo: RepoRecord): RepoRole | undefined!PiperError {
+    const explicit = meta.get(NS_ACL, aclKey(repo.id, actor))
+    if (explicit !== undefined) {
+      return sync((r) => (JSON.parse(r) as { role: RepoRole }).role, explicit)
+    }
+    if (repo.visibility === "public") {
+      return "viewer"
+    }
+    return undefined
+  }
+
+  function requireRead(actor: string, repoId: string): { repo: RepoRecord; role: RepoRole }!PiperError {
+    const repo = loadRepo(repoId)
+    const role = resolveActorRole(actor, repo)
+    if (role === undefined) {
+      throw new PiperPermissionError({
+        actor,
+        repo: repoId,
+        action: "read",
+        message: `${actor} cannot read ${repoId}`
+      })
+    }
+    return { repo, role }
+  }
+
+  function loadCommitRecord(commitId: string): CommitRecord!PiperError {
+    const raw = meta.get(NS_COMMIT, commitId)
+    if (raw === undefined) {
+      throw new PiperNotFoundError({ kind: "commit", id: commitId, message: `commit ${commitId} not found` })
+    }
+    return sync((r) => JSON.parse(r) as CommitRecord, raw)
+  }
+
+  function storeBlobWithGitOid(bytes: Uint8Array, expectedSha256?: string): string!PiperError {
+    const sha256 = objects.put(bytes, expectedSha256)
+    const existing = meta.get(NS_BLOB_GIT_OID, sha256)
+    if (existing === undefined) {
+      const oid = sync((b) => gitBlobOid(b), bytes)
+      meta.put(NS_BLOB_GIT_OID, sha256, sync((o) => JSON.stringify(o), oid))
+    }
+    return sha256
+  }
+
+  function lookupBlobGitOid(entry: TreeEntry): string!PiperError {
+    if (entry.kind === "symlink") {
+      return sync((t) => gitBlobOid(new TextEncoder().encode(t)), entry.target ?? "")
+    }
+    const cached = meta.get(NS_BLOB_GIT_OID, entry.sha256)
+    if (cached !== undefined) {
+      return sync((c) => JSON.parse(c) as string, cached)
+    }
+    const bytes = objects.get(entry.sha256)
+    const oid = sync((b) => gitBlobOid(b), bytes)
+    meta.put(NS_BLOB_GIT_OID, entry.sha256, sync((o) => JSON.stringify(o), oid))
+    return oid
+  }
+
+  function resolveRefInternal(actor: string, repoId: string, ref: string): ResolvedRef!PiperError {
+    const { repo, role } = requireRead(actor, repoId)
+    const raw = meta.get(NS_REF, refKey(repoId, ref))
+    if (raw === undefined) {
+      throw new PiperNotFoundError({ kind: "ref", id: `${repoId}:${ref}`, message: `ref ${ref} not found in ${repoId}` })
+    }
+    const rec = sync((r) => JSON.parse(r) as RefRecord, raw)
+    return {
+      repoId,
+      ref,
+      commitId: rec.commitId,
+      role,
+      writable: canWriteRef(role, repo.defaultBranch, ref)
+    }
+  }
+
+  function readTreeSfs1Internal(actor: string, repoId: string, commitId: string): Uint8Array!PiperError {
+    requireRead(actor, repoId)
+    const commitRec = loadCommitRecord(commitId)
+    if (commitRec.repoId !== repoId) {
+      throw new PiperNotFoundError({ kind: "commit", id: commitId, message: `commit ${commitId} does not belong to ${repoId}` })
+    }
+    return objects.get(commitRec.manifestSha256)
+  }
+
+  function commitInternal(input: CommitInput): CommitRecord!PiperError {
+    const { repo, role } = requireRead(input.actor, input.repoId)
+    if (!canWriteRef(role, repo.defaultBranch, input.targetRef)) {
+      throw new PiperPermissionError({
+        actor: input.actor,
+        repo: input.repoId,
+        action: "write",
+        ref: input.targetRef,
+        message: `${input.actor} (${role}) cannot write ref ${input.targetRef} on ${input.repoId}`
+      })
+    }
+
+    const existingRefRaw = meta.get(NS_REF, refKey(input.repoId, input.targetRef))
+    const existingRef = existingRefRaw !== undefined ? sync((r) => JSON.parse(r) as RefRecord, existingRefRaw) : undefined
+
+    const parentCommitId = input.baseCommitId ?? existingRef?.commitId
+    let baseEntries: ReadonlyArray<TreeEntry> = []
+    let parentGitOids: ReadonlyArray<string> = []
+    if (parentCommitId !== undefined) {
+      const parentRec = loadCommitRecord(parentCommitId)
+      const manifestBytes = objects.get(parentRec.manifestSha256)
+      baseEntries = try(
+        (b) => decodeSfs1Manifest(b),
+        (cause) => new PiperStorageError({ operation: "commit.decodeBaseManifest", message: String(cause), cause }),
+        manifestBytes
+      )
+      parentGitOids = [parentRec.gitCommitOid]
+    }
+
+    const nextEntries = try(
+      (base, d) => applyManifestDelta(base, d),
+      (cause) => new PiperInvalidInputError({ field: "delta", message: String(cause) }),
+      baseEntries,
+      input.delta
+    )
+
+    const oidByPath = sync(() => new Map<string, string>())
+    for (const entry of nextEntries) {
+      if (entry.kind === "dir") continue
+      const oid = lookupBlobGitOid(entry)
+      sync((m, p, o) => m.set(p, o), oidByPath, entry.path, oid)
+    }
+
+    const encodedManifest = try(
+      (entries) => encodeSfs1Manifest(entries),
+      (cause) => new PiperStorageError({ operation: "commit.encodeManifest", message: String(cause), cause }),
+      nextEntries
+    )
+    const manifestSha256 = objects.put(encodedManifest)
+
+    const nowMs = Clock.currentTimeMillis()
+    const timestampSec = sync((ms) => Math.floor(ms / 1000), nowMs)
+    const gitMeta = sync(
+      (entries, m, parents, author, email, ts, msg) => {
+        const tree = buildGitTreeFromManifest(entries, (e) => m.get(e.path)!)
+        const commit = buildGitCommitObject({
+          treeOid: tree.treeOid,
+          parentOids: parents,
+          author,
+          email,
+          timestampSec: ts,
+          message: msg
+        })
+        return { treeOid: tree.treeOid, commitOid: commit.commitOid }
+      },
+      nextEntries,
+      oidByPath,
+      parentGitOids,
+      input.actor,
+      input.email ?? `${input.actor}@smithers.sh`,
+      timestampSec,
+      input.message
+    )
+
+    const commitRecord: CommitRecord = {
+      commitId: gitMeta.commitOid,
+      repoId: input.repoId,
+      parentIds: parentCommitId !== undefined ? [parentCommitId] : [],
+      manifestSha256,
+      gitTreeOid: gitMeta.treeOid,
+      gitCommitOid: gitMeta.commitOid,
+      author: input.actor,
+      message: input.message,
+      timestampSec
+    }
+
+    meta.put(NS_COMMIT, commitRecord.commitId, sync((r) => JSON.stringify(r), commitRecord))
+    const nextRef: RefRecord = {
+      repoId: input.repoId,
+      name: input.targetRef,
+      commitId: commitRecord.commitId,
+      updatedAt: nowMs
+    }
+    meta.put(NS_REF, refKey(input.repoId, input.targetRef), sync((r) => JSON.stringify(r), nextRef))
+
+    const stacksRaw = meta.list(NS_STACK, `${input.repoId}:`)
+    for (const sRaw of stacksRaw) {
+      const stack = sync((s) => JSON.parse(s) as StackRecord, sRaw)
+      if (stack.status === "open" && stack.headRef === input.targetRef) {
+        const updated: StackRecord = {
+          ...stack,
+          commitIds: [...stack.commitIds, commitRecord.commitId],
+          updatedAt: nowMs
+        }
+        meta.put(NS_STACK, stackKey(input.repoId, stack.stackId), sync((u) => JSON.stringify(u), updated))
+      }
+    }
+
+    return commitRecord
+  }
+
+  return {
+    createRepo(input) {
+      const id = repoKey(input.org, input.name)
+      const nowMs = Clock.currentTimeMillis()
+      const defaultBranch = input.defaultBranch ?? "main"
+      const record: RepoRecord = {
+        id,
+        org: input.org,
+        name: input.name,
+        defaultBranch,
+        visibility: input.visibility ?? "public",
+        createdAt: nowMs
+      }
+      meta.put(NS_REPO, id, sync((r) => JSON.stringify(r), record))
+      meta.put(NS_ACL, aclKey(id, input.actor), sync(() => JSON.stringify({ role: "maintainer" })))
+
+      const emptyManifest = sync(() => encodeSfs1Manifest([]))
+      const manifestSha256 = objects.put(emptyManifest)
+      const timestampSec = sync((ms) => Math.floor(ms / 1000), nowMs)
+      const gitMeta = sync(
+        (author, ts) => {
+          const tree = buildGitTreeFromManifest([], () => "0".repeat(40))
+          const commit = buildGitCommitObject({
+            treeOid: tree.treeOid,
+            parentOids: [],
+            author,
+            email: `${author}@smithers.sh`,
+            timestampSec: ts,
+            message: "chore: initialize repository"
+          })
+          return { treeOid: tree.treeOid, commitOid: commit.commitOid }
+        },
+        input.actor,
+        timestampSec
+      )
+      const initCommit: CommitRecord = {
+        commitId: gitMeta.commitOid,
+        repoId: id,
+        parentIds: [],
+        manifestSha256,
+        gitTreeOid: gitMeta.treeOid,
+        gitCommitOid: gitMeta.commitOid,
+        author: input.actor,
+        message: "chore: initialize repository",
+        timestampSec
+      }
+      meta.put(NS_COMMIT, initCommit.commitId, sync((c) => JSON.stringify(c), initCommit))
+      const initRef: RefRecord = {
+        repoId: id,
+        name: defaultBranch,
+        commitId: initCommit.commitId,
+        updatedAt: nowMs
+      }
+      meta.put(NS_REF, refKey(id, defaultBranch), sync((r) => JSON.stringify(r), initRef))
+      return record
+    },
+
+    grantRole(input) {
+      const { role } = requireRead(input.actor, input.repoId)
+      if (role !== "maintainer") {
+        throw new PiperPermissionError({
+          actor: input.actor,
+          repo: input.repoId,
+          action: "admin",
+          message: `only maintainers can grant roles on ${input.repoId}`
+        })
+      }
+      meta.put(NS_ACL, aclKey(input.repoId, input.targetActor), sync((r) => JSON.stringify({ role: r }), input.role))
+    },
+
+    getRole(actor, repoId) {
+      const repo = loadRepo(repoId)
+      return resolveActorRole(actor, repo)
+    },
+
+    listRepos(actor) {
+      const allRaw = meta.list(NS_REPO)
+      const visible: Array<RepoRecord> = []
+      for (const raw of allRaw) {
+        const repo = sync((r) => JSON.parse(r) as RepoRecord, raw)
+        const role = resolveActorRole(actor, repo)
+        if (role !== undefined) {
+          sync((arr, item) => arr.push(item), visible, repo)
+        }
+      }
+      return visible
+    },
+
+    resolveRef(actor, repoId, ref) {
+      return resolveRefInternal(actor, repoId, ref)
+    },
+
+    getCommit(actor, repoId, commitId) {
+      requireRead(actor, repoId)
+      const rec = loadCommitRecord(commitId)
+      if (rec.repoId !== repoId) {
+        throw new PiperNotFoundError({ kind: "commit", id: commitId, message: `commit ${commitId} not in ${repoId}` })
+      }
+      return rec
+    },
+
+    getTree(actor, repoId, commitId) {
+      const buf = readTreeSfs1Internal(actor, repoId, commitId)
+      return try(
+        (b) => decodeSfs1Manifest(b),
+        (cause) => new PiperStorageError({ operation: "getTree.decode", message: String(cause), cause }),
+        buf
+      )
+    },
+
+    getTreeSfs1(actor, repoId, commitId) {
+      return readTreeSfs1Internal(actor, repoId, commitId)
+    },
+
+    putBlob(bytes, expectedSha256) {
+      return storeBlobWithGitOid(bytes, expectedSha256)
+    },
+
+    getBlob(_actor, sha256) {
+      return objects.get(sha256)
+    },
+
+    commit(input) {
+      return commitInternal(input)
+    },
+
+    createStack(input) {
+      const { repo } = requireRead(input.actor, input.repoId)
+      const baseRef = input.baseRef ?? repo.defaultBranch
+      const resolved = resolveRefInternal(input.actor, input.repoId, baseRef)
+      const nowMs = Clock.currentTimeMillis()
+      const stackId = input.name ?? nextId("stk")
+      const headRef = `stacks/${input.actor}/${stackId}`
+
+      const currentRole = resolveActorRole(input.actor, repo)
+      if (currentRole === "viewer") {
+        meta.put(NS_ACL, aclKey(input.repoId, input.actor), sync(() => JSON.stringify({ role: "contributor" })))
+      }
+
+      const refRec: RefRecord = {
+        repoId: input.repoId,
+        name: headRef,
+        commitId: resolved.commitId,
+        updatedAt: nowMs
+      }
+      meta.put(NS_REF, refKey(input.repoId, headRef), sync((r) => JSON.stringify(r), refRec))
+
+      const stack: StackRecord = {
+        stackId,
+        repoId: input.repoId,
+        owner: input.actor,
+        baseRef,
+        baseCommitId: resolved.commitId,
+        headRef,
+        commitIds: [],
+        status: "open",
+        createdAt: nowMs,
+        updatedAt: nowMs
+      }
+      meta.put(NS_STACK, stackKey(input.repoId, stackId), sync((s) => JSON.stringify(s), stack))
+      return stack
+    },
+
+    getStack(actor, repoId, stackId) {
+      requireRead(actor, repoId)
+      const raw = meta.get(NS_STACK, stackKey(repoId, stackId))
+      if (raw === undefined) {
+        throw new PiperNotFoundError({ kind: "stack", id: stackId, message: `stack ${stackId} not found` })
+      }
+      return sync((r) => JSON.parse(r) as StackRecord, raw)
+    },
+
+    landStack(input) {
+      const { repo, role } = requireRead(input.actor, input.repoId)
+      if (role !== "maintainer") {
+        throw new PiperPermissionError({
+          actor: input.actor,
+          repo: input.repoId,
+          action: "land",
+          ref: repo.defaultBranch,
+          message: `only maintainers can land stacks onto ${repo.defaultBranch}`
+        })
+      }
+      const raw = meta.get(NS_STACK, stackKey(input.repoId, input.stackId))
+      if (raw === undefined) {
+        throw new PiperNotFoundError({ kind: "stack", id: input.stackId, message: `stack ${input.stackId} not found` })
+      }
+      const stack = sync((r) => JSON.parse(r) as StackRecord, raw)
+      const headRef = resolveRefInternal(input.actor, input.repoId, stack.headRef)
+      const targetMain = resolveRefInternal(input.actor, input.repoId, stack.baseRef)
+      if (targetMain.commitId !== stack.baseCommitId) {
+        throw new PiperConflictError({
+          repo: input.repoId,
+          ref: stack.baseRef,
+          expected: stack.baseCommitId,
+          actual: targetMain.commitId,
+          message: `${stack.baseRef} advanced from ${stack.baseCommitId} to ${targetMain.commitId}; rebase stack first`
+        })
+      }
+
+      const headCommit = loadCommitRecord(headRef.commitId)
+      const headManifestBytes = objects.get(headCommit.manifestSha256)
+      const headEntries = try(
+        (b) => decodeSfs1Manifest(b),
+        (cause) => new PiperStorageError({ operation: "landStack.decode", message: String(cause), cause }),
+        headManifestBytes
+      )
+
+      const nowMs = Clock.currentTimeMillis()
+      const timestampSec = sync((ms) => Math.floor(ms / 1000), nowMs)
+      const landedMeta = sync(
+        (treeOid, parentOid, author, ts, msg) =>
+          buildGitCommitObject({
+            treeOid,
+            parentOids: [parentOid],
+            author,
+            email: `${author}@smithers.sh`,
+            timestampSec: ts,
+            message: msg
+          }),
+        headCommit.gitTreeOid,
+        targetMain.commitId,
+        input.actor,
+        timestampSec,
+        input.message ?? `Land stack ${stack.stackId}`
+      )
+
+      const landedCommit: CommitRecord = {
+        commitId: landedMeta.commitOid,
+        repoId: input.repoId,
+        parentIds: [targetMain.commitId],
+        manifestSha256: headCommit.manifestSha256,
+        gitTreeOid: headCommit.gitTreeOid,
+        gitCommitOid: landedMeta.commitOid,
+        author: input.actor,
+        message: input.message ?? `Land stack ${stack.stackId}`,
+        timestampSec
+      }
+      sync((e) => e.length, headEntries)
+
+      meta.put(NS_COMMIT, landedCommit.commitId, sync((c) => JSON.stringify(c), landedCommit))
+      const mainRef: RefRecord = {
+        repoId: input.repoId,
+        name: stack.baseRef,
+        commitId: landedCommit.commitId,
+        updatedAt: nowMs
+      }
+      meta.put(NS_REF, refKey(input.repoId, stack.baseRef), sync((r) => JSON.stringify(r), mainRef))
+
+      const closedStack: StackRecord = {
+        ...stack,
+        status: "landed",
+        updatedAt: nowMs
+      }
+      meta.put(NS_STACK, stackKey(input.repoId, stack.stackId), sync((s) => JSON.stringify(s), closedStack))
+      return landedCommit
+    },
+
+    createSandbox(input) {
+      const nowMs = Clock.currentTimeMillis()
+      const sandboxId = input.sandboxId ?? nextId("sbx")
+      const mounts: Array<SandboxMountRecord> = []
+      for (const req of input.mounts ?? []) {
+        const repo = loadRepo(req.repoId)
+        const ref = req.ref ?? repo.defaultBranch
+        const resolved = resolveRefInternal(input.actor, req.repoId, ref)
+        sync(
+          (arr, m) => arr.push(m),
+          mounts,
+          {
+            repoId: req.repoId,
+            ref,
+            baseCommitId: resolved.commitId,
+            writable: resolved.writable
+          }
+        )
+      }
+      const record: SandboxRecord = {
+        sandboxId,
+        owner: input.actor,
+        mounts,
+        overlay: [],
+        createdAt: nowMs,
+        updatedAt: nowMs
+      }
+      meta.put(NS_SANDBOX, sandboxId, sync((r) => JSON.stringify(r), record))
+      return record
+    },
+
+    getSandbox(_actor, sandboxId) {
+      const raw = meta.get(NS_SANDBOX, sandboxId)
+      if (raw === undefined) {
+        throw new PiperNotFoundError({ kind: "sandbox", id: sandboxId, message: `sandbox ${sandboxId} not found` })
+      }
+      return sync((r) => JSON.parse(r) as SandboxRecord, raw)
+    },
+
+    forkSandbox(input) {
+      const srcRaw = meta.get(NS_SANDBOX, input.sourceSandboxId)
+      if (srcRaw === undefined) {
+        throw new PiperNotFoundError({
+          kind: "sandbox",
+          id: input.sourceSandboxId,
+          message: `source sandbox ${input.sourceSandboxId} not found`
+        })
+      }
+      const src = sync((r) => JSON.parse(r) as SandboxRecord, srcRaw)
+      const nowMs = Clock.currentTimeMillis()
+      const newSandboxId = input.newSandboxId ?? nextId("sbx")
+
+      const forkedMounts: Array<SandboxMountRecord> = []
+      for (const m of src.mounts) {
+        const { repo, role } = requireRead(input.actor, m.repoId)
+        let targetRef = m.ref
+        let writable = canWriteRef(role, repo.defaultBranch, m.ref)
+        if (!writable) {
+          targetRef = `stacks/${input.actor}/${newSandboxId}`
+          if (role === "viewer") {
+            meta.put(NS_ACL, aclKey(m.repoId, input.actor), sync(() => JSON.stringify({ role: "contributor" })))
+          }
+          const forkedRef: RefRecord = {
+            repoId: m.repoId,
+            name: targetRef,
+            commitId: m.baseCommitId,
+            updatedAt: nowMs
+          }
+          meta.put(NS_REF, refKey(m.repoId, targetRef), sync((r) => JSON.stringify(r), forkedRef))
+          writable = true
+        }
+        sync(
+          (arr, item) => arr.push(item),
+          forkedMounts,
+          {
+            repoId: m.repoId,
+            ref: targetRef,
+            baseCommitId: m.baseCommitId,
+            writable
+          }
+        )
+      }
+
+      const forked: SandboxRecord = {
+        sandboxId: newSandboxId,
+        owner: input.actor,
+        parentSandboxId: src.sandboxId,
+        mounts: forkedMounts,
+        overlay: [...src.overlay],
+        createdAt: nowMs,
+        updatedAt: nowMs
+      }
+      meta.put(NS_SANDBOX, newSandboxId, sync((r) => JSON.stringify(r), forked))
+      return forked
+    },
+
+    saveOverlay(input) {
+      const raw = meta.get(NS_SANDBOX, input.sandboxId)
+      if (raw === undefined) {
+        throw new PiperNotFoundError({ kind: "sandbox", id: input.sandboxId, message: `sandbox ${input.sandboxId} not found` })
+      }
+      const existing = sync((r) => JSON.parse(r) as SandboxRecord, raw)
+      if (existing.owner !== input.actor) {
+        throw new PiperPermissionError({
+          actor: input.actor,
+          repo: input.sandboxId,
+          action: "write",
+          message: `${input.actor} does not own sandbox ${input.sandboxId}`
+        })
+      }
+      const nowMs = Clock.currentTimeMillis()
+      const updated: SandboxRecord = {
+        ...existing,
+        mounts: input.mounts ?? existing.mounts,
+        overlay: [...input.overlay],
+        updatedAt: nowMs
+      }
+      meta.put(NS_SANDBOX, input.sandboxId, sync((r) => JSON.stringify(r), updated))
+      return updated
+    },
+
+    registerPackageStore(input) {
+      const nowMs = Clock.currentTimeMillis()
+      const encoded = try(
+        (entries) => encodeSfs1Manifest(entries),
+        (cause) => new PiperStorageError({ operation: "pkgstore.encode", message: String(cause), cause }),
+        input.entries
+      )
+      const manifestSha256 = objects.put(encoded)
+      const rec: PackageStoreRecord = {
+        manager: input.manager,
+        key: input.key,
+        os: input.os,
+        arch: input.arch,
+        lockfileHash: input.lockfileHash,
+        manifestSha256,
+        entryCount: input.entries.length,
+        createdAt: nowMs
+      }
+      meta.put(NS_STORE, storeKey(input.manager, input.key), sync((r) => JSON.stringify(r), rec))
+      meta.put(NS_STORE, storeKey(input.manager, "latest"), sync((r) => JSON.stringify(r), rec))
+      return rec
+    },
+
+    getPackageStoreSfs1(manager, key) {
+      const lookup = key ?? "latest"
+      const raw = meta.get(NS_STORE, storeKey(manager, lookup))
+      if (raw === undefined) {
+        throw new PiperNotFoundError({
+          kind: "store",
+          id: `${manager}:${lookup}`,
+          message: `package store ${manager}:${lookup} not found`
+        })
+      }
+      const rec = sync((r) => JSON.parse(r) as PackageStoreRecord, raw)
+      return objects.get(rec.manifestSha256)
+    },
+
+    syncFromPeer(input) {
+      const resolved = input.peer.resolveRef(input.actor, input.repoId, input.ref)
+      const remoteCommit = input.peer.getCommit(input.actor, input.repoId, resolved.commitId)
+      const manifestBytes = input.peer.getTreeSfs1(input.actor, input.repoId, remoteCommit.commitId)
+      const entries = try(
+        (b) => decodeSfs1Manifest(b),
+        (cause) => new PiperStorageError({ operation: "sync.decodeManifest", message: String(cause), cause }),
+        manifestBytes
+      )
+
+      const existingRepo = meta.get(NS_REPO, input.repoId)
+      const nowMs = Clock.currentTimeMillis()
+      if (existingRepo === undefined) {
+        const parts = sync((id) => id.split("/"), input.repoId)
+        const org = parts[0] ?? "default"
+        const name = parts[1] ?? input.repoId
+        const repoRec: RepoRecord = {
+          id: input.repoId,
+          org,
+          name,
+          defaultBranch: "main",
+          visibility: input.visibility ?? "public",
+          createdAt: nowMs
+        }
+        meta.put(NS_REPO, input.repoId, sync((r) => JSON.stringify(r), repoRec))
+        meta.put(NS_ACL, aclKey(input.repoId, input.actor), sync((r) => JSON.stringify({ role: r }), resolved.role))
+      }
+
+      for (const entry of entries) {
+        if (entry.kind !== "file") continue
+        const already = objects.has(entry.sha256)
+        if (!already) {
+          const bytes = input.peer.getBlob(input.actor, entry.sha256)
+          storeBlobWithGitOid(bytes, entry.sha256)
+        }
+      }
+
+      objects.put(manifestBytes, remoteCommit.manifestSha256)
+      meta.put(NS_COMMIT, remoteCommit.commitId, sync((c) => JSON.stringify(c), remoteCommit))
+      const refRec: RefRecord = {
+        repoId: input.repoId,
+        name: input.ref,
+        commitId: remoteCommit.commitId,
+        updatedAt: nowMs
+      }
+      meta.put(NS_REF, refKey(input.repoId, input.ref), sync((r) => JSON.stringify(r), refRec))
+      return remoteCommit
+    }
+  }
+}
