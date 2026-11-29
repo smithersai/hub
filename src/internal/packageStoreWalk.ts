@@ -59,10 +59,35 @@ export function walkLocalPaths(rootDir: string, skipNames: ReadonlySet<string> =
   return results
 }
 
+function assertNoSymlinkAncestors(rootRealPath: string, relPath: string): string {
+  const parts = relPath.split("/").filter((p) => p.length > 0)
+  if (parts.length === 0) {
+    throw new Error(`invalid empty relative path`)
+  }
+  let cur = rootRealPath
+  for (let i = 0; i < parts.length - 1; i++) {
+    const seg = parts[i]!
+    if (seg === "." || seg === "..") {
+      throw new Error(`refusing path traversal segment in ${relPath}`)
+    }
+    cur = nodePath.join(cur, seg)
+    const st = nodeFs.lstatSync(cur)
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`refusing symlink or non-directory ancestor during ingestion: ${relPath}`)
+    }
+  }
+  const leaf = parts[parts.length - 1]!
+  if (leaf === "." || leaf === "..") {
+    throw new Error(`refusing path traversal leaf in ${relPath}`)
+  }
+  return nodePath.join(cur, leaf)
+}
+
 /**
- * Safely reads one walked entry without following symlinks (`O_NOFOLLOW`), verifying
- * the parent directory stays strictly inside `rootRealPath` and the opened descriptor
- * is a regular file (prevents TOCTOU symlink-swap exfiltration during ingestion).
+ * Safely reads one walked entry without following symlinks (`O_NOFOLLOW`), verifying:
+ * 1. Every ancestor directory from `rootRealPath` is a real non-symlink directory (checked pre & post open).
+ * 2. The opened descriptor is a regular file matching the post-open `lstat` `(dev, ino)` identity.
+ * 3. On Linux, `/proc/self/fd/<fd>` resolves strictly inside `rootRealPath` (kernel-pinned fd path check).
  */
 export function readFileEntryOne(item: WalkedPath): { readonly entry: TreeEntry; readonly bytes?: Uint8Array | undefined } {
   if (item.kind === "dir") {
@@ -84,17 +109,30 @@ export function readFileEntryOne(item: WalkedPath): { readonly entry: TreeEntry;
     }
   }
 
-  const parentReal = nodeFs.realpathSync(nodePath.dirname(item.absPath))
+  const safePath = assertNoSymlinkAncestors(item.rootRealPath, item.relPath)
+  const parentReal = nodeFs.realpathSync(nodePath.dirname(safePath))
   if (parentReal !== item.rootRealPath && !parentReal.startsWith(`${item.rootRealPath}${nodePath.sep}`)) {
     throw new Error(`refusing to ingest path outside root directory: ${item.relPath}`)
   }
-  const safePath = nodePath.join(parentReal, nodePath.basename(item.absPath))
   const flags = nodeFs.constants.O_RDONLY | (nodeFs.constants.O_NOFOLLOW ?? 0)
   const fd = nodeFs.openSync(safePath, flags)
   try {
     const st = nodeFs.fstatSync(fd)
     if (!st.isFile()) {
       throw new Error(`refusing to ingest non-regular file: ${item.relPath}`)
+    }
+    // On Linux, verify the kernel-pinned open fd path itself stays inside rootRealPath!
+    if (process.platform === "linux") {
+      const fdPath = nodeFs.readlinkSync(`/proc/self/fd/${fd}`)
+      if (!fdPath.startsWith(`${item.rootRealPath}${nodePath.sep}`)) {
+        throw new Error(`refusing fd resolved outside root directory: ${item.relPath}`)
+      }
+    }
+    // Post-open ancestor + (dev, ino) verification catches any concurrent ancestor symlink swap!
+    const postPath = assertNoSymlinkAncestors(item.rootRealPath, item.relPath)
+    const postSt = nodeFs.lstatSync(postPath)
+    if (postSt.isSymbolicLink() || !postSt.isFile() || postSt.dev !== st.dev || postSt.ino !== st.ino) {
+      throw new Error(`refusing concurrently mutated file during ingestion: ${item.relPath}`)
     }
     const buf = nodeFs.readFileSync(fd)
     const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)

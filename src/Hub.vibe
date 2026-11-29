@@ -406,14 +406,16 @@ export const HubLive = Layer.effect(Hub) {
     const raw = meta.get(NS_BLOB_SCOPE, sha256)
     const scope = sync((r, parseFn) => parseFn(r), raw, parseBlobScope)
     if (scope.publicStore) return
-    // Allow uploader to read/publish their own freshly uploaded blobs even under a repo-scoped token,
-    // unless the blob already belongs exclusively to out-of-scope repos!
+    // Allow uploader to read/publish their own truly unattached freshly uploaded blobs under a
+    // repo-scoped token; once attached to ANY sandbox or repo, scope enforcement MUST apply!
     const isUploader = sync((u, a) => u.includes(a), scope.uploaders, actor)
     if (isUploader) {
       if (allowedRepos === undefined) return
       const allowedFreshOrInScope = sync(
-        (repos, allowed) => repos.length === 0 || repos.some((r) => allowed.includes(r)),
+        (repos, sandboxes, allowed) =>
+          (repos.length === 0 && sandboxes.length === 0) || repos.some((r) => allowed.includes(r)),
         scope.repos,
+        scope.sandboxes,
         allowedRepos
       )
       if (allowedFreshOrInScope) return

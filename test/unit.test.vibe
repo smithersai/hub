@@ -733,6 +733,10 @@ describe("@smithers/hub unit & security suite", () => {
         overlay: [{ repoId: "acme/repo-b", path: "draft.txt", op: "put", sha256: draftSha, size: draftBytes.byteLength, mode: 0o100644 }]
       })
       expect(sync((b) => new TextDecoder().decode(b), Hub.getBlob("alice", draftSha))).toBe("collab-draft")
+      // An A-only scoped token for alice MUST NOT read alice's unpublished sandbox-B blob!
+      expect(Exit.isFailure(exit(Hub.getBlob("alice", draftSha, ["acme/secret-a"])))).toBe(true)
+      // A B-scoped token for alice CAN read it!
+      expect(sync((b) => new TextDecoder().decode(b), Hub.getBlob("alice", draftSha, ["acme/repo-b"]))).toBe("collab-draft")
       expect(Exit.isFailure(exit(Hub.getBlob("collab", draftSha)))).toBe(true)
 
       // 5. BOM preservation in SFS1 manifest (ignoreBOM: true)
