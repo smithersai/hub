@@ -1,15 +1,10 @@
 /**
- * Smithers pnpm/bun content-addressed package store integration with Layer 1 (Piper).
- *
- * Mirrors Smithers' Install flow (`FetchPnpm` / `FetchBun` -> `Link`):
- * ingest a populated pnpm or bun store directory once into Layer 1's ObjectStore,
- * mount it read-only lazily at `/s/.stores/pnpm` (or `/s/.stores/bun`), and let
- * each sandbox link `node_modules` offline straight into local scratch disk.
+ * Smithers pnpm/bun content-addressed package store integration with Layer 1 (`@smithers/hub`).
  */
-import { type PiperError, PiperStorageError } from "./Errors.vibe"
+import { type HubError, HubStorageError } from "./Errors.vibe"
+import { Hub } from "./Hub.vibe"
 import type { TreeEntry } from "./Manifest.ts"
 import type { PackageStoreRecord } from "./MetadataStore.vibe"
-import { Piper } from "./Piper.vibe"
 import { walkLocalDirectory } from "./internal/packageStoreWalk.ts"
 
 export function ingestPackageStoreDirectory(input: {
@@ -19,22 +14,22 @@ export function ingestPackageStoreDirectory(input: {
   arch: string
   lockfileHash: string
   storeDir: string
-}): PackageStoreRecord!PiperError!Piper {
+}): PackageStoreRecord!HubError!Hub {
   const walked = try(
     (dir) => walkLocalDirectory(dir),
-    (cause) => new PiperStorageError({ operation: "pkgstore.walk", message: String(cause), cause }),
+    (cause) => new HubStorageError({ operation: "pkgstore.walk", message: String(cause), cause }),
     input.storeDir
   )
 
   const entries: Array<TreeEntry> = []
   for (const item of walked) {
     if (item.bytes !== undefined) {
-      Piper.putBlob(item.bytes, item.entry.sha256)
+      Hub.putBlob("system:pkgstore", item.bytes, item.entry.sha256)
     }
     sync((arr, e) => arr.push(e), entries, item.entry)
   }
 
-  return Piper.registerPackageStore({
+  return Hub.registerPackageStore({
     manager: input.manager,
     key: input.key,
     os: input.os,
@@ -50,10 +45,10 @@ export function ingestLocalRepoDirectory(input: {
   targetRef: string
   message: string
   directory: string
-}): void!PiperError!Piper {
+}): void!HubError!Hub {
   const walked = try(
     (dir) => walkLocalDirectory(dir, new Set([".git", ".jj", "node_modules", ".zig-cache", "zig-out", "dist"])),
-    (cause) => new PiperStorageError({ operation: "repo.walk", message: String(cause), cause }),
+    (cause) => new HubStorageError({ operation: "repo.walk", message: String(cause), cause }),
     input.directory
   )
   const delta: Array<{
@@ -67,7 +62,7 @@ export function ingestLocalRepoDirectory(input: {
 
   for (const item of walked) {
     if (item.bytes !== undefined) {
-      Piper.putBlob(item.bytes, item.entry.sha256)
+      Hub.putBlob(input.actor, item.bytes, item.entry.sha256)
     }
     if (item.entry.kind === "file") {
       sync(
@@ -86,7 +81,7 @@ export function ingestLocalRepoDirectory(input: {
     }
   }
 
-  Piper.commit({
+  Hub.commit({
     actor: input.actor,
     repoId: input.repoId,
     targetRef: input.targetRef,

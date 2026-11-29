@@ -1,26 +1,27 @@
 /**
- * Cloudflare Worker adapter for Layer 1 (Piper).
+ * Cloudflare Worker adapter for Layer 1 (`@smithers/hub`).
  *
- * Zero hardcoded Cloudflare bindings: Alchemy injects the R2 bucket and SQL/DO
- * MetadataStore executor at the Worker entrypoint boundary.
+ * Deployed via Alchemy (zero Wrangler config): R2 bucket, SQL metadata executor,
+ * and signing secret are injected as Effect layers at the Worker boundary.
  */
-import { handlePiperRequest } from "./Http.vibe"
+import { handleHubRequest } from "./Http.vibe"
+import { HubLive } from "./Hub.vibe"
 import { MetadataStoreSql, type SqlExecutor } from "./MetadataStore.vibe"
 import { ObjectStoreR2, type R2BucketBinding } from "./ObjectStore.vibe"
-import { PiperLive } from "./Piper.vibe"
 
-export interface CloudflarePiperEnv {
+export interface CloudflareHubEnv {
   OBJECT_STORE_BUCKET: R2BucketBinding
   METADATA_SQL: SqlExecutor
+  HUB_AUTH_SECRET: string
 }
 
-export function handleCloudflarePiperRequest(env: CloudflarePiperEnv, request: Request): Response!! {
-  const layer = PiperLive.pipe(
+export function handleCloudflareHubRequest(env: CloudflareHubEnv, request: Request): Response!! {
+  const layer = HubLive.pipe(
     Layer.provide(Layer.mergeAll(ObjectStoreR2(env.OBJECT_STORE_BUCKET), MetadataStoreSql(env.METADATA_SQL)))
   )
   return do {
     provide layer {
-      handlePiperRequest(request)
+      handleHubRequest(request, { authSecret: env.HUB_AUTH_SECRET })
     }
   }
 }

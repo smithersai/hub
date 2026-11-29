@@ -1,0 +1,346 @@
+import * as nodeFs from "node:fs"
+import * as nodeOs from "node:os"
+import * as nodePath from "node:path"
+import { describe, expect, it } from "@effect/vitest"
+import {
+  decodeSfs1Manifest,
+  encodeSfs1Manifest,
+  handleCloudflareHubRequest,
+  Hub,
+  HubLive,
+  ingestPackageStoreDirectory,
+  makeHubHttpPeer,
+  MetadataStoreMemory,
+  MetadataStoreSqlite,
+  ObjectStoreDisk,
+  ObjectStoreMemory,
+  ObjectStoreR2,
+  type R2BucketBinding,
+  signAuthToken,
+  startNodeHubServer,
+  threeWayMergeTrees,
+  verifyAuthToken
+} from "../src/index.ts"
+import { diskBlobPath } from "../src/internal/disk.ts"
+import { HubStorageError } from "../src/Errors.vibe"
+
+const MemLayer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreMemory(), MetadataStoreMemory)))
+
+describe("@smithers/hub unit & security suite", () => {
+  it.effect("SFS1 manifest round-trip and malformed input rejection", () => {
+    const sha = "a".repeat(64)
+    const entries = [
+      { path: "src/app.ts", kind: "file" as const, mode: 0o100644, size: 12, sha256: sha },
+      { path: "bin/run", kind: "file" as const, mode: 0o100755, size: 42, sha256: sha },
+      { path: "latest", kind: "symlink" as const, mode: 0o120777, size: 10, sha256: "0".repeat(64), target: "src/app.ts" }
+    ]
+    const encoded = sync((e) => encodeSfs1Manifest(e), entries)
+    const decoded = sync((b) => decodeSfs1Manifest(b), encoded)
+    expect(decoded.map((d) => `${d.kind}:${d.path}`)).toEqual([
+      "dir:bin",
+      "file:bin/run",
+      "symlink:latest",
+      "dir:src",
+      "file:src/app.ts"
+    ])
+
+    // Reject path traversal
+    expect(sync((h) => {
+      try { encodeSfs1Manifest([{ path: "../escape", kind: "file", mode: 0o100644, size: 1, sha256: h }]); return false }
+      catch { return true }
+    }, sha)).toBe(true)
+
+    // Reject truncated, bad magic, bad version, trailing bytes
+    expect(sync((b) => {
+      try { decodeSfs1Manifest(b.subarray(0, 8)); return false } catch { return true }
+    }, encoded)).toBe(true)
+    expect(sync((b) => {
+      const bad = new Uint8Array(b); bad[0] = 0x00
+      try { decodeSfs1Manifest(bad); return false } catch { return true }
+    }, encoded)).toBe(true)
+    expect(sync((b) => {
+      const bad = new Uint8Array(b.length + 2); bad.set(b, 0)
+      try { decodeSfs1Manifest(bad); return false } catch { return true }
+    }, encoded)).toBe(true)
+  })
+
+  it.effect("HMAC-SHA256 signed auth tokens enforce signature, expiry, and scoping", () => {
+    const secret = "super-secret-signing-key-2026"
+    const now = 1_760_000_000_000
+    const token = sync((s, n) => signAuthToken(s, { actor: "will", iatMs: n, expMs: n + 60_000, repos: ["smithersai/demo"] }), secret, now)
+
+    const ok = sync((s, t, n) => verifyAuthToken(s, t, n), secret, token, now + 1000)
+    expect(ok.ok).toBe(true)
+    if (ok.ok) expect(ok.payload.actor).toBe("will")
+
+    // Tampered token fails signature check
+    const tampered = sync((t) => `${t.slice(0, -4)}AAAA`, token)
+    const badSig = sync((s, t, n) => verifyAuthToken(s, t, n), secret, tampered, now + 1000)
+    expect(badSig.ok).toBe(false)
+    if (!badSig.ok) expect(badSig.reason).toBe("invalid_signature")
+
+    // Expired token fails expiry check
+    const expired = sync((s, t, n) => verifyAuthToken(s, t, n), secret, token, now + 120_000)
+    expect(expired.ok).toBe(false)
+    if (!expired.ok) expect(expired.reason).toBe("expired")
+
+    // Malformed token rejected
+    const malformed = sync((s, n) => verifyAuthToken(s, "not.a.valid.token", n), secret, now)
+    expect(malformed.ok).toBe(false)
+  })
+
+  it.effect("enforces private repo isolation, blocks cross-tenant blob hash-probing, and checks CAS", () => {
+    provide MemLayer {
+      Hub.createRepo({ actor: "alice", org: "secret-org", name: "vault", visibility: "private" })
+      const secretBytes = sync(() => new TextEncoder().encode("TOP_SECRET_ALGORITHM\n"))
+      const secretSha = Hub.putBlob("alice", secretBytes)
+      const c1 = Hub.commit({
+        actor: "alice",
+        repoId: "secret-org/vault",
+        targetRef: "main",
+        message: "feat: secret",
+        delta: [{ path: "secret.txt", op: "put", mode: 0o100644, size: secretBytes.byteLength, sha256: secretSha }]
+      })
+
+      // Bob cannot see private repo in listRepos
+      expect(Hub.listRepos("bob").length).toBe(0)
+
+      // Bob cannot resolve ref or read tree
+      expect(Exit.isFailure(exit(Hub.resolveRef("bob", "secret-org/vault", "main")))).toBe(true)
+      expect(Exit.isFailure(exit(Hub.getTree("bob", "secret-org/vault", c1.commitId)))).toBe(true)
+
+      // Bob CANNOT hash-probe secretSha even if he guesses the SHA-256!
+      expect(Exit.isFailure(exit(Hub.getBlob("bob", secretSha)))).toBe(true)
+
+      // Granting Bob viewer role allows read, still blocks write to main
+      Hub.grantRole({ actor: "alice", repoId: "secret-org/vault", targetActor: "bob", role: "viewer" })
+      expect(sync((b) => new TextDecoder().decode(b), Hub.getBlob("bob", secretSha))).toBe("TOP_SECRET_ALGORITHM\n")
+      expect(Exit.isFailure(exit(Hub.commit({
+        actor: "bob",
+        repoId: "secret-org/vault",
+        targetRef: "main",
+        message: "illegal write",
+        delta: [{ path: "secret.txt", op: "tombstone" }]
+      })))).toBe(true)
+
+      // Optimistic concurrency (CAS): stale expectedHeadCommitId fails with HubConflictError
+      const staleRes = exit(Hub.commit({
+        actor: "alice",
+        repoId: "secret-org/vault",
+        targetRef: "main",
+        expectedHeadCommitId: "0".repeat(40),
+        message: "stale",
+        delta: [{ path: "other.txt", op: "put", mode: 0o100644, size: secretBytes.byteLength, sha256: secretSha }]
+      }))
+      expect(Exit.isFailure(staleRes)).toBe(true)
+    }
+  })
+
+  it.effect("performs clean 3-way stack rebase and reports explicit conflicts on divergent edits", () => {
+    provide MemLayer {
+      Hub.createRepo({ actor: "will", org: "smithersai", name: "merge-demo", visibility: "public" })
+      const bA = sync(() => new TextEncoder().encode("a=1\n"))
+      const bB = sync(() => new TextEncoder().encode("b=1\n"))
+      const bA2 = sync(() => new TextEncoder().encode("a=2\n"))
+      const bB2 = sync(() => new TextEncoder().encode("b=2\n"))
+      const bA3 = sync(() => new TextEncoder().encode("a=3-conflict\n"))
+
+      const sA = Hub.putBlob("will", bA)
+      const sB = Hub.putBlob("will", bB)
+      const sA2 = Hub.putBlob("will", bA2)
+      const sB2 = Hub.putBlob("will", bB2)
+      const sA3 = Hub.putBlob("will", bA3)
+
+      Hub.commit({
+        actor: "will",
+        repoId: "smithersai/merge-demo",
+        targetRef: "main",
+        message: "base",
+        delta: [
+          { path: "a.ts", op: "put", mode: 0o100644, size: bA.byteLength, sha256: sA },
+          { path: "b.ts", op: "put", mode: 0o100644, size: bB.byteLength, sha256: sB }
+        ]
+      })
+
+      // Contributor creates stack 1 editing b.ts and stack 2 editing a.ts
+      const stackClean = Hub.createStack({ actor: "guest", repoId: "smithersai/merge-demo", name: "clean" })
+      Hub.commit({
+        actor: "guest",
+        repoId: "smithersai/merge-demo",
+        targetRef: stackClean.headRef,
+        message: "edit b",
+        delta: [{ path: "b.ts", op: "put", mode: 0o100644, size: bB2.byteLength, sha256: sB2 }]
+      })
+
+      const stackConflict = Hub.createStack({ actor: "guest", repoId: "smithersai/merge-demo", name: "conflict" })
+      Hub.commit({
+        actor: "guest",
+        repoId: "smithersai/merge-demo",
+        targetRef: stackConflict.headRef,
+        message: "edit a conflicting",
+        delta: [{ path: "a.ts", op: "put", mode: 0o100644, size: bA3.byteLength, sha256: sA3 }]
+      })
+
+      // Maintainer advances main on a.ts
+      Hub.commit({
+        actor: "will",
+        repoId: "smithersai/merge-demo",
+        targetRef: "main",
+        message: "main edit a",
+        delta: [{ path: "a.ts", op: "put", mode: 0o100644, size: bA2.byteLength, sha256: sA2 }]
+      })
+
+      // Landing stale stack fails until rebased
+      expect(Exit.isFailure(exit(Hub.landStack({ actor: "will", repoId: "smithersai/merge-demo", stackId: "clean" })))).toBe(true)
+
+      // Rebasing non-overlapping stack succeeds cleanly and preserves BOTH a=2 and b=2!
+      const rebased = Hub.rebaseStack({ actor: "guest", repoId: "smithersai/merge-demo", stackId: "clean" })
+      expect(rebased.baseCommitId).toBe(Hub.resolveRef("will", "smithersai/merge-demo", "main").commitId)
+      const landed = Hub.landStack({ actor: "will", repoId: "smithersai/merge-demo", stackId: "clean" })
+      const finalTree = Hub.getTree("will", "smithersai/merge-demo", landed.commitId)
+      expect(finalTree.find((e) => e.path === "a.ts")?.sha256).toBe(sA2)
+      expect(finalTree.find((e) => e.path === "b.ts")?.sha256).toBe(sB2)
+
+      // Rebasing conflicting stack fails with explicit HubConflictError
+      expect(Exit.isFailure(exit(Hub.rebaseStack({ actor: "guest", repoId: "smithersai/merge-demo", stackId: "conflict" })))).toBe(true)
+
+      // Pure 3-way merge unit check
+      const pureConflict = sync((a, b, c) => threeWayMergeTrees(a, b, c),
+        [{ path: "x.txt", kind: "file" as const, mode: 0o100644, size: 1, sha256: sA }],
+        [{ path: "x.txt", kind: "file" as const, mode: 0o100644, size: 1, sha256: sA2 }],
+        [{ path: "x.txt", kind: "file" as const, mode: 0o100644, size: 1, sha256: sA3 }]
+      )
+      expect(pureConflict.ok).toBe(false)
+      expect(pureConflict.conflicts).toEqual(["x.txt"])
+    }
+  })
+
+  it.live("detects disk blob corruption, enforces HTTP bearer auth, serves batch prefetch, and runs CloudflareWorker", () => {
+    const tmpDir = sync(() => nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "hub-prod-test-")))
+    const secret = "prod-hub-hmac-secret-0123456789"
+    try {
+      const objDir = sync((d) => nodePath.join(d, "objects"), tmpDir)
+      const dbPath = sync((d) => nodePath.join(d, "meta.db"), tmpDir)
+      const diskLayer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreDisk(objDir), MetadataStoreSqlite(dbPath))))
+
+      const handle = do {
+        provide diskLayer {
+          Hub.createRepo({ actor: "will", org: "smithersai", name: "app" })
+          const b1 = sync(() => new TextEncoder().encode("file-one"))
+          const b2 = sync(() => new TextEncoder().encode("file-two"))
+          const s1 = Hub.putBlob("will", b1)
+          const s2 = Hub.putBlob("will", b2)
+          Hub.commit({
+            actor: "will",
+            repoId: "smithersai/app",
+            targetRef: "main",
+            message: "init",
+            delta: [
+              { path: "one.txt", op: "put", mode: 0o100644, size: b1.byteLength, sha256: s1 },
+              { path: "two.txt", op: "put", mode: 0o100644, size: b2.byteLength, sha256: s2 }
+            ]
+          })
+
+          // Corrupt blob s2 on disk and verify HubCorruptionError triggers!
+          const p2 = sync((dir, h) => diskBlobPath(dir, h), objDir, s2)
+          sync((p) => nodeFs.writeFileSync(p, "CORRUPTED_BYTES"), p2)
+          expect(Exit.isFailure(exit(Hub.getBlob("will", s2)))).toBe(true)
+          // Restore valid bytes on disk
+          sync((p, bytes) => nodeFs.writeFileSync(p, bytes), p2, b2)
+          expect(sync((b) => new TextDecoder().decode(b), Hub.getBlob("will", s2))).toBe("file-two")
+
+          // Register a pnpm store
+          const storeDir = sync((d) => nodePath.join(d, "store"), tmpDir)
+          sync((dir) => {
+            nodeFs.mkdirSync(nodePath.join(dir, "v11"), { recursive: true })
+            nodeFs.writeFileSync(nodePath.join(dir, "v11/item"), "pkg-bytes")
+          }, storeDir)
+          ingestPackageStoreDirectory({ manager: "pnpm", key: "k1", os: "darwin", arch: "arm64", lockfileHash: "h1", storeDir })
+
+          startNodeHubServer(0, "127.0.0.1", { authSecret: secret })
+        }
+      }
+
+      try {
+        const now = sync(() => Date.now())
+        const willToken = sync((s, n) => signAuthToken(s, { actor: "will", iatMs: n, expMs: n + 60_000 }), secret, now)
+
+        // Unsigned request is rejected with 401 (fail-closed!)
+        const unauthStatus = try(
+          async (u) => (await fetch(`${u}/v1/repos`, { headers: { "x-smithers-actor": "will" } })).status,
+          (cause) => new HubStorageError({ operation: "test.unauth", message: String(cause), cause }),
+          handle.url
+        )
+        expect(unauthStatus).toBe(401)
+
+        // Authenticated Hub-to-Hub sync into R2-backed Hub B
+        const r2Map = sync(() => new Map<string, Uint8Array>())
+        const r2Bucket: R2BucketBinding = sync(
+          (m) => ({
+            async get(key: string) {
+              const v = m.get(key)
+              return v ? { async arrayBuffer() { return v.slice().buffer } } : null
+            },
+            async put(key: string, val: Uint8Array) { m.set(key, new Uint8Array(val)) },
+            async head(key: string) { return m.has(key) ? { key } : null }
+          }),
+          r2Map
+        )
+        const r2Layer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreR2(r2Bucket), MetadataStoreMemory)))
+
+        provide r2Layer {
+          const peer = makeHubHttpPeer(handle.url, willToken)
+          const synced = Hub.syncFromPeer({ actor: "will", peer, repoId: "smithersai/app", ref: "main" })
+          const entries = Hub.getTree("will", "smithersai/app", synced.commitId)
+          expect(entries.length).toBe(2)
+
+          // Verify binary batch prefetch endpoint `POST /v1/blobs/batch`
+          const hashes = entries.map((e) => e.sha256)
+          const batchBuf = try(
+            async (u, tok, hs) => {
+              const r = await fetch(`${u}/v1/blobs/batch`, {
+                method: "POST",
+                headers: { authorization: `Bearer ${tok}`, "content-type": "application/json" },
+                body: JSON.stringify({ sha256s: hs })
+              })
+              if (!r.ok) throw new Error(`batch HTTP ${r.status}`)
+              return new Uint8Array(await r.arrayBuffer())
+            },
+            (cause) => new HubStorageError({ operation: "test.batch", message: String(cause), cause }),
+            handle.url,
+            willToken,
+            hashes
+          )
+          expect(sync((b) => new TextDecoder().decode(b.subarray(0, 4)), batchBuf)).toBe("BCH1")
+        }
+
+        // Verify Cloudflare Worker entrypoint fails closed without Bearer and succeeds on /v1/health
+        const sqlMap = sync(() => new Map<string, string>())
+        const cfRes = handleCloudflareHubRequest(
+          {
+            OBJECT_STORE_BUCKET: r2Bucket,
+            METADATA_SQL: sync(
+              (m) => ({
+                async get(ns: string, k: string) { return m.get(`${ns}:${k}`) },
+                async put(ns: string, k: string, v: string) { m.set(`${ns}:${k}`, v) },
+                async del(ns: string, k: string) { m.delete(`${ns}:${k}`) },
+                async list(ns: string, p?: string) {
+                  const pref = `${ns}:${p ?? ""}`
+                  return Array.from(m.entries()).filter(([k]) => k.startsWith(pref)).map(([, v]) => v)
+                }
+              }),
+              sqlMap
+            ),
+            HUB_AUTH_SECRET: secret
+          },
+          sync(() => new Request("https://hub.smithers.sh/v1/health"))
+        )
+        expect(cfRes.status).toBe(200)
+      } finally {
+        try(async (h) => h.close(), () => undefined, handle)
+      }
+    } finally {
+      sync((d) => nodeFs.rmSync(d, { recursive: true, force: true }), tmpDir)
+    }
+  })
+})

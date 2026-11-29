@@ -1,14 +1,12 @@
 /**
  * Injected content-addressed ObjectStore service (SHA-256 -> immutable bytes).
  *
- * Compatible with `@smthrs/artifacts`'s ArtifactStore model:
- * - ObjectStoreMemory: in-memory tests & browser
- * - ObjectStoreDisk: local Mac & bare-metal NVMe
- * - ObjectStoreR2: Cloudflare R2 via injected Alchemy bucket binding ($0 egress)
+ * Enforces SHA-256 integrity on EVERY put and get (`HubCorruptionError` on mismatch)
+ * and bounded payload sizes (`maxBlobBytes`).
  */
-import { PiperNotFoundError, PiperStorageError } from "./Errors.vibe"
+import { HubCorruptionError, HubNotFoundError, HubStorageError } from "./Errors.vibe"
 import { sha256Hex } from "./GitFormat.ts"
-import { diskGetBlob, diskHasBlob, diskPutBlob } from "./internal/disk.ts"
+import { DEFAULT_MAX_BLOB_BYTES, diskGetBlob, diskHasBlob, diskPutBlob, validateSha256 } from "./internal/disk.ts"
 
 export interface R2BucketBinding {
   get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>
@@ -16,101 +14,184 @@ export interface R2BucketBinding {
   head(key: string): Promise<unknown | null>
 }
 
+export type ObjectStoreReadError = HubNotFoundError | HubCorruptionError | HubStorageError
+export type ObjectStoreWriteError = HubCorruptionError | HubStorageError
+
 export service ObjectStore {
-  put(bytes: Uint8Array, expectedSha256?: string): string!PiperStorageError
-  get(sha256: string): Uint8Array!(PiperNotFoundError | PiperStorageError)
-  has(sha256: string): boolean!PiperStorageError
+  put(bytes: Uint8Array, expectedSha256?: string): string!ObjectStoreWriteError
+  get(sha256: string): Uint8Array!ObjectStoreReadError
+  has(sha256: string): boolean!HubStorageError
 }
 
-export const ObjectStoreMemory = Layer.effect(ObjectStore) {
-  const map = sync(() => new Map<string, Uint8Array>())
-  return {
-    put(bytes, expectedSha256) {
-      return try(
-        (m, data, exp) => {
-          const digest = sha256Hex(data)
-          if (exp !== undefined && exp.toLowerCase() !== digest) {
-            throw new Error(`sha256 mismatch: expected ${exp}, computed ${digest}`)
+function verifyIntegrity(expectedHex: string, bytes: Uint8Array): Uint8Array!HubCorruptionError {
+  const expected = sync((h) => h.toLowerCase(), expectedHex)
+  const actual = sync((b) => sha256Hex(b), bytes)
+  if (actual !== expected) {
+    throw new HubCorruptionError({
+      expectedSha256: expected,
+      actualSha256: actual,
+      message: `blob integrity check failed: expected ${expected}, got ${actual}`
+    })
+  }
+  return bytes
+}
+
+export function ObjectStoreMemory(maxBytes = DEFAULT_MAX_BLOB_BYTES) {
+  return Layer.effect(ObjectStore) {
+    const map = sync(() => new Map<string, Uint8Array>())
+    return {
+      put(bytes, expectedSha256) {
+        if (bytes.byteLength > maxBytes) {
+          throw new HubStorageError({
+            operation: "objectStore.memory.put",
+            message: `blob size ${bytes.byteLength} exceeds limit ${maxBytes}`
+          })
+        }
+        const digest = sync((b) => sha256Hex(b), bytes)
+        if (expectedSha256 !== undefined) {
+          const clean = try(
+            (h) => validateSha256(h),
+            (cause) => new HubStorageError({ operation: "objectStore.memory.validate", message: String(cause), cause }),
+            expectedSha256
+          )
+          if (clean !== digest) {
+            throw new HubCorruptionError({
+              expectedSha256: clean,
+              actualSha256: digest,
+              message: `sha256 mismatch on put: expected ${clean}, got ${digest}`
+            })
           }
-          if (!m.has(digest)) {
-            m.set(digest, new Uint8Array(data))
-          }
-          return digest
-        },
-        (cause) => new PiperStorageError({ operation: "objectStore.put", message: String(cause), cause }),
-        map,
-        bytes,
-        expectedSha256
-      )
-    },
-    get(sha256) {
-      const lower = sync((h) => h.toLowerCase(), sha256)
-      const found = sync((m, k) => m.get(k), map, lower)
-      if (found === undefined) {
-        throw new PiperNotFoundError({ kind: "blob", id: lower, message: `blob ${lower} not found` })
+        }
+        sync(
+          (m, d, data) => {
+            if (!m.has(d)) m.set(d, new Uint8Array(data))
+          },
+          map,
+          digest,
+          bytes
+        )
+        return digest
+      },
+      get(sha256) {
+        const clean = try(
+          (h) => validateSha256(h),
+          (cause) => new HubStorageError({ operation: "objectStore.memory.validate", message: String(cause), cause }),
+          sha256
+        )
+        const found = sync((m, k) => m.get(k), map, clean)
+        if (found === undefined) {
+          throw new HubNotFoundError({ kind: "blob", id: clean, message: `blob ${clean} not found` })
+        }
+        const copy = sync((b) => new Uint8Array(b), found)
+        return verifyIntegrity(clean, copy)
+      },
+      has(sha256) {
+        const clean = try(
+          (h) => validateSha256(h),
+          (cause) => new HubStorageError({ operation: "objectStore.memory.validate", message: String(cause), cause }),
+          sha256
+        )
+        return sync((m, k) => m.has(k), map, clean)
       }
-      return sync((b) => new Uint8Array(b), found)
-    },
-    has(sha256) {
-      return sync((m, h) => m.has(h.toLowerCase()), map, sha256)
     }
   }
 }
 
-export function ObjectStoreDisk(directory: string) {
+export function ObjectStoreDisk(directory: string, maxBytes = DEFAULT_MAX_BLOB_BYTES) {
   return Layer.succeed(ObjectStore, {
     put(bytes, expectedSha256) {
+      if (bytes.byteLength > maxBytes) {
+        throw new HubStorageError({
+          operation: "objectStore.disk.put",
+          message: `blob size ${bytes.byteLength} exceeds limit ${maxBytes}`
+        })
+      }
+      const digest = sync((b) => sha256Hex(b), bytes)
+      if (expectedSha256 !== undefined) {
+        const clean = try(
+          (h) => validateSha256(h),
+          (cause) => new HubStorageError({ operation: "objectStore.disk.validate", message: String(cause), cause }),
+          expectedSha256
+        )
+        if (clean !== digest) {
+          throw new HubCorruptionError({
+            expectedSha256: clean,
+            actualSha256: digest,
+            message: `sha256 mismatch on put: expected ${clean}, got ${digest}`
+          })
+        }
+      }
       return try(
-        (dir, data, exp) => diskPutBlob(dir, data, exp),
-        (cause) => new PiperStorageError({ operation: "objectStore.disk.put", message: String(cause), cause }),
+        (dir, data, exp, limit) => diskPutBlob(dir, data, exp, limit),
+        (cause) => new HubStorageError({ operation: "objectStore.disk.put", message: String(cause), cause }),
         directory,
         bytes,
-        expectedSha256
+        expectedSha256,
+        maxBytes
       )
     },
     get(sha256) {
-      const found = try(
-        (dir, h) => diskGetBlob(dir, h),
-        (cause) => new PiperStorageError({ operation: "objectStore.disk.get", message: String(cause), cause }),
-        directory,
+      const clean = try(
+        (h) => validateSha256(h),
+        (cause) => new HubStorageError({ operation: "objectStore.disk.validate", message: String(cause), cause }),
         sha256
       )
+      const found = try(
+        (dir, h) => diskGetBlob(dir, h),
+        (cause) => new HubStorageError({ operation: "objectStore.disk.get", message: String(cause), cause }),
+        directory,
+        clean
+      )
       if (found === undefined) {
-        throw new PiperNotFoundError({ kind: "blob", id: sha256, message: `blob ${sha256} not found` })
+        throw new HubNotFoundError({ kind: "blob", id: clean, message: `blob ${clean} not found` })
       }
-      return found
+      return verifyIntegrity(clean, found)
     },
     has(sha256) {
+      const clean = try(
+        (h) => validateSha256(h),
+        (cause) => new HubStorageError({ operation: "objectStore.disk.validate", message: String(cause), cause }),
+        sha256
+      )
       return try(
         (dir, h) => diskHasBlob(dir, h),
-        (cause) => new PiperStorageError({ operation: "objectStore.disk.has", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "objectStore.disk.has", message: String(cause), cause }),
         directory,
-        sha256
+        clean
       )
     }
   })
 }
 
-export function ObjectStoreR2(bucket: R2BucketBinding, prefix = "blobs/") {
+export function ObjectStoreR2(bucket: R2BucketBinding, prefix = "blobs/", maxBytes = DEFAULT_MAX_BLOB_BYTES) {
   return Layer.succeed(ObjectStore, {
     put(bytes, expectedSha256) {
-      const digest = try(
-        (data, exp) => {
-          const d = sha256Hex(data)
-          if (exp !== undefined && exp.toLowerCase() !== d) {
-            throw new Error(`sha256 mismatch: expected ${exp}, computed ${d}`)
-          }
-          return d
-        },
-        (cause) => new PiperStorageError({ operation: "objectStore.r2.hash", message: String(cause), cause }),
-        bytes,
-        expectedSha256
-      )
+      if (bytes.byteLength > maxBytes) {
+        throw new HubStorageError({
+          operation: "objectStore.r2.put",
+          message: `blob size ${bytes.byteLength} exceeds limit ${maxBytes}`
+        })
+      }
+      const digest = sync((b) => sha256Hex(b), bytes)
+      if (expectedSha256 !== undefined) {
+        const clean = try(
+          (h) => validateSha256(h),
+          (cause) => new HubStorageError({ operation: "objectStore.r2.validate", message: String(cause), cause }),
+          expectedSha256
+        )
+        if (clean !== digest) {
+          throw new HubCorruptionError({
+            expectedSha256: clean,
+            actualSha256: digest,
+            message: `sha256 mismatch on put: expected ${clean}, got ${digest}`
+          })
+        }
+      }
       try(
         async (b, p, d, data) => {
           await b.put(`${p}${d}`, data)
         },
-        (cause) => new PiperStorageError({ operation: "objectStore.r2.put", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "objectStore.r2.put", message: String(cause), cause }),
         bucket,
         prefix,
         digest,
@@ -119,31 +200,39 @@ export function ObjectStoreR2(bucket: R2BucketBinding, prefix = "blobs/") {
       return digest
     },
     get(sha256) {
-      const lower = sync((h) => h.toLowerCase(), sha256)
+      const clean = try(
+        (h) => validateSha256(h),
+        (cause) => new HubStorageError({ operation: "objectStore.r2.validate", message: String(cause), cause }),
+        sha256
+      )
       const bytes = try(
         async (b, p, k) => {
           const obj = await b.get(`${p}${k}`)
           if (obj === null) return undefined
           return new Uint8Array(await obj.arrayBuffer())
         },
-        (cause) => new PiperStorageError({ operation: "objectStore.r2.get", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "objectStore.r2.get", message: String(cause), cause }),
         bucket,
         prefix,
-        lower
+        clean
       )
       if (bytes === undefined) {
-        throw new PiperNotFoundError({ kind: "blob", id: lower, message: `blob ${lower} not found in R2` })
+        throw new HubNotFoundError({ kind: "blob", id: clean, message: `blob ${clean} not found in R2` })
       }
-      return bytes
+      return verifyIntegrity(clean, bytes)
     },
     has(sha256) {
-      const lower = sync((h) => h.toLowerCase(), sha256)
+      const clean = try(
+        (h) => validateSha256(h),
+        (cause) => new HubStorageError({ operation: "objectStore.r2.validate", message: String(cause), cause }),
+        sha256
+      )
       return try(
         async (b, p, k) => (await b.head(`${p}${k}`)) !== null,
-        (cause) => new PiperStorageError({ operation: "objectStore.r2.has", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "objectStore.r2.has", message: String(cause), cause }),
         bucket,
         prefix,
-        lower
+        clean
       )
     }
   })

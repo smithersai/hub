@@ -1,74 +1,167 @@
 /**
- * Platform-agnostic HTTP Gateway & Peer Client for Layer 1 (Piper).
+ * Platform-agnostic HTTP Gateway & Peer Client for Layer 1 (`@smithers/hub`).
  *
- * `makePiperFetchHandler` returns a Web-standard `(Request) => Promise<Response>`
- * handler that runs identically inside Cloudflare Workers (Alchemy) or a local Node server.
+ * Security model (fail-closed by default):
+ * - When `authSecret` is configured (production), requests MUST carry a valid signed
+ *   `Authorization: Bearer sh1.<payload>.<hmac>` token. Raw `x-smithers-actor` is ignored.
+ * - Optional `allowUnsignedDevActor: true` permits `x-smithers-actor` ONLY for local dev/tests.
  */
 import * as nodeHttp from "node:http"
+import { verifyAuthToken } from "./Auth.ts"
 import {
-  type PiperError,
-  PiperNotFoundError,
-  PiperPermissionError,
-  PiperStorageError
+  HubAuthError,
+  HubConflictError,
+  HubCorruptionError,
+  type HubError,
+  HubNotFoundError,
+  HubPermissionError,
+  HubStorageError
 } from "./Errors.vibe"
+import { type DeltaEntry, Hub, type PeerHubClient, type ResolvedRef } from "./Hub.vibe"
 import type { CommitRecord, OverlayEntryRecord, SandboxMountRecord } from "./MetadataStore.vibe"
-import { type DeltaEntry, type PeerHubClient, Piper, type ResolvedRef } from "./Piper.vibe"
 
-function errorToStatus(e: PiperError): number {
+export interface HubHttpOptions {
+  authSecret?: string
+  allowUnsignedDevActor?: boolean
+}
+
+function errorToStatus(e: HubError): number {
   return match (e) {
-    when PiperNotFoundError: 404
-    when PiperPermissionError: 403
+    when HubNotFoundError: 404
+    when HubPermissionError: 403
+    when HubAuthError: 401
+    when HubConflictError: 409
+    when HubCorruptionError: 500
     default: 400
   }
 }
 
-export function handlePiperRequest(request: Request): Response!!Piper {
+function encodeBatchResponse(items: ReadonlyArray<{ sha256: string; bytes: Uint8Array }>): Uint8Array {
+  // Binary batch wire format: "BCH1" + u32 count + repeated (64-byte hex + u32 len + raw bytes)
+  let total = 8
+  for (const item of items) {
+    total += 64 + 4 + item.bytes.byteLength
+  }
+  const out = new Uint8Array(total)
+  const view = new DataView(out.buffer)
+  out[0] = 0x42 // B
+  out[1] = 0x43 // C
+  out[2] = 0x48 // H
+  out[3] = 0x31 // 1
+  view.setUint32(4, items.length, true)
+  const enc = new TextEncoder()
+  let off = 8
+  for (const item of items) {
+    out.set(enc.encode(item.sha256.toLowerCase()), off)
+    off += 64
+    view.setUint32(off, item.bytes.byteLength, true)
+    off += 4
+    out.set(item.bytes, off)
+    off += item.bytes.byteLength
+  }
+  return out
+}
+
+function authenticateRequest(
+  request: Request,
+  options: HubHttpOptions,
+  nowMs: number,
+  targetRepo?: string
+): string!HubAuthError {
+  const authHeader = sync((req) => req.headers.get("authorization"), request)
+  if (options.authSecret !== undefined) {
+    if (authHeader === null || !sync((h) => h.startsWith("Bearer "), authHeader)) {
+      throw new HubAuthError({ reason: "missing", message: "missing Bearer authorization token" })
+    }
+    const token = sync((h) => h.slice("Bearer ".length).trim(), authHeader)
+    const verified = sync((sec, tok, now) => verifyAuthToken(sec, tok, now), options.authSecret, token, nowMs)
+    if (!verified.ok) {
+      throw new HubAuthError({ reason: verified.reason, message: `authentication failed: ${verified.reason}` })
+    }
+    if (
+      targetRepo !== undefined &&
+      verified.payload.repos !== undefined &&
+      !sync((repos, target) => repos.includes(target), verified.payload.repos, targetRepo)
+    ) {
+      throw new HubAuthError({ reason: "scope_denied", message: `token not scoped for ${targetRepo}` })
+    }
+    return verified.payload.actor
+  }
+
+  if (options.allowUnsignedDevActor === true) {
+    return sync((req) => req.headers.get("x-smithers-actor") ?? "anonymous", request)
+  }
+
+  throw new HubAuthError({ reason: "missing", message: "hub auth not configured (fail-closed)" })
+}
+
+export function handleHubRequest(request: Request, options: HubHttpOptions = {}): Response!!Hub {
   const parsed = sync((req) => {
     const url = new URL(req.url)
     const segments = url.pathname.split("/").filter((s) => s.length > 0).map(decodeURIComponent)
-    const actor = req.headers.get("x-smithers-actor") ?? "anonymous"
-    return { method: req.method.toUpperCase(), pathname: url.pathname, segments, actor }
+    return { method: req.method.toUpperCase(), pathname: url.pathname, segments }
   }, request)
 
-  const { method, segments, actor } = parsed
+  const { method, segments } = parsed
 
-  // GET /v1/health
+  // Health check is public (no secrets or user data)
   if (method === "GET" && segments[0] === "v1" && segments[1] === "health") {
-    return sync(() => Response.json({ ok: true, service: "piper" }))
+    return sync(() => Response.json({ ok: true, service: "smithers-hub" }))
   }
 
-  // GET /v1/repos
-  if (method === "GET" && segments[0] === "v1" && segments[1] === "repos" && segments.length === 2) {
+  // Public package store reads (pnpm / bun content-addressed stores)
+  if (method === "GET" && segments[0] === "v1" && segments[1] === "stores" && segments[4] === "tree.sfs1" && segments.length === 5) {
+    const manager = segments[2] as "pnpm" | "bun"
+    const key = segments[3]!
     return do {
-      const repos = Piper.listRepos(actor)
-      sync((r) => Response.json({ repos: r }), repos)
-    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
-  }
-
-  // GET /v1/repos/:org/:repo/refs/:ref...
-  if (method === "GET" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "refs" && segments.length >= 6) {
-    const repoId = `${segments[2]}/${segments[3]}`
-    const ref = sync((segs) => segs.slice(5).join("/"), segments)
-    return do {
-      const resolved = Piper.resolveRef(actor, repoId, ref)
-      sync((r) => Response.json(r), resolved)
-    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
-  }
-
-  // GET /v1/repos/:org/:repo/commits/:commitId/tree.sfs1
-  if (
-    method === "GET" &&
-    segments[0] === "v1" &&
-    segments[1] === "repos" &&
-    segments[4] === "commits" &&
-    segments[6] === "tree.sfs1" &&
-    segments.length === 7
-  ) {
-    const repoId = `${segments[2]}/${segments[3]}`
-    const commitId = segments[5]!
-    return do {
-      const bytes = Piper.getTreeSfs1(actor, repoId, commitId)
+      const bytes = Hub.getPackageStoreSfs1(manager, key)
       sync(
+        (b) =>
+          new Response(new Uint8Array(b), {
+            status: 200,
+            headers: { "content-type": "application/octet-stream", "cache-control": "public, max-age=31536000, immutable" }
+          }),
+        bytes
+      )
+    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+  }
+
+  const nowMs = Clock.currentTimeMillis()
+  const maybeRepo =
+    segments[0] === "v1" && segments[1] === "repos" && segments.length >= 4
+      ? `${segments[2]}/${segments[3]}`
+      : undefined
+
+  try {
+    const actor = authenticateRequest(request, options, nowMs, maybeRepo)
+
+    // GET /v1/repos
+    if (method === "GET" && segments[0] === "v1" && segments[1] === "repos" && segments.length === 2) {
+      const repos = Hub.listRepos(actor)
+      return sync((r) => Response.json({ repos: r }), repos)
+    }
+
+    // GET /v1/repos/:org/:repo/refs/:ref...
+    if (method === "GET" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "refs" && segments.length >= 6) {
+      const repoId = `${segments[2]}/${segments[3]}`
+      const ref = sync((segs) => segs.slice(5).join("/"), segments)
+      const resolved = Hub.resolveRef(actor, repoId, ref)
+      return sync((r) => Response.json(r), resolved)
+    }
+
+    // GET /v1/repos/:org/:repo/commits/:commitId/tree.sfs1
+    if (
+      method === "GET" &&
+      segments[0] === "v1" &&
+      segments[1] === "repos" &&
+      segments[4] === "commits" &&
+      segments[6] === "tree.sfs1" &&
+      segments.length === 7
+    ) {
+      const repoId = `${segments[2]}/${segments[3]}`
+      const commitId = segments[5]!
+      const bytes = Hub.getTreeSfs1(actor, repoId, commitId)
+      return sync(
         (b) =>
           new Response(new Uint8Array(b), {
             status: 200,
@@ -79,69 +172,118 @@ export function handlePiperRequest(request: Request): Response!!Piper {
           }),
         bytes
       )
-    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
-  }
+    }
 
-  // GET /v1/repos/:org/:repo/commits/:commitId/tree.json
-  if (
-    method === "GET" &&
-    segments[0] === "v1" &&
-    segments[1] === "repos" &&
-    segments[4] === "commits" &&
-    segments[6] === "tree.json" &&
-    segments.length === 7
-  ) {
-    const repoId = `${segments[2]}/${segments[3]}`
-    const commitId = segments[5]!
-    return do {
-      const entries = Piper.getTree(actor, repoId, commitId)
-      sync((e) => Response.json({ entries: e }), entries)
-    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
-  }
+    // GET /v1/repos/:org/:repo/commits/:commitId/tree.json
+    if (
+      method === "GET" &&
+      segments[0] === "v1" &&
+      segments[1] === "repos" &&
+      segments[4] === "commits" &&
+      segments[6] === "tree.json" &&
+      segments.length === 7
+    ) {
+      const repoId = `${segments[2]}/${segments[3]}`
+      const commitId = segments[5]!
+      const entries = Hub.getTree(actor, repoId, commitId)
+      return sync((e) => Response.json({ entries: e }), entries)
+    }
 
-  // GET /v1/repos/:org/:repo/commits/:commitId
-  if (method === "GET" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "commits" && segments.length === 6) {
-    const repoId = `${segments[2]}/${segments[3]}`
-    const commitId = segments[5]!
-    return do {
-      const rec = Piper.getCommit(actor, repoId, commitId)
-      sync((r) => Response.json(r), rec)
-    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
-  }
+    // GET /v1/repos/:org/:repo/commits/:commitId
+    if (method === "GET" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "commits" && segments.length === 6) {
+      const repoId = `${segments[2]}/${segments[3]}`
+      const commitId = segments[5]!
+      const rec = Hub.getCommit(actor, repoId, commitId)
+      return sync((r) => Response.json(r), rec)
+    }
 
-  // POST /v1/repos/:org/:repo/commits
-  if (method === "POST" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "commits" && segments.length === 5) {
-    const repoId = `${segments[2]}/${segments[3]}`
-    return do {
+    // POST /v1/repos/:org/:repo/commits
+    if (method === "POST" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "commits" && segments.length === 5) {
+      const repoId = `${segments[2]}/${segments[3]}`
       const body = try(
         async (req) =>
           (await req.json()) as {
             baseCommitId?: string
+            expectedHeadCommitId?: string
             targetRef: string
             message: string
             delta: ReadonlyArray<DeltaEntry>
           },
-        (cause) => new PiperStorageError({ operation: "http.commit.json", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "http.commit.json", message: String(cause), cause }),
         request
       )
-      const commitRec = Piper.commit({
+      const commitRec = Hub.commit({
         actor,
         repoId,
         ...(body.baseCommitId !== undefined ? { baseCommitId: body.baseCommitId } : {}),
+        ...(body.expectedHeadCommitId !== undefined ? { expectedHeadCommitId: body.expectedHeadCommitId } : {}),
         targetRef: body.targetRef,
         message: body.message,
         delta: body.delta
       })
-      sync((r) => Response.json(r, { status: 201 }), commitRec)
-    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
-  }
+      return sync((r) => Response.json(r, { status: 201 }), commitRec)
+    }
 
-  // GET /v1/blobs/:sha256
-  if (method === "GET" && segments[0] === "v1" && segments[1] === "blobs" && segments.length === 3) {
-    const sha256 = segments[2]!
-    return do {
-      const bytes = Piper.getBlob(actor, sha256)
-      sync(
+    // POST /v1/repos/:org/:repo/stacks
+    if (method === "POST" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "stacks" && segments.length === 5) {
+      const repoId = `${segments[2]}/${segments[3]}`
+      const body = try(
+        async (req) => {
+          const t = await req.text()
+          return t.length > 0 ? (JSON.parse(t) as { baseRef?: string; name?: string }) : {}
+        },
+        (cause) => new HubStorageError({ operation: "http.createStack.json", message: String(cause), cause }),
+        request
+      )
+      const stack = Hub.createStack({
+        actor,
+        repoId,
+        ...(body.baseRef !== undefined ? { baseRef: body.baseRef } : {}),
+        ...(body.name !== undefined ? { name: body.name } : {})
+      })
+      return sync((s) => Response.json(s, { status: 201 }), stack)
+    }
+
+    // POST /v1/repos/:org/:repo/stacks/:id/rebase
+    if (method === "POST" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "stacks" && segments[6] === "rebase" && segments.length === 7) {
+      const repoId = `${segments[2]}/${segments[3]}`
+      const stackId = segments[5]!
+      const rebased = Hub.rebaseStack({ actor, repoId, stackId })
+      return sync((s) => Response.json(s), rebased)
+    }
+
+    // POST /v1/repos/:org/:repo/stacks/:id/land
+    if (method === "POST" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "stacks" && segments[6] === "land" && segments.length === 7) {
+      const repoId = `${segments[2]}/${segments[3]}`
+      const stackId = segments[5]!
+      const landed = Hub.landStack({ actor, repoId, stackId })
+      return sync((c) => Response.json(c), landed)
+    }
+
+    // POST /v1/blobs/batch (sibling prefetching for sfsd)
+    if (method === "POST" && segments[0] === "v1" && segments[1] === "blobs" && segments[2] === "batch" && segments.length === 3) {
+      const body = try(
+        async (req) => (await req.json()) as { sha256s: ReadonlyArray<string> },
+        (cause) => new HubStorageError({ operation: "http.batch.json", message: String(cause), cause }),
+        request
+      )
+      const items = Hub.getBlobsBatch(actor, body.sha256s)
+      return sync(
+        (enc, list) =>
+          new Response(new Uint8Array(enc(list)), {
+            status: 200,
+            headers: { "content-type": "application/octet-stream" }
+          }),
+        encodeBatchResponse,
+        items
+      )
+    }
+
+    // GET /v1/blobs/:sha256
+    if (method === "GET" && segments[0] === "v1" && segments[1] === "blobs" && segments.length === 3) {
+      const sha256 = segments[2]!
+      const bytes = Hub.getBlob(actor, sha256)
+      return sync(
         (b) =>
           new Response(new Uint8Array(b), {
             status: 200,
@@ -152,198 +294,177 @@ export function handlePiperRequest(request: Request): Response!!Piper {
           }),
         bytes
       )
-    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
-  }
+    }
 
-  // PUT /v1/blobs/:sha256
-  if (method === "PUT" && segments[0] === "v1" && segments[1] === "blobs" && segments.length === 3) {
-    const sha256 = segments[2]!
-    return do {
+    // PUT /v1/blobs/:sha256
+    if (method === "PUT" && segments[0] === "v1" && segments[1] === "blobs" && segments.length === 3) {
+      const sha256 = segments[2]!
       const bytes = try(
         async (req) => new Uint8Array(await req.arrayBuffer()),
-        (cause) => new PiperStorageError({ operation: "http.putBlob.body", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "http.putBlob.body", message: String(cause), cause }),
         request
       )
-      const stored = Piper.putBlob(bytes, sha256 === "auto" ? undefined : sha256)
-      sync((h, sz) => Response.json({ sha256: h, size: sz }, { status: 201 }), stored, bytes.byteLength)
-    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
-  }
+      const stored = Hub.putBlob(actor, bytes, sha256 === "auto" ? undefined : sha256)
+      return sync((h, sz) => Response.json({ sha256: h, size: sz }, { status: 201 }), stored, bytes.byteLength)
+    }
 
-  // GET /v1/sandboxes/:id
-  if (method === "GET" && segments[0] === "v1" && segments[1] === "sandboxes" && segments.length === 3) {
-    const sandboxId = segments[2]!
-    return do {
-      const sbx = Piper.getSandbox(actor, sandboxId)
-      sync((s) => Response.json(s), sbx)
-    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
-  }
+    // GET /v1/sandboxes/:id
+    if (method === "GET" && segments[0] === "v1" && segments[1] === "sandboxes" && segments.length === 3) {
+      const sandboxId = segments[2]!
+      const sbx = Hub.getSandbox(actor, sandboxId)
+      return sync((s) => Response.json(s), sbx)
+    }
 
-  // POST /v1/sandboxes
-  if (method === "POST" && segments[0] === "v1" && segments[1] === "sandboxes" && segments.length === 2) {
-    return do {
+    // POST /v1/sandboxes
+    if (method === "POST" && segments[0] === "v1" && segments[1] === "sandboxes" && segments.length === 2) {
       const body = try(
         async (req) => (await req.json()) as { sandboxId?: string; mounts?: ReadonlyArray<{ repoId: string; ref?: string }> },
-        (cause) => new PiperStorageError({ operation: "http.createSandbox.json", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "http.createSandbox.json", message: String(cause), cause }),
         request
       )
-      const sbx = Piper.createSandbox({
+      const sbx = Hub.createSandbox({
         actor,
         ...(body.sandboxId !== undefined ? { sandboxId: body.sandboxId } : {}),
         ...(body.mounts !== undefined ? { mounts: body.mounts } : {})
       })
-      sync((s) => Response.json(s, { status: 201 }), sbx)
-    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
-  }
+      return sync((s) => Response.json(s, { status: 201 }), sbx)
+    }
 
-  // POST /v1/sandboxes/:id/fork
-  if (method === "POST" && segments[0] === "v1" && segments[1] === "sandboxes" && segments[3] === "fork" && segments.length === 4) {
-    const sourceSandboxId = segments[2]!
-    return do {
+    // POST /v1/sandboxes/:id/fork
+    if (method === "POST" && segments[0] === "v1" && segments[1] === "sandboxes" && segments[3] === "fork" && segments.length === 4) {
+      const sourceSandboxId = segments[2]!
       const body = try(
         async (req) => {
           const text = await req.text()
           return text.length > 0 ? (JSON.parse(text) as { newSandboxId?: string }) : {}
         },
-        (cause) => new PiperStorageError({ operation: "http.forkSandbox.json", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "http.forkSandbox.json", message: String(cause), cause }),
         request
       )
-      const forked = Piper.forkSandbox({
+      const forked = Hub.forkSandbox({
         actor,
         sourceSandboxId,
         ...(body.newSandboxId !== undefined ? { newSandboxId: body.newSandboxId } : {})
       })
-      sync((s) => Response.json(s, { status: 201 }), forked)
-    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
-  }
+      return sync((s) => Response.json(s, { status: 201 }), forked)
+    }
 
-  // PUT /v1/sandboxes/:id/overlay
-  if (method === "PUT" && segments[0] === "v1" && segments[1] === "sandboxes" && segments[3] === "overlay" && segments.length === 4) {
-    const sandboxId = segments[2]!
-    return do {
+    // PUT /v1/sandboxes/:id/overlay
+    if (method === "PUT" && segments[0] === "v1" && segments[1] === "sandboxes" && segments[3] === "overlay" && segments.length === 4) {
+      const sandboxId = segments[2]!
       const body = try(
         async (req) =>
           (await req.json()) as {
             mounts?: ReadonlyArray<SandboxMountRecord>
             overlay: ReadonlyArray<OverlayEntryRecord>
           },
-        (cause) => new PiperStorageError({ operation: "http.saveOverlay.json", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "http.saveOverlay.json", message: String(cause), cause }),
         request
       )
-      const updated = Piper.saveOverlay({
+      const updated = Hub.saveOverlay({
         actor,
         sandboxId,
         ...(body.mounts !== undefined ? { mounts: body.mounts } : {}),
         overlay: body.overlay
       })
-      sync((s) => Response.json(s), updated)
-    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
-  }
+      return sync((s) => Response.json(s), updated)
+    }
 
-  // GET /v1/stores/:manager/:key/tree.sfs1
-  if (method === "GET" && segments[0] === "v1" && segments[1] === "stores" && segments[4] === "tree.sfs1" && segments.length === 5) {
-    const manager = segments[2] as "pnpm" | "bun"
-    const key = segments[3]!
-    return do {
-      const bytes = Piper.getPackageStoreSfs1(manager, key)
-      sync(
-        (b) =>
-          new Response(new Uint8Array(b), {
-            status: 200,
-            headers: { "content-type": "application/octet-stream" }
-          }),
-        bytes
-      )
-    } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
+    return sync(() => Response.json({ error: "not found" }, { status: 404 }))
+  } catch (e) {
+    return sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
   }
-
-  return sync(() => Response.json({ error: "not found" }, { status: 404 }))
 }
 
-export function makePiperHttpPeer(baseUrl: string): PeerHubClient {
+export function makeHubHttpPeer(baseUrl: string, bearerToken?: string): PeerHubClient {
   const cleanBase = baseUrl.replace(/\/+$/, "")
   return {
     resolveRef(actor, repoId, ref) {
       const [org, repo] = repoId.split("/")
       return try(
-        async (base, o, r, rf, act) => {
-          const res = await fetch(`${base}/v1/repos/${encodeURIComponent(o!)}/${encodeURIComponent(r!)}/refs/${rf}`, {
-            headers: { "x-smithers-actor": act }
-          })
+        async (base, o, r, rf, act, tok) => {
+          const headers: Record<string, string> = tok !== undefined ? { authorization: `Bearer ${tok}` } : { "x-smithers-actor": act }
+          const res = await fetch(`${base}/v1/repos/${encodeURIComponent(o!)}/${encodeURIComponent(r!)}/refs/${rf}`, { headers })
           if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`)
           return (await res.json()) as ResolvedRef
         },
-        (cause) => new PiperStorageError({ operation: "peer.resolveRef", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "peer.resolveRef", message: String(cause), cause }),
         cleanBase,
         org,
         repo,
         ref,
-        actor
+        actor,
+        bearerToken
       )
     },
     getCommit(actor, repoId, commitId) {
       const [org, repo] = repoId.split("/")
       return try(
-        async (base, o, r, cid, act) => {
-          const res = await fetch(`${base}/v1/repos/${encodeURIComponent(o!)}/${encodeURIComponent(r!)}/commits/${encodeURIComponent(cid)}`, {
-            headers: { "x-smithers-actor": act }
-          })
+        async (base, o, r, cid, act, tok) => {
+          const headers: Record<string, string> = tok !== undefined ? { authorization: `Bearer ${tok}` } : { "x-smithers-actor": act }
+          const res = await fetch(`${base}/v1/repos/${encodeURIComponent(o!)}/${encodeURIComponent(r!)}/commits/${encodeURIComponent(cid)}`, { headers })
           if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`)
           return (await res.json()) as CommitRecord
         },
-        (cause) => new PiperStorageError({ operation: "peer.getCommit", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "peer.getCommit", message: String(cause), cause }),
         cleanBase,
         org,
         repo,
         commitId,
-        actor
+        actor,
+        bearerToken
       )
     },
     getTreeSfs1(actor, repoId, commitId) {
       const [org, repo] = repoId.split("/")
       return try(
-        async (base, o, r, cid, act) => {
-          const res = await fetch(`${base}/v1/repos/${encodeURIComponent(o!)}/${encodeURIComponent(r!)}/commits/${encodeURIComponent(cid)}/tree.sfs1`, {
-            headers: { "x-smithers-actor": act }
-          })
+        async (base, o, r, cid, act, tok) => {
+          const headers: Record<string, string> = tok !== undefined ? { authorization: `Bearer ${tok}` } : { "x-smithers-actor": act }
+          const res = await fetch(`${base}/v1/repos/${encodeURIComponent(o!)}/${encodeURIComponent(r!)}/commits/${encodeURIComponent(cid)}/tree.sfs1`, { headers })
           if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`)
           return new Uint8Array(await res.arrayBuffer())
         },
-        (cause) => new PiperStorageError({ operation: "peer.getTreeSfs1", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "peer.getTreeSfs1", message: String(cause), cause }),
         cleanBase,
         org,
         repo,
         commitId,
-        actor
+        actor,
+        bearerToken
       )
     },
     getBlob(actor, sha256) {
       return try(
-        async (base, h, act) => {
-          const res = await fetch(`${base}/v1/blobs/${encodeURIComponent(h)}`, {
-            headers: { "x-smithers-actor": act }
-          })
+        async (base, h, act, tok) => {
+          const headers: Record<string, string> = tok !== undefined ? { authorization: `Bearer ${tok}` } : { "x-smithers-actor": act }
+          const res = await fetch(`${base}/v1/blobs/${encodeURIComponent(h)}`, { headers })
           if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`)
           return new Uint8Array(await res.arrayBuffer())
         },
-        (cause) => new PiperStorageError({ operation: "peer.getBlob", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "peer.getBlob", message: String(cause), cause }),
         cleanBase,
         sha256,
-        actor
+        actor,
+        bearerToken
       )
     }
   }
 }
 
-export interface NodePiperServerHandle {
+export interface NodeHubServerHandle {
   url: string
   port: number
   close(): Promise<void>
 }
 
-export function startNodePiperServer(port = 0, host = "127.0.0.1"): NodePiperServerHandle!PiperStorageError!Piper {
-  const piperService = Piper()
+export function startNodeHubServer(
+  port = 0,
+  host = "127.0.0.1",
+  options: HubHttpOptions = { allowUnsignedDevActor: true }
+): NodeHubServerHandle!HubStorageError!Hub {
+  const hubService = Hub()
   return try(
-    async (handler, svc, p, h) => {
+    async (handler, svc, p, h, opts) => {
       const server = nodeHttp.createServer(async (req, res) => {
         try {
           const chunks: Buffer[] = []
@@ -363,7 +484,7 @@ export function startNodePiperServer(port = 0, host = "127.0.0.1"): NodePiperSer
             ...(method !== "GET" && method !== "HEAD" ? { body: bodyBytes } : {})
           })
           const webRes = await Effect.runPromise(
-            Effect.provideService(handler(webReq), Piper, svc)
+            Effect.provideService(handler(webReq, opts), Hub, svc)
           )
           res.statusCode = webRes.status
           webRes.headers.forEach((val, key) => res.setHeader(key, val))
@@ -391,10 +512,11 @@ export function startNodePiperServer(port = 0, host = "127.0.0.1"): NodePiperSer
           })
       }
     },
-    (cause) => new PiperStorageError({ operation: "http.listen", message: String(cause), cause }),
-    handlePiperRequest,
-    piperService,
+    (cause) => new HubStorageError({ operation: "http.listen", message: String(cause), cause }),
+    handleHubRequest,
+    hubService,
     port,
-    host
+    host,
+    options
   )
 }

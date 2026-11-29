@@ -1,14 +1,14 @@
 /**
- * Typed Effect error hierarchy for Layer 1 (Piper).
+ * Typed Effect error hierarchy for Layer 1 (`@smithers/hub`).
  */
 
-export error PiperNotFoundError {
+export error HubNotFoundError {
   kind: "repo" | "ref" | "commit" | "blob" | "sandbox" | "stack" | "store"
   id: string
   message: string
 }
 
-export error PiperPermissionError {
+export error HubPermissionError {
   actor: string
   repo: string
   action: "read" | "write" | "land" | "admin"
@@ -16,28 +16,42 @@ export error PiperPermissionError {
   message: string
 }
 
-export error PiperConflictError {
+export error HubAuthError {
+  reason: "missing" | "malformed" | "invalid_signature" | "expired" | "scope_denied"
+  message: string
+}
+
+export error HubConflictError {
   repo: string
   ref: string
   expected?: string
   actual?: string
+  conflicts?: ReadonlyArray<string>
   message: string
 }
 
-export error PiperStorageError {
+export error HubCorruptionError {
+  expectedSha256: string
+  actualSha256: string
+  message: string
+}
+
+export error HubStorageError {
   operation: string
   message: string
   cause?: unknown
 }
 
-export error PiperInvalidInputError {
+export error HubInvalidInputError {
   field: string
   message: string
 }
 
-export type PiperError =
-  | PiperNotFoundError
-  | PiperPermissionError
-  | PiperConflictError
-  | PiperStorageError
-  | PiperInvalidInputError
+export type HubError =
+  | HubNotFoundError
+  | HubPermissionError
+  | HubAuthError
+  | HubConflictError
+  | HubCorruptionError
+  | HubStorageError
+  | HubInvalidInputError

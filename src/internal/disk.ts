@@ -2,7 +2,9 @@ import * as nodeFs from "node:fs"
 import * as nodePath from "node:path"
 import { sha256Hex } from "../GitFormat.ts"
 
-function validateSha256(hash: string): string {
+export const DEFAULT_MAX_BLOB_BYTES = 64 * 1024 * 1024 // 64 MiB
+
+export function validateSha256(hash: string): string {
   const lower = hash.toLowerCase()
   if (!/^[0-9a-f]{64}$/.test(lower)) {
     throw new Error(`invalid sha256 digest: "${hash}"`)
@@ -15,7 +17,15 @@ export function diskBlobPath(rootDir: string, hash: string): string {
   return nodePath.join(rootDir, clean.slice(0, 2), clean.slice(2, 4), clean)
 }
 
-export function diskPutBlob(rootDir: string, bytes: Uint8Array, expectedHash?: string): string {
+export function diskPutBlob(
+  rootDir: string,
+  bytes: Uint8Array,
+  expectedHash?: string,
+  maxBytes = DEFAULT_MAX_BLOB_BYTES
+): string {
+  if (bytes.byteLength > maxBytes) {
+    throw new Error(`blob size ${bytes.byteLength} exceeds max ${maxBytes}`)
+  }
   const digest = sha256Hex(bytes)
   if (expectedHash !== undefined && validateSha256(expectedHash) !== digest) {
     throw new Error(`sha256 mismatch: expected ${expectedHash}, computed ${digest}`)

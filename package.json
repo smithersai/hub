@@ -1,11 +1,14 @@
 {
-  "name": "@smithers/piper",
-  "version": "0.1.0",
-  "description": "Platform-agnostic Layer 1 CitC VCS Hub, content-addressed ObjectStore, MetadataStore, hub-to-hub sync, and Smithers pnpm/bun store registry in Effect v4 & VibeLang",
+  "name": "@smithers/hub",
+  "version": "1.0.0",
+  "description": "Platform-agnostic Layer 1 CitC VCS Hub: content-addressed ObjectStore, MetadataStore, signed auth, scoped blob ACLs, 3-way stack rebase, hub-to-hub sync, and Smithers pnpm/bun store registry in Effect v4 & VibeLang",
   "license": "MIT",
   "type": "module",
   "main": "./dist/esm/index.js",
   "types": "./dist/esm/index.d.ts",
+  "bin": {
+    "smithers-hub": "./bin/hub-server.mjs"
+  },
   "exports": {
     "./package.json": "./package.json",
     ".": {
@@ -16,9 +19,17 @@
       "types": "./dist/esm/Errors.d.ts",
       "import": "./dist/esm/Errors.js"
     },
+    "./Auth": {
+      "types": "./dist/esm/Auth.d.ts",
+      "import": "./dist/esm/Auth.js"
+    },
     "./Manifest": {
       "types": "./dist/esm/Manifest.d.ts",
       "import": "./dist/esm/Manifest.js"
+    },
+    "./Merge": {
+      "types": "./dist/esm/Merge.d.ts",
+      "import": "./dist/esm/Merge.js"
     },
     "./ObjectStore": {
       "types": "./dist/esm/ObjectStore.d.ts",
@@ -28,21 +39,21 @@
       "types": "./dist/esm/MetadataStore.d.ts",
       "import": "./dist/esm/MetadataStore.js"
     },
-    "./Piper": {
-      "types": "./dist/esm/Piper.d.ts",
-      "import": "./dist/esm/Piper.js"
+    "./Hub": {
+      "types": "./dist/esm/Hub.d.ts",
+      "import": "./dist/esm/Hub.js"
     },
     "./Http": {
       "types": "./dist/esm/Http.d.ts",
       "import": "./dist/esm/Http.js"
     },
-    "./GitBridge": {
-      "types": "./dist/esm/GitBridge.d.ts",
-      "import": "./dist/esm/GitBridge.js"
-    },
     "./PackageStore": {
       "types": "./dist/esm/PackageStore.d.ts",
       "import": "./dist/esm/PackageStore.js"
+    },
+    "./CloudflareWorker": {
+      "types": "./dist/esm/CloudflareWorker.d.ts",
+      "import": "./dist/esm/CloudflareWorker.js"
     }
   },
   "engines": {

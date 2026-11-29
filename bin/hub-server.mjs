@@ -1,30 +1,36 @@
 #!/usr/bin/env node
 /**
- * Local persistent Layer 1 (Piper) Hub daemon.
- * Usage: node bin/piper-hub.mjs --dir /path/to/state --port 7780
+ * Local persistent Layer 1 (`@smithers/hub`) daemon.
+ * Usage:
+ *   smithers-hub --dir /path/to/state --port 7780 --secret <hmac-secret>
+ *   smithers-hub --dir /path/to/state --port 7780 --dev-unsigned
  */
 import * as nodePath from "node:path"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import {
+  HubLive,
   MetadataStoreSqlite,
   ObjectStoreDisk,
-  PiperLive,
-  startNodePiperServer
+  startNodeHubServer
 } from "../dist/esm/index.js"
 
 const args = process.argv.slice(2)
-let dataDir = nodePath.join(process.cwd(), ".piper-data")
+let dataDir = nodePath.join(process.cwd(), ".hub-data")
 let port = 7780
 let host = "127.0.0.1"
+let authSecret = process.env.SMITHERS_HUB_AUTH_SECRET
+let allowUnsignedDevActor = false
 
 for (let i = 0; i < args.length; i++) {
   if (args[i] === "--dir" && args[i + 1]) dataDir = args[++i]
   else if (args[i] === "--port" && args[i + 1]) port = Number(args[++i])
   else if (args[i] === "--host" && args[i + 1]) host = args[++i]
+  else if (args[i] === "--secret" && args[i + 1]) authSecret = args[++i]
+  else if (args[i] === "--dev-unsigned") allowUnsignedDevActor = true
 }
 
-const layer = PiperLive.pipe(
+const layer = HubLive.pipe(
   Layer.provide(
     Layer.mergeAll(
       ObjectStoreDisk(nodePath.join(dataDir, "objects")),
@@ -33,7 +39,15 @@ const layer = PiperLive.pipe(
   )
 )
 
-const server = await Effect.runPromise(Effect.provide(startNodePiperServer(port, host), layer))
+const server = await Effect.runPromise(
+  Effect.provide(
+    startNodeHubServer(port, host, {
+      ...(authSecret !== undefined ? { authSecret } : {}),
+      allowUnsignedDevActor
+    }),
+    layer
+  )
+)
 process.stdout.write(`${JSON.stringify({ ready: true, url: server.url, port: server.port, dataDir })}\n`)
 
 const shutdown = async () => {

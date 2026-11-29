@@ -1,0 +1,141 @@
+/**
+ * Property-based / Fuzz test for Layer 1 (`@smithers/hub`) state machine invariants.
+ *
+ * Exercises 400 randomized multi-actor operations across public & private repos,
+ * asserting every formal invariant (ACL protection on main, private repo/blob isolation,
+ * O(1) fork non-interference, CAS conflict detection, and stack rebase soundness).
+ */
+import { describe, expect, it } from "@effect/vitest"
+import { Hub, HubLive, MetadataStoreMemory, ObjectStoreMemory } from "../src/index.ts"
+
+const MemLayer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreMemory(), MetadataStoreMemory)))
+
+function makeRng(seed: number): () => number {
+  let s = seed >>> 0
+  return () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0
+    return s
+  }
+}
+
+describe("@smithers/hub property & fuzz invariants", () => {
+  it.effect("preserves ACL, private isolation, fork, and CAS invariants across 400 randomized steps", () => {
+    provide MemLayer {
+      const next = sync((mk) => mk(0x20261128), makeRng)
+      const actors = ["will", "alice", "bob", "eve"] as const
+      const repos = [
+        { org: "smithersai", name: "pub", vis: "public" as const, owner: "will" },
+        { org: "smithersai", name: "priv", vis: "private" as const, owner: "alice" }
+      ]
+
+      for (const r of repos) {
+        Hub.createRepo({ actor: r.owner, org: r.org, name: r.name, visibility: r.vis })
+      }
+      Hub.grantRole({ actor: "will", repoId: "smithersai/pub", targetActor: "bob", role: "contributor" })
+      Hub.grantRole({ actor: "alice", repoId: "smithersai/priv", targetActor: "bob", role: "viewer" })
+
+      const sandboxes: Array<string> = []
+      const privBlobShas: Array<string> = []
+
+      for (let step = 0; step < 400; step++) {
+        const op = sync((fn) => fn() % 6, next)
+        const actor = actors[sync((fn) => fn() % 4, next)]!
+        const repoInfo = repos[sync((fn) => fn() % 2, next)]!
+        const repoId = `${repoInfo.org}/${repoInfo.name}`
+        const role = Hub.getRole(actor, repoId)
+
+        if (op === 0) {
+          // Attempt commit to main -> MUST succeed iff role === "maintainer"
+          const bytes = sync((st) => new TextEncoder().encode(`step=${st}\n`), step)
+          const sha = Hub.putBlob(actor, bytes)
+          const res = exit(
+            Hub.commit({
+              actor,
+              repoId,
+              targetRef: "main",
+              message: `step ${step}`,
+              delta: [{ path: `f${step % 5}.txt`, op: "put", mode: 0o100644, size: bytes.byteLength, sha256: sha }]
+            })
+          )
+          if (role === "maintainer") {
+            expect(Exit.isSuccess(res)).toBe(true)
+            if (repoInfo.vis === "private") {
+              sync((arr, h) => arr.push(h), privBlobShas, sha)
+            }
+          } else {
+            expect(Exit.isFailure(res)).toBe(true)
+          }
+        } else if (op === 1) {
+          // Verify unauthorized actor ("eve") NEVER reads private repo or its blobs
+          expect(Exit.isFailure(exit(Hub.resolveRef("eve", "smithersai/priv", "main")))).toBe(true)
+          const lastPrivSha = sync((arr) => arr[arr.length - 1], privBlobShas)
+          if (lastPrivSha !== undefined) {
+            expect(Exit.isFailure(exit(Hub.getBlob("eve", lastPrivSha)))).toBe(true)
+          }
+        } else if (op === 2) {
+          // Create sandbox & verify O(1) fork preserves parent untouched
+          if (role !== undefined) {
+            const sbx = Hub.createSandbox({ actor, mounts: [{ repoId, ref: "main" }] })
+            const bytes = sync((st) => new TextEncoder().encode(`overlay-${st}`), step)
+            const sha = Hub.putBlob(actor, bytes)
+            Hub.saveOverlay({
+              actor,
+              sandboxId: sbx.sandboxId,
+              overlay: [{ repoId, path: "dirty.txt", op: "put", mode: 0o100644, size: bytes.byteLength, sha256: sha }]
+            })
+            sync((arr, id) => arr.push(id), sandboxes, sbx.sandboxId)
+
+            // Fork as bob (who has read access to both repos!)
+            const forked = Hub.forkSandbox({ actor: "bob", sourceSandboxId: sbx.sandboxId })
+            expect(forked.overlay.length).toBe(1)
+            expect(forked.mounts[0]?.writable).toBe(true)
+            // Parent sandbox overlay unchanged
+            const parentAfter = Hub.getSandbox(actor, sbx.sandboxId)
+            expect(parentAfter.overlay.length).toBe(1)
+          }
+        } else if (op === 3) {
+          // Create stack, commit to stack, attempt land as actor
+          if (role !== undefined) {
+            const stk = Hub.createStack({ actor, repoId })
+            const bytes = sync((st) => new TextEncoder().encode(`stack-${st}`), step)
+            const sha = Hub.putBlob(actor, bytes)
+            Hub.commit({
+              actor,
+              repoId,
+              targetRef: stk.headRef,
+              message: "stack commit",
+              delta: [{ path: `s${step % 4}.txt`, op: "put", mode: 0o100644, size: bytes.byteLength, sha256: sha }]
+            })
+            const landRes = exit(Hub.landStack({ actor, repoId, stackId: stk.stackId }))
+            if (role === "maintainer") {
+              expect(Exit.isSuccess(landRes)).toBe(true)
+            } else {
+              expect(Exit.isFailure(landRes)).toBe(true)
+            }
+          }
+        } else if (op === 4) {
+          // Verify stale CAS always rejected
+          if (role === "maintainer") {
+            const bytes = sync((st) => new TextEncoder().encode(`cas-${st}`), step)
+            const sha = Hub.putBlob(actor, bytes)
+            const res = exit(
+              Hub.commit({
+                actor,
+                repoId,
+                targetRef: "main",
+                expectedHeadCommitId: "deadbeef".repeat(5),
+                message: "stale cas",
+                delta: [{ path: "cas.txt", op: "put", mode: 0o100644, size: bytes.byteLength, sha256: sha }]
+              })
+            )
+            expect(Exit.isFailure(res)).toBe(true)
+          }
+        } else {
+          // Verify Hub.resolveRef matches role visibility
+          const res = exit(Hub.resolveRef(actor, repoId, "main"))
+          expect(Exit.isSuccess(res)).toBe(role !== undefined)
+        }
+      }
+    }
+  })
+})

@@ -7,7 +7,7 @@ export interface SqliteHandle {
   readonly close: () => void
 }
 
-export function openPiperSqlite(filePath: string): SqliteHandle {
+export function openHubSqlite(filePath: string): SqliteHandle {
   if (filePath !== ":memory:") {
     nodeFs.mkdirSync(nodePath.dirname(filePath), { recursive: true })
   }
@@ -15,6 +15,7 @@ export function openPiperSqlite(filePath: string): SqliteHandle {
   db.exec(`
     PRAGMA journal_mode = WAL;
     PRAGMA synchronous = NORMAL;
+    PRAGMA busy_timeout = 5000;
     CREATE TABLE IF NOT EXISTS kv (
       namespace TEXT NOT NULL,
       key TEXT NOT NULL,

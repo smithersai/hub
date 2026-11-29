@@ -1,12 +1,9 @@
 /**
- * Injected mutable MetadataStore service for Layer 1 (Piper).
- *
- * Stores repos, commits, refs/bookmarks, stacked changesets, per-repo ACLs,
- * durable sandbox manifests (base commits + dirty overlays), and package stores.
+ * Injected mutable MetadataStore service for Layer 1 (`@smithers/hub`).
  */
-import { PiperStorageError } from "./Errors.vibe"
+import { HubStorageError } from "./Errors.vibe"
 import type { EntryKind } from "./Manifest.ts"
-import { kvDelete, kvGet, kvList, kvPut, openPiperSqlite } from "./internal/sqlite.ts"
+import { kvDelete, kvGet, kvList, kvPut, openHubSqlite } from "./internal/sqlite.ts"
 
 export type RepoRole = "maintainer" | "contributor" | "viewer"
 
@@ -98,10 +95,10 @@ export interface SqlExecutor {
 }
 
 export service MetadataStore {
-  get(namespace: string, key: string): string | undefined!PiperStorageError
-  put(namespace: string, key: string, valueJson: string): void!PiperStorageError
-  del(namespace: string, key: string): void!PiperStorageError
-  list(namespace: string, prefix?: string): ReadonlyArray<string>!PiperStorageError
+  get(namespace: string, key: string): string | undefined!HubStorageError
+  put(namespace: string, key: string, valueJson: string): void!HubStorageError
+  del(namespace: string, key: string): void!HubStorageError
+  list(namespace: string, prefix?: string): ReadonlyArray<string>!HubStorageError
 }
 
 export const MetadataStoreMemory = Layer.effect(MetadataStore) {
@@ -152,8 +149,8 @@ export const MetadataStoreMemory = Layer.effect(MetadataStore) {
 export function MetadataStoreSqlite(filePath: string) {
   return Layer.effect(MetadataStore) {
     const handle = try(
-      (p) => openPiperSqlite(p),
-      (cause) => new PiperStorageError({ operation: "metadata.sqlite.open", message: String(cause), cause }),
+      (p) => openHubSqlite(p),
+      (cause) => new HubStorageError({ operation: "metadata.sqlite.open", message: String(cause), cause }),
       filePath
     )
     return {
@@ -163,7 +160,7 @@ export function MetadataStoreSqlite(filePath: string) {
             const val = kvGet<unknown>(h, ns, k)
             return val === undefined ? undefined : JSON.stringify(val)
           },
-          (cause) => new PiperStorageError({ operation: "metadata.sqlite.get", message: String(cause), cause }),
+          (cause) => new HubStorageError({ operation: "metadata.sqlite.get", message: String(cause), cause }),
           handle,
           namespace,
           key
@@ -172,7 +169,7 @@ export function MetadataStoreSqlite(filePath: string) {
       put(namespace, key, valueJson) {
         try(
           (h, ns, k, v) => kvPut(h, ns, k, JSON.parse(v)),
-          (cause) => new PiperStorageError({ operation: "metadata.sqlite.put", message: String(cause), cause }),
+          (cause) => new HubStorageError({ operation: "metadata.sqlite.put", message: String(cause), cause }),
           handle,
           namespace,
           key,
@@ -182,7 +179,7 @@ export function MetadataStoreSqlite(filePath: string) {
       del(namespace, key) {
         try(
           (h, ns, k) => kvDelete(h, ns, k),
-          (cause) => new PiperStorageError({ operation: "metadata.sqlite.del", message: String(cause), cause }),
+          (cause) => new HubStorageError({ operation: "metadata.sqlite.del", message: String(cause), cause }),
           handle,
           namespace,
           key
@@ -191,7 +188,7 @@ export function MetadataStoreSqlite(filePath: string) {
       list(namespace, prefix) {
         return try(
           (h, ns, p) => kvList<unknown>(h, ns, p).map((v) => JSON.stringify(v)),
-          (cause) => new PiperStorageError({ operation: "metadata.sqlite.list", message: String(cause), cause }),
+          (cause) => new HubStorageError({ operation: "metadata.sqlite.list", message: String(cause), cause }),
           handle,
           namespace,
           prefix
@@ -206,7 +203,7 @@ export function MetadataStoreSql(executor: SqlExecutor) {
     get(namespace, key) {
       return try(
         async (ex, ns, k) => ex.get(ns, k),
-        (cause) => new PiperStorageError({ operation: "metadata.sql.get", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "metadata.sql.get", message: String(cause), cause }),
         executor,
         namespace,
         key
@@ -215,7 +212,7 @@ export function MetadataStoreSql(executor: SqlExecutor) {
     put(namespace, key, valueJson) {
       try(
         async (ex, ns, k, v) => ex.put(ns, k, v),
-        (cause) => new PiperStorageError({ operation: "metadata.sql.put", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "metadata.sql.put", message: String(cause), cause }),
         executor,
         namespace,
         key,
@@ -225,7 +222,7 @@ export function MetadataStoreSql(executor: SqlExecutor) {
     del(namespace, key) {
       try(
         async (ex, ns, k) => ex.del(ns, k),
-        (cause) => new PiperStorageError({ operation: "metadata.sql.del", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "metadata.sql.del", message: String(cause), cause }),
         executor,
         namespace,
         key
@@ -234,7 +231,7 @@ export function MetadataStoreSql(executor: SqlExecutor) {
     list(namespace, prefix) {
       return try(
         async (ex, ns, p) => ex.list(ns, p),
-        (cause) => new PiperStorageError({ operation: "metadata.sql.list", message: String(cause), cause }),
+        (cause) => new HubStorageError({ operation: "metadata.sql.list", message: String(cause), cause }),
         executor,
         namespace,
         prefix
