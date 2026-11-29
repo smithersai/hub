@@ -9,7 +9,7 @@ import { sha256Hex } from "./GitFormat.ts"
 import { DEFAULT_MAX_BLOB_BYTES, diskGetBlob, diskHasBlob, diskPutBlob, validateSha256 } from "./internal/disk.ts"
 
 export interface R2BucketBinding {
-  get(key: string): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>
+  get(key: string): Promise<{ size?: number; arrayBuffer(): Promise<ArrayBuffer> } | null>
   put(key: string, value: Uint8Array): Promise<unknown>
   head(key: string): Promise<unknown | null>
 }
@@ -206,15 +206,23 @@ export function ObjectStoreR2(bucket: R2BucketBinding, prefix = "blobs/", maxByt
         sha256
       )
       const bytes = try(
-        async (b, p, k) => {
+        async (b, p, k, limit) => {
           const obj = await b.get(`${p}${k}`)
           if (obj === null) return undefined
-          return new Uint8Array(await obj.arrayBuffer())
+          if (typeof obj.size === "number" && obj.size > limit) {
+            throw new Error(`R2 blob ${k} size ${obj.size} exceeds limit ${limit}`)
+          }
+          const arr = new Uint8Array(await obj.arrayBuffer())
+          if (arr.byteLength > limit) {
+            throw new Error(`R2 blob ${k} length ${arr.byteLength} exceeds limit ${limit}`)
+          }
+          return arr
         },
         (cause) => new HubStorageError({ operation: "objectStore.r2.get", message: String(cause), cause }),
         bucket,
         prefix,
-        clean
+        clean,
+        maxBytes
       )
       if (bytes === undefined) {
         throw new HubNotFoundError({ kind: "blob", id: clean, message: `blob ${clean} not found in R2` })

@@ -1,27 +1,30 @@
 /**
  * Property-based / Fuzz test for Layer 1 (`@smithers/hub`) state machine invariants.
  *
- * Exercises 400 randomized multi-actor operations across public & private repos,
- * asserting every formal invariant (ACL protection on main, private repo/blob isolation,
- * O(1) fork non-interference, CAS conflict detection, and stack rebase soundness).
+ * Uses xorshift32 PRNG (avoiding LCG low-bit parity correlation) and asserts non-zero
+ * execution counts for EVERY invariant branch (main ACL rejection, private blob isolation,
+ * failed exfiltration non-mutation, O(1) fork non-interference, stale CAS rejection, and
+ * stack landing ACLs).
  */
 import { describe, expect, it } from "@effect/vitest"
 import { Hub, HubLive, MetadataStoreMemory, ObjectStoreMemory } from "../src/index.ts"
 
 const MemLayer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreMemory(), MetadataStoreMemory)))
 
-function makeRng(seed: number): () => number {
-  let s = seed >>> 0
+function makeXorshift32(seed: number): () => number {
+  let x = (seed >>> 0) || 0x9e3779b9
   return () => {
-    s = (Math.imul(s, 1664525) + 1013904223) >>> 0
-    return s
+    x ^= x << 13
+    x ^= x >>> 17
+    x ^= x << 5
+    return x >>> 0
   }
 }
 
 describe("@smithers/hub property & fuzz invariants", () => {
-  it.effect("preserves ACL, private isolation, fork, and CAS invariants across 400 randomized steps", () => {
+  it.effect("preserves ACL, private isolation, fork, and CAS invariants across 600 non-vacuous steps", () => {
     provide MemLayer {
-      const next = sync((mk) => mk(0x20261128), makeRng)
+      const next = sync((mk) => mk(0x20261128), makeXorshift32)
       const actors = ["will", "alice", "bob", "eve"] as const
       const repos = [
         { org: "smithersai", name: "pub", vis: "public" as const, owner: "will" },
@@ -34,10 +37,27 @@ describe("@smithers/hub property & fuzz invariants", () => {
       Hub.grantRole({ actor: "will", repoId: "smithersai/pub", targetActor: "bob", role: "contributor" })
       Hub.grantRole({ actor: "alice", repoId: "smithersai/priv", targetActor: "bob", role: "viewer" })
 
-      const sandboxes: Array<string> = []
-      const privBlobShas: Array<string> = []
+      // Seed an explicit private blob upfront so isolation checks are guaranteed non-vacuous
+      const seedPriv = sync(() => new TextEncoder().encode("seed-private-secret"))
+      const seedPrivSha = Hub.putBlob("alice", seedPriv)
+      Hub.commit({
+        actor: "alice",
+        repoId: "smithersai/priv",
+        targetRef: "main",
+        message: "seed private",
+        delta: [{ path: "seed.txt", op: "put", sha256: seedPrivSha }]
+      })
 
-      for (let step = 0; step < 400; step++) {
+      const privBlobShas: Array<string> = [seedPrivSha]
+      let mainCommitsOk = 0
+      let mainCommitsRejected = 0
+      let privateBlobDenials = 0
+      let forkChecks = 0
+      let stackLandOk = 0
+      let stackLandRejected = 0
+      let staleCasRejected = 0
+
+      for (let step = 0; step < 600; step++) {
         const op = sync((fn) => fn() % 6, next)
         const actor = actors[sync((fn) => fn() % 4, next)]!
         const repoInfo = repos[sync((fn) => fn() % 2, next)]!
@@ -59,23 +79,36 @@ describe("@smithers/hub property & fuzz invariants", () => {
           )
           if (role === "maintainer") {
             expect(Exit.isSuccess(res)).toBe(true)
+            mainCommitsOk += 1
             if (repoInfo.vis === "private") {
               sync((arr, h) => arr.push(h), privBlobShas, sha)
             }
           } else {
             expect(Exit.isFailure(res)).toBe(true)
+            mainCommitsRejected += 1
           }
         } else if (op === 1) {
           // Verify unauthorized actor ("eve") NEVER reads private repo or its blobs
           expect(Exit.isFailure(exit(Hub.resolveRef("eve", "smithersai/priv", "main")))).toBe(true)
-          const lastPrivSha = sync((arr) => arr[arr.length - 1], privBlobShas)
-          if (lastPrivSha !== undefined) {
-            expect(Exit.isFailure(exit(Hub.getBlob("eve", lastPrivSha)))).toBe(true)
-          }
+          const lastPrivSha = sync((arr) => arr[arr.length - 1]!, privBlobShas)
+          expect(Exit.isFailure(exit(Hub.getBlob("eve", lastPrivSha)))).toBe(true)
+          // Verify eve cannot steal private blob by referencing it in a public commit
+          const stealRes = exit(
+            Hub.commit({
+              actor: "eve",
+              repoId: "smithersai/pub",
+              targetRef: `stacks/eve/steal_${step}`,
+              message: "steal",
+              delta: [{ path: "x.txt", op: "put", sha256: lastPrivSha }]
+            })
+          )
+          expect(Exit.isFailure(stealRes)).toBe(true)
+          expect(Exit.isFailure(exit(Hub.getBlob("eve", lastPrivSha)))).toBe(true)
+          privateBlobDenials += 1
         } else if (op === 2) {
-          // Create sandbox & verify O(1) fork preserves parent untouched
+          // Create sandbox (shared with bob) & verify O(1) fork preserves parent untouched
           if (role !== undefined) {
-            const sbx = Hub.createSandbox({ actor, mounts: [{ repoId, ref: "main" }] })
+            const sbx = Hub.createSandbox({ actor, mounts: [{ repoId, ref: "main" }], allowedActors: ["bob"] })
             const bytes = sync((st) => new TextEncoder().encode(`overlay-${st}`), step)
             const sha = Hub.putBlob(actor, bytes)
             Hub.saveOverlay({
@@ -83,15 +116,16 @@ describe("@smithers/hub property & fuzz invariants", () => {
               sandboxId: sbx.sandboxId,
               overlay: [{ repoId, path: "dirty.txt", op: "put", mode: 0o100644, size: bytes.byteLength, sha256: sha }]
             })
-            sync((arr, id) => arr.push(id), sandboxes, sbx.sandboxId)
-
-            // Fork as bob (who has read access to both repos!)
+            // Unauthorized actor eve cannot read or fork actor's private sandbox (unless actor === eve)
+            if (actor !== "eve") {
+              expect(Exit.isFailure(exit(Hub.getSandbox("eve", sbx.sandboxId)))).toBe(true)
+            }
             const forked = Hub.forkSandbox({ actor: "bob", sourceSandboxId: sbx.sandboxId })
             expect(forked.overlay.length).toBe(1)
             expect(forked.mounts[0]?.writable).toBe(true)
-            // Parent sandbox overlay unchanged
             const parentAfter = Hub.getSandbox(actor, sbx.sandboxId)
             expect(parentAfter.overlay.length).toBe(1)
+            forkChecks += 1
           }
         } else if (op === 3) {
           // Create stack, commit to stack, attempt land as actor
@@ -109,12 +143,14 @@ describe("@smithers/hub property & fuzz invariants", () => {
             const landRes = exit(Hub.landStack({ actor, repoId, stackId: stk.stackId }))
             if (role === "maintainer") {
               expect(Exit.isSuccess(landRes)).toBe(true)
+              stackLandOk += 1
             } else {
               expect(Exit.isFailure(landRes)).toBe(true)
+              stackLandRejected += 1
             }
           }
         } else if (op === 4) {
-          // Verify stale CAS always rejected
+          // Verify stale CAS always rejected for actual maintainer on actual repo
           if (role === "maintainer") {
             const bytes = sync((st) => new TextEncoder().encode(`cas-${st}`), step)
             const sha = Hub.putBlob(actor, bytes)
@@ -129,6 +165,7 @@ describe("@smithers/hub property & fuzz invariants", () => {
               })
             )
             expect(Exit.isFailure(res)).toBe(true)
+            staleCasRejected += 1
           }
         } else {
           // Verify Hub.resolveRef matches role visibility
@@ -136,6 +173,15 @@ describe("@smithers/hub property & fuzz invariants", () => {
           expect(Exit.isSuccess(res)).toBe(role !== undefined)
         }
       }
+
+      // Assert EVERY invariant branch was genuinely exercised (zero vacuous passes!)
+      expect(mainCommitsOk).toBeGreaterThanOrEqual(10)
+      expect(mainCommitsRejected).toBeGreaterThanOrEqual(30)
+      expect(privateBlobDenials).toBeGreaterThanOrEqual(50)
+      expect(forkChecks).toBeGreaterThanOrEqual(30)
+      expect(stackLandOk).toBeGreaterThanOrEqual(10)
+      expect(stackLandRejected).toBeGreaterThanOrEqual(20)
+      expect(staleCasRejected).toBeGreaterThanOrEqual(10)
     }
   })
 })

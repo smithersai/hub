@@ -1,84 +1,121 @@
 /**
- * Signed HMAC-SHA256 bearer token minting and constant-time verification.
+ * HMAC-SHA256 signed bearer tokens for Layer 1 (`@smithers/hub`).
  *
- * Format: `sh1.<base64url(payloadJson)>.<base64url(hmacSha256)>`
- * No secret material ever appears in errors, logs, or spans.
+ * Token wire format: `sh1.<base64url(jsonPayload)>.<base64url(hmacSha256(secret, payloadB64))>`
+ * Constant-time signature verification via `crypto.timingSafeEqual`.
+ * Both signing and verification enforce minimum 16-byte secret strength.
  */
 import * as nodeCrypto from "node:crypto"
 
 export interface AuthTokenPayload {
   readonly actor: string
-  readonly expMs: number
   readonly iatMs: number
+  readonly expMs: number
   readonly repos?: ReadonlyArray<string> | undefined
 }
 
 export type VerifyTokenResult =
   | { readonly ok: true; readonly payload: AuthTokenPayload }
-  | { readonly ok: false; readonly reason: "malformed" | "invalid_signature" | "expired" }
+  | { readonly ok: false; readonly reason: string }
 
-function b64urlEncode(bytes: Uint8Array | string): string {
-  const buf = typeof bytes === "string" ? Buffer.from(bytes, "utf8") : Buffer.from(bytes)
-  return buf.toString("base64url")
+const TOKEN_PREFIX = "sh1."
+const MIN_SECRET_BYTES = 16
+
+function toBase64Url(buf: Uint8Array): string {
+  return Buffer.from(buf)
+    .toString("base64")
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "")
 }
 
-function b64urlDecode(str: string): Buffer | undefined {
+function fromBase64Url(str: string): Buffer | undefined {
   if (!/^[A-Za-z0-9_-]+$/.test(str)) return undefined
-  try {
-    return Buffer.from(str, "base64url")
-  } catch {
-    return undefined
+  const pad = str.length % 4 === 0 ? "" : "=".repeat(4 - (str.length % 4))
+  return Buffer.from(str.replace(/-/g, "+").replace(/_/g, "/") + pad, "base64")
+}
+
+export function assertValidAuthSecret(secret: string): void {
+  if (typeof secret !== "string" || Buffer.byteLength(secret, "utf8") < MIN_SECRET_BYTES) {
+    throw new Error(`Hub auth secret must be at least ${MIN_SECRET_BYTES} bytes`)
   }
 }
 
 export function signAuthToken(secret: string, payload: AuthTokenPayload): string {
-  if (secret.length < 16) {
-    throw new Error("auth signing secret must be at least 16 characters")
+  assertValidAuthSecret(secret)
+  if (!payload.actor || payload.actor.length > 128) {
+    throw new Error("AuthTokenPayload.actor must be a non-empty string <= 128 chars")
   }
-  const encodedPayload = b64urlEncode(JSON.stringify(payload))
-  const signingInput = `sh1.${encodedPayload}`
-  const sig = nodeCrypto.createHmac("sha256", secret).update(signingInput).digest()
-  return `${signingInput}.${b64urlEncode(sig)}`
+  if (payload.repos !== undefined) {
+    if (!Array.isArray(payload.repos) || !payload.repos.every((r) => typeof r === "string" && r.length > 0)) {
+      throw new Error("AuthTokenPayload.repos must be an array of non-empty strings")
+    }
+  }
+  const payloadJson = JSON.stringify(payload)
+  const payloadB64 = toBase64Url(new TextEncoder().encode(payloadJson))
+  const mac = nodeCrypto.createHmac("sha256", secret).update(payloadB64).digest()
+  return `${TOKEN_PREFIX}${payloadB64}.${toBase64Url(mac)}`
 }
 
-export function verifyAuthToken(secret: string, token: string, nowMs: number): VerifyTokenResult {
-  const parts = token.split(".")
-  if (parts.length !== 3 || parts[0] !== "sh1") {
-    return { ok: false, reason: "malformed" }
+export function verifyAuthToken(secret: string, token: string, nowMs = Date.now()): VerifyTokenResult {
+  if (typeof secret !== "string" || Buffer.byteLength(secret, "utf8") < MIN_SECRET_BYTES) {
+    return { ok: false, reason: "invalid_server_secret" }
   }
-  const encodedPayload = parts[1]!
-  const encodedSig = parts[2]!
-  const sigBuf = b64urlDecode(encodedSig)
-  if (!sigBuf || sigBuf.length !== 32) {
-    return { ok: false, reason: "malformed" }
+  if (!token.startsWith(TOKEN_PREFIX)) {
+    return { ok: false, reason: "missing_sh1_prefix" }
   }
-  const expectedSig = nodeCrypto.createHmac("sha256", secret).update(`sh1.${encodedPayload}`).digest()
-  if (!nodeCrypto.timingSafeEqual(sigBuf, expectedSig)) {
+  const rest = token.slice(TOKEN_PREFIX.length)
+  const dot = rest.indexOf(".")
+  if (dot <= 0 || dot !== rest.lastIndexOf(".")) {
+    return { ok: false, reason: "malformed_token_structure" }
+  }
+  const payloadB64 = rest.slice(0, dot)
+  const sigB64 = rest.slice(dot + 1)
+  const providedMac = fromBase64Url(sigB64)
+  if (!providedMac || providedMac.byteLength !== 32) {
+    return { ok: false, reason: "malformed_signature" }
+  }
+  const expectedMac = nodeCrypto.createHmac("sha256", secret).update(payloadB64).digest()
+  if (!nodeCrypto.timingSafeEqual(providedMac, expectedMac)) {
     return { ok: false, reason: "invalid_signature" }
   }
-  const payloadBuf = b64urlDecode(encodedPayload)
+  const payloadBuf = fromBase64Url(payloadB64)
   if (!payloadBuf) {
-    return { ok: false, reason: "malformed" }
+    return { ok: false, reason: "malformed_payload_encoding" }
   }
   let parsed: unknown
   try {
     parsed = JSON.parse(payloadBuf.toString("utf8"))
   } catch {
-    return { ok: false, reason: "malformed" }
+    return { ok: false, reason: "malformed_payload_json" }
   }
-  if (
-    typeof parsed !== "object" ||
-    parsed === null ||
-    typeof (parsed as { actor?: unknown }).actor !== "string" ||
-    (parsed as { actor: string }).actor.length === 0 ||
-    typeof (parsed as { expMs?: unknown }).expMs !== "number" ||
-    typeof (parsed as { iatMs?: unknown }).iatMs !== "number"
-  ) {
-    return { ok: false, reason: "malformed" }
+  if (!parsed || typeof parsed !== "object") {
+    return { ok: false, reason: "invalid_payload_object" }
   }
-  const payload = parsed as AuthTokenPayload
-  if (nowMs >= payload.expMs) {
+  const obj = parsed as Record<string, unknown>
+  if (typeof obj.actor !== "string" || obj.actor.length === 0 || obj.actor.length > 128) {
+    return { ok: false, reason: "invalid_actor" }
+  }
+  if (typeof obj.iatMs !== "number" || typeof obj.expMs !== "number" || !Number.isFinite(obj.expMs)) {
+    return { ok: false, reason: "invalid_timestamps" }
+  }
+  if (nowMs > obj.expMs) {
     return { ok: false, reason: "expired" }
   }
-  return { ok: true, payload }
+  let repos: ReadonlyArray<string> | undefined
+  if (obj.repos !== undefined) {
+    if (!Array.isArray(obj.repos) || !obj.repos.every((r) => typeof r === "string" && r.length > 0)) {
+      return { ok: false, reason: "invalid_repos_scope" }
+    }
+    repos = obj.repos as ReadonlyArray<string>
+  }
+  return {
+    ok: true,
+    payload: {
+      actor: obj.actor,
+      iatMs: obj.iatMs,
+      expMs: obj.expMs,
+      repos
+    }
+  }
 }

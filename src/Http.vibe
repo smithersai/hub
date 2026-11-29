@@ -7,7 +7,8 @@
  * - Optional `allowUnsignedDevActor: true` permits `x-smithers-actor` ONLY for local dev/tests.
  */
 import * as nodeHttp from "node:http"
-import { verifyAuthToken } from "./Auth.ts"
+import { assertValidAuthSecret, verifyAuthToken } from "./Auth.ts"
+import { sha256Hex } from "./GitFormat.ts"
 import {
   HubAuthError,
   HubConflictError,
@@ -23,6 +24,14 @@ import type { CommitRecord, OverlayEntryRecord, SandboxMountRecord } from "./Met
 export interface HubHttpOptions {
   authSecret?: string
   allowUnsignedDevActor?: boolean
+  maxBodyBytes?: number
+}
+
+const DEFAULT_MAX_HTTP_BODY_BYTES = 32 * 1024 * 1024
+
+interface AuthenticatedPrincipal {
+  actor: string
+  allowedRepos?: ReadonlyArray<string>
 }
 
 function errorToStatus(e: HubError): number {
@@ -67,7 +76,7 @@ function authenticateRequest(
   options: HubHttpOptions,
   nowMs: number,
   targetRepo?: string
-): string!HubAuthError {
+): AuthenticatedPrincipal!HubAuthError {
   const authHeader = sync((req) => req.headers.get("authorization"), request)
   if (options.authSecret !== undefined) {
     if (authHeader === null || !sync((h) => h.startsWith("Bearer "), authHeader)) {
@@ -85,11 +94,15 @@ function authenticateRequest(
     ) {
       throw new HubAuthError({ reason: "scope_denied", message: `token not scoped for ${targetRepo}` })
     }
-    return verified.payload.actor
+    return {
+      actor: verified.payload.actor,
+      ...(verified.payload.repos !== undefined ? { allowedRepos: verified.payload.repos } : {})
+    }
   }
 
   if (options.allowUnsignedDevActor === true) {
-    return sync((req) => req.headers.get("x-smithers-actor") ?? "anonymous", request)
+    const actor = sync((req) => req.headers.get("x-smithers-actor") ?? "anonymous", request)
+    return { actor }
   }
 
   throw new HubAuthError({ reason: "missing", message: "hub auth not configured (fail-closed)" })
@@ -110,18 +123,27 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
   }
 
   // Public package store reads (pnpm / bun content-addressed stores)
+  // Mutable aliases (`latest`, `<os>-<arch>`) use `no-cache` + ETag; pinned keys use immutable cache.
   if (method === "GET" && segments[0] === "v1" && segments[1] === "stores" && segments[4] === "tree.sfs1" && segments.length === 5) {
     const manager = segments[2] as "pnpm" | "bun"
     const key = segments[3]!
+    const isMutableAlias = key === "latest" || sync((k) => /^(linux|darwin|win32)-[a-z0-9_]+$/.test(k), key)
     return do {
       const bytes = Hub.getPackageStoreSfs1(manager, key)
       sync(
-        (b) =>
-          new Response(new Uint8Array(b), {
+        (b, mutable) => {
+          const etag = `"${sha256Hex(b)}"`
+          return new Response(new Uint8Array(b), {
             status: 200,
-            headers: { "content-type": "application/octet-stream", "cache-control": "public, max-age=31536000, immutable" }
-          }),
-        bytes
+            headers: {
+              "content-type": "application/octet-stream",
+              etag,
+              "cache-control": mutable ? "public, no-cache" : "public, max-age=31536000, immutable"
+            }
+          })
+        },
+        bytes,
+        isMutableAlias
       )
     } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
   }
@@ -133,12 +155,14 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
       : undefined
 
   try {
-    const actor = authenticateRequest(request, options, nowMs, maybeRepo)
+    const principal = authenticateRequest(request, options, nowMs, maybeRepo)
+    const actor = principal.actor
+    const allowedRepos = principal.allowedRepos
 
     // GET /v1/repos
     if (method === "GET" && segments[0] === "v1" && segments[1] === "repos" && segments.length === 2) {
-      const repos = Hub.listRepos(actor)
-      return sync((r) => Response.json({ repos: r }), repos)
+      const repos = Hub.listRepos(actor, allowedRepos)
+      return sync((r) => Response.json({ repos: r }, { headers: { "cache-control": "private, no-store" } }), repos)
     }
 
     // GET /v1/repos/:org/:repo/refs/:ref...
@@ -146,10 +170,11 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
       const repoId = `${segments[2]}/${segments[3]}`
       const ref = sync((segs) => segs.slice(5).join("/"), segments)
       const resolved = Hub.resolveRef(actor, repoId, ref)
-      return sync((r) => Response.json(r), resolved)
+      return sync((r) => Response.json(r, { headers: { "cache-control": "private, no-store" } }), resolved)
     }
 
     // GET /v1/repos/:org/:repo/commits/:commitId/tree.sfs1
+    // Access-controlled responses MUST NEVER be marked public/cacheable by shared intermediaries (RFC 9111 §3.5).
     if (
       method === "GET" &&
       segments[0] === "v1" &&
@@ -167,7 +192,7 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
             status: 200,
             headers: {
               "content-type": "application/octet-stream",
-              "cache-control": "public, max-age=31536000, immutable"
+              "cache-control": "private, no-store"
             }
           }),
         bytes
@@ -219,7 +244,8 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
         ...(body.expectedHeadCommitId !== undefined ? { expectedHeadCommitId: body.expectedHeadCommitId } : {}),
         targetRef: body.targetRef,
         message: body.message,
-        delta: body.delta
+        delta: body.delta,
+        ...(allowedRepos !== undefined ? { allowedRepos } : {})
       })
       return sync((r) => Response.json(r, { status: 201 }), commitRec)
     }
@@ -267,12 +293,15 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
         (cause) => new HubStorageError({ operation: "http.batch.json", message: String(cause), cause }),
         request
       )
-      const items = Hub.getBlobsBatch(actor, body.sha256s)
+      const items = Hub.getBlobsBatch(actor, body.sha256s, allowedRepos)
       return sync(
         (enc, list) =>
           new Response(new Uint8Array(enc(list)), {
             status: 200,
-            headers: { "content-type": "application/octet-stream" }
+            headers: {
+              "content-type": "application/octet-stream",
+              "cache-control": "private, no-store"
+            }
           }),
         encodeBatchResponse,
         items
@@ -282,14 +311,14 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
     // GET /v1/blobs/:sha256
     if (method === "GET" && segments[0] === "v1" && segments[1] === "blobs" && segments.length === 3) {
       const sha256 = segments[2]!
-      const bytes = Hub.getBlob(actor, sha256)
+      const bytes = Hub.getBlob(actor, sha256, allowedRepos)
       return sync(
         (b) =>
           new Response(new Uint8Array(b), {
             status: 200,
             headers: {
               "content-type": "application/octet-stream",
-              "cache-control": "public, max-age=31536000, immutable"
+              "cache-control": "private, no-store"
             }
           }),
         bytes
@@ -311,8 +340,8 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
     // GET /v1/sandboxes/:id
     if (method === "GET" && segments[0] === "v1" && segments[1] === "sandboxes" && segments.length === 3) {
       const sandboxId = segments[2]!
-      const sbx = Hub.getSandbox(actor, sandboxId)
-      return sync((s) => Response.json(s), sbx)
+      const sbx = Hub.getSandbox(actor, sandboxId, allowedRepos)
+      return sync((s) => Response.json(s, { headers: { "cache-control": "private, no-store" } }), sbx)
     }
 
     // POST /v1/sandboxes
@@ -344,7 +373,8 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
       const forked = Hub.forkSandbox({
         actor,
         sourceSandboxId,
-        ...(body.newSandboxId !== undefined ? { newSandboxId: body.newSandboxId } : {})
+        ...(body.newSandboxId !== undefined ? { newSandboxId: body.newSandboxId } : {}),
+        ...(allowedRepos !== undefined ? { allowedRepos } : {})
       })
       return sync((s) => Response.json(s, { status: 201 }), forked)
     }
@@ -357,6 +387,7 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
           (await req.json()) as {
             mounts?: ReadonlyArray<SandboxMountRecord>
             overlay: ReadonlyArray<OverlayEntryRecord>
+            expectedGeneration?: number
           },
         (cause) => new HubStorageError({ operation: "http.saveOverlay.json", message: String(cause), cause }),
         request
@@ -365,6 +396,8 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
         actor,
         sandboxId,
         ...(body.mounts !== undefined ? { mounts: body.mounts } : {}),
+        ...(body.expectedGeneration !== undefined ? { expectedGeneration: body.expectedGeneration } : {}),
+        ...(allowedRepos !== undefined ? { allowedRepos } : {}),
         overlay: body.overlay
       })
       return sync((s) => Response.json(s), updated)
@@ -460,16 +493,41 @@ export interface NodeHubServerHandle {
 export function startNodeHubServer(
   port = 0,
   host = "127.0.0.1",
-  options: HubHttpOptions = { allowUnsignedDevActor: true }
+  options: HubHttpOptions = {}
 ): NodeHubServerHandle!HubStorageError!Hub {
   const hubService = Hub()
   return try(
-    async (handler, svc, p, h, opts) => {
+    async (handler, svc, p, h, opts, defaultMaxBody) => {
+      if (opts.authSecret !== undefined) {
+        assertValidAuthSecret(opts.authSecret)
+      }
+      const maxBody = opts.maxBodyBytes ?? defaultMaxBody
       const server = nodeHttp.createServer(async (req, res) => {
         try {
+          const contentLenHeader = req.headers["content-length"]
+          if (typeof contentLenHeader === "string") {
+            const declared = Number(contentLenHeader)
+            if (!Number.isFinite(declared) || declared < 0 || declared > maxBody) {
+              res.statusCode = 413
+              res.setHeader("content-type", "application/json")
+              res.end(JSON.stringify({ error: "payload_too_large" }))
+              req.destroy()
+              return
+            }
+          }
           const chunks: Buffer[] = []
+          let received = 0
           for await (const chunk of req) {
-            chunks.push(typeof chunk === "string" ? Buffer.from(chunk) : chunk)
+            const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk
+            received += buf.byteLength
+            if (received > maxBody) {
+              res.statusCode = 413
+              res.setHeader("content-type", "application/json")
+              res.end(JSON.stringify({ error: "payload_too_large" }))
+              req.destroy()
+              return
+            }
+            chunks.push(buf)
           }
           const bodyBytes = Buffer.concat(chunks)
           const headers = new Headers()
@@ -517,6 +575,7 @@ export function startNodeHubServer(
     hubService,
     port,
     host,
-    options
+    options,
+    DEFAULT_MAX_HTTP_BODY_BYTES
   )
 }

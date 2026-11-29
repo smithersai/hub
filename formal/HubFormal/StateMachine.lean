@@ -286,4 +286,102 @@ theorem forkMount_always_writable (st : HubState) (actor : Actor) (newId : Sandb
       dsimp only at h
       split at h <;> (injection h with h_eq; subst h_eq; rfl)
 
+/-- Create-if-absent repository creation: rejects duplicate IDs. -/
+def createRepo (st : HubState) (actor : Actor) (repo : Repo) : Option HubState :=
+  match st.repos repo.id with
+  | some _ => none
+  | none =>
+    some {
+      st with
+      repos := fun id => if id == repo.id then some repo else st.repos id
+      acls := fun rid a => if rid == repo.id && a == actor then some Role.maintainer else st.acls rid a
+    }
+
+/-- Theorem 9: Duplicate `createRepo` is always rejected (create-if-absent). -/
+theorem createRepo_duplicate_rejected (st : HubState) (actor : Actor) (repo existing : Repo)
+    (hexists : st.repos repo.id = some existing) :
+    createRepo st actor repo = none := by
+  unfold createRepo
+  rw [hexists]
+
+/-- Commit with explicit blob provenance verification BEFORE granting destination repo scope. -/
+def commitWithBlobs (st : HubState) (actor : Actor) (repoId : RepoId) (ref : RefName)
+    (expectedHead : Option CommitId) (newCommitId : CommitId) (blobs : List BlobHash) : Option HubState :=
+  if !(blobs.all (fun h => canReadBlob st actor h)) then
+    none
+  else
+    match commit st actor repoId ref expectedHead newCommitId with
+    | none => none
+    | some st' =>
+      some {
+        st' with
+        blobScopes := fun h =>
+          let cur := st'.blobScopes h
+          if blobs.contains h then { cur with repos := repoId :: cur.repos } else cur
+      }
+
+/-- Theorem 10: Referencing an unauthorized blob in a commit is ALWAYS rejected without mutating scopes. -/
+theorem commitWithBlobs_rejects_unauthorized_blob (st : HubState) (actor : Actor)
+    (repoId : RepoId) (ref : RefName) (exp : Option CommitId) (newC : CommitId)
+    (blobs : List BlobHash) (secret : BlobHash)
+    (hmem : secret ∈ blobs)
+    (hdenied : canReadBlob st actor secret = false) :
+    commitWithBlobs st actor repoId ref exp newC blobs = none := by
+  unfold commitWithBlobs
+  have hall : blobs.all (fun h => canReadBlob st actor h) = false := by
+    cases h : blobs.all (fun h => canReadBlob st actor h) with
+    | false => rfl
+    | true =>
+      have ht := List.all_eq_true.mp h secret hmem
+      rw [hdenied] at ht
+      cases ht
+  simp [hall]
+
+/-- Theorem 11: Two serialized writers targeting the same expected head cannot both succeed
+    when the first advances the ref to a distinct commit ID. -/
+theorem two_writers_same_head_second_rejected (st st1 : HubState)
+    (a1 a2 : Actor) (repoId : RepoId) (ref : RefName)
+    (exp c1 c2 : CommitId)
+    (h1 : commit st a1 repoId ref (some exp) c1 = some st1)
+    (hne : c1 ≠ exp) :
+    commit st1 a2 repoId ref (some exp) c2 = none := by
+  have href1 : st1.refs repoId ref = some c1 := by
+    unfold commit at h1
+    cases hr : st.repos repoId with
+    | none => rw [hr] at h1; cases h1
+    | some repo =>
+      rw [hr] at h1; dsimp only at h1
+      cases hrole : resolveRole st repo a1 with
+      | none => rw [hrole] at h1; cases h1
+      | some role =>
+        rw [hrole] at h1; dsimp only at h1
+        split at h1
+        · cases h1
+        · split at h1
+          · cases h1
+          · injection h1 with h_eq
+            subst h_eq
+            simp
+  exact cas_prevents_lost_update st1 a2 repoId ref exp c1 c2 href1 hne
+
+/-- Peer import transition: defaults new repo visibility to `.priv`. -/
+def syncImportNewRepo (st : HubState) (actor : Actor) (repoId : RepoId) (defaultBranch : RefName)
+    (vis : Option Visibility) : Option HubState :=
+  let v := vis.getD Visibility.priv
+  createRepo st actor { id := repoId, defaultBranch := defaultBranch, visibility := v }
+
+/-- Theorem 12: Importing a new repo via peer sync without explicit visibility ALWAYS creates a private repo. -/
+theorem syncImport_defaults_private (st st' : HubState) (actor : Actor) (repoId : RepoId) (br : RefName)
+    (h : syncImportNewRepo st actor repoId br none = some st') :
+    ∃ r, st'.repos repoId = some r ∧ r.visibility = Visibility.priv := by
+  unfold syncImportNewRepo createRepo at h
+  dsimp only [Option.getD] at h
+  cases hex : st.repos repoId with
+  | some _ => rw [hex] at h; cases h
+  | none =>
+    rw [hex] at h
+    injection h with h_eq
+    subst h_eq
+    exact ⟨{ id := repoId, defaultBranch := br, visibility := Visibility.priv }, by simp, rfl⟩
+
 end HubFormal

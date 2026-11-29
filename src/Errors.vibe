@@ -17,13 +17,13 @@ export error HubPermissionError {
 }
 
 export error HubAuthError {
-  reason: "missing" | "malformed" | "invalid_signature" | "expired" | "scope_denied"
+  reason: string
   message: string
 }
 
 export error HubConflictError {
   repo: string
-  ref: string
+  ref?: string
   expected?: string
   actual?: string
   conflicts?: ReadonlyArray<string>

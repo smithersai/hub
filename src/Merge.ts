@@ -1,20 +1,25 @@
 /**
- * Pure 3-way tree merge for stacked changeset rebasing.
+ * Pure 3-way tree merge for Layer 1 (`@smithers/hub`) stack rebasing.
  *
- * Given (base, targetMain, stackHead), merges every path deterministically:
- * - Only one side changed -> take the changed side cleanly.
- * - Both sides made identical change (same kind/mode/sha256/target) -> clean merge.
- * - Both sides made different changes to the same path -> report explicit conflict (never silent overwrite).
+ * Preserves ALL entry kinds (explicit directories, files, symlinks) and detects
+ * both content conflicts and structural ancestor/descendant (file-vs-directory) conflicts.
  */
 import { canonicalizeTreeEntries, type TreeEntry } from "./Manifest.ts"
 
-export interface TreeMergeResult {
-  readonly ok: boolean
-  readonly merged: ReadonlyArray<TreeEntry>
-  readonly conflicts: ReadonlyArray<string>
+export interface MergeConflict {
+  readonly path: string
+  readonly reason: "modify-modify" | "modify-delete" | "add-add" | "type-conflict" | "file-dir-conflict"
+  readonly ours?: TreeEntry | undefined
+  readonly theirs?: TreeEntry | undefined
 }
 
-function sameEntry(a: TreeEntry | undefined, b: TreeEntry | undefined): boolean {
+export interface ThreeWayMergeResult {
+  readonly ok: boolean
+  readonly merged: ReadonlyArray<TreeEntry>
+  readonly conflicts: ReadonlyArray<MergeConflict>
+}
+
+function entriesEqual(a: TreeEntry | undefined, b: TreeEntry | undefined): boolean {
   if (a === undefined && b === undefined) return true
   if (a === undefined || b === undefined) return false
   return (
@@ -26,61 +31,88 @@ function sameEntry(a: TreeEntry | undefined, b: TreeEntry | undefined): boolean 
   )
 }
 
+function toMap(entries: ReadonlyArray<TreeEntry>): Map<string, TreeEntry> {
+  const m = new Map<string, TreeEntry>()
+  for (const e of entries) {
+    m.set(e.path, e)
+  }
+  return m
+}
+
+/**
+ * Pure 3-way merge of `(base, ours=main, theirs=stack)` preserving explicit directories
+ * and detecting file/directory ancestor-descendant structural conflicts.
+ */
 export function threeWayMergeTrees(
   base: ReadonlyArray<TreeEntry>,
-  oursMain: ReadonlyArray<TreeEntry>,
-  theirsStack: ReadonlyArray<TreeEntry>
-): TreeMergeResult {
-  const baseMap = new Map<string, TreeEntry>()
-  const oursMap = new Map<string, TreeEntry>()
-  const theirsMap = new Map<string, TreeEntry>()
+  ours: ReadonlyArray<TreeEntry>,
+  theirs: ReadonlyArray<TreeEntry>
+): ThreeWayMergeResult {
+  const baseMap = toMap(base)
+  const oursMap = toMap(ours)
+  const theirsMap = toMap(theirs)
+
   const allPaths = new Set<string>()
+  for (const p of baseMap.keys()) allPaths.add(p)
+  for (const p of oursMap.keys()) allPaths.add(p)
+  for (const p of theirsMap.keys()) allPaths.add(p)
 
-  for (const e of base) {
-    if (e.kind === "dir") continue
-    baseMap.set(e.path, e)
-    allPaths.add(e.path)
-  }
-  for (const e of oursMain) {
-    if (e.kind === "dir") continue
-    oursMap.set(e.path, e)
-    allPaths.add(e.path)
-  }
-  for (const e of theirsStack) {
-    if (e.kind === "dir") continue
-    theirsMap.set(e.path, e)
-    allPaths.add(e.path)
-  }
+  const sortedPaths = Array.from(allPaths).sort()
+  const mergedMap = new Map<string, TreeEntry>()
+  const conflicts: MergeConflict[] = []
 
-  const merged: TreeEntry[] = []
-  const conflicts: string[] = []
-
-  for (const path of Array.from(allPaths).sort()) {
+  for (const path of sortedPaths) {
     const b = baseMap.get(path)
     const o = oursMap.get(path)
     const t = theirsMap.get(path)
 
-    if (sameEntry(o, t)) {
-      if (o !== undefined) merged.push(o)
+    if (entriesEqual(o, t)) {
+      if (o !== undefined) mergedMap.set(path, o)
       continue
     }
-    if (sameEntry(b, o)) {
-      // Main unchanged; take stack change
-      if (t !== undefined) merged.push(t)
+    if (entriesEqual(b, o)) {
+      // Only theirs changed (added, modified, or deleted)
+      if (t !== undefined) mergedMap.set(path, t)
       continue
     }
-    if (sameEntry(b, t)) {
-      // Stack unchanged; keep main change
-      if (o !== undefined) merged.push(o)
+    if (entriesEqual(b, t)) {
+      // Only ours changed (added, modified, or deleted)
+      if (o !== undefined) mergedMap.set(path, o)
       continue
     }
-    // Divergent modifications / add-add / modify-delete conflict
-    conflicts.push(path)
+
+    // Both sides diverged on `path`
+    if (b === undefined) {
+      conflicts.push({ path, reason: "add-add", ours: o, theirs: t })
+    } else if (o === undefined || t === undefined) {
+      conflicts.push({ path, reason: "modify-delete", ours: o, theirs: t })
+    } else if (o.kind !== t.kind) {
+      conflicts.push({ path, reason: "type-conflict", ours: o, theirs: t })
+    } else {
+      conflicts.push({ path, reason: "modify-modify", ours: o, theirs: t })
+    }
   }
 
-  return {
-    ok: conflicts.length === 0,
-    merged: canonicalizeTreeEntries(merged),
-    conflicts
+  // Structural check: ensure no non-dir entry is an ancestor of any other entry
+  for (const [path, entry] of mergedMap) {
+    let slash = path.indexOf("/")
+    while (slash !== -1) {
+      const ancestor = path.slice(0, slash)
+      const ancEntry = mergedMap.get(ancestor)
+      if (ancEntry !== undefined && ancEntry.kind !== "dir") {
+        conflicts.push({
+          path: ancestor,
+          reason: "file-dir-conflict",
+          ours: oursMap.get(ancestor) ?? ancEntry,
+          theirs: theirsMap.get(path) ?? entry
+        })
+      }
+      slash = path.indexOf("/", slash + 1)
+    }
   }
+
+  if (conflicts.length > 0) {
+    return { ok: false, merged: [], conflicts }
+  }
+  return { ok: true, merged: canonicalizeTreeEntries(Array.from(mergedMap.values())), conflicts: [] }
 }

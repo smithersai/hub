@@ -1,7 +1,8 @@
 /**
- * Pure Git object hashing & framing helpers (SHA-1 blob, tree, commit) plus SHA-256 digest.
- * Uses Node's WebCrypto / crypto module so commits stored in Piper carry lossless Git OIDs
- * and can interoperate directly with real `git` and `jj` without duplicating packfiles.
+ * Pure Git object-format hashing helpers (blob, tree, commit) and SHA-256.
+ *
+ * Uses raw UTF-8 byte comparison with Git's directory trailing-slash sorting rule
+ * so tree OIDs match canonical Git across all Unicode codepoints.
  */
 import * as nodeCrypto from "node:crypto"
 import type { TreeEntry } from "./Manifest.ts"
@@ -12,94 +13,102 @@ export function sha256Hex(bytes: Uint8Array): string {
   return nodeCrypto.createHash("sha256").update(bytes).digest("hex")
 }
 
-export function sha1Bytes(bytes: Uint8Array): Uint8Array {
-  return new Uint8Array(nodeCrypto.createHash("sha1").update(bytes).digest())
-}
-
 export function sha1Hex(bytes: Uint8Array): string {
   return nodeCrypto.createHash("sha1").update(bytes).digest("hex")
 }
 
-export function gitObjectBuffer(kind: "blob" | "tree" | "commit", payload: Uint8Array): Uint8Array {
-  const header = encoder.encode(`${kind} ${payload.byteLength}\0`)
-  const full = new Uint8Array(header.byteLength + payload.byteLength)
-  full.set(header, 0)
-  full.set(payload, header.byteLength)
-  return full
-}
-
-export function gitBlobOid(bytes: Uint8Array): string {
-  return sha1Hex(gitObjectBuffer("blob", bytes))
-}
-
-interface DirNode {
-  readonly files: Map<string, { mode: string; oidHex: string }>
-  readonly dirs: Map<string, DirNode>
-}
-
-function makeDirNode(): DirNode {
-  return { files: new Map(), dirs: new Map() }
-}
-
-function hexToRaw20(hex: string): Uint8Array {
-  const out = new Uint8Array(20)
-  for (let i = 0; i < 20; i++) {
-    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16)
+function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.toLowerCase()
+  if (clean.length % 2 !== 0 || !/^[0-9a-f]+$/.test(clean)) {
+    throw new Error(`Invalid hex string: ${hex}`)
+  }
+  const out = new Uint8Array(clean.length / 2)
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16)
   }
   return out
 }
 
-function gitTreeSortKey(name: string, isDir: boolean): string {
-  return isDir ? `${name}/` : name
+export function gitObjectHash(type: "blob" | "tree" | "commit", payload: Uint8Array): string {
+  const header = encoder.encode(`${type} ${payload.byteLength}\0`)
+  const h = nodeCrypto.createHash("sha1")
+  h.update(header)
+  h.update(payload)
+  return h.digest("hex")
 }
 
-function hashDirNode(node: DirNode): { oidHex: string; rawObjects: Array<{ oid: string; body: Uint8Array }> } {
-  const rawObjects: Array<{ oid: string; body: Uint8Array }> = []
-  const items: Array<{ name: string; isDir: boolean; mode: string; oidHex: string }> = []
+export function hashGitBlob(bytes: Uint8Array): string {
+  return gitObjectHash("blob", bytes)
+}
 
-  for (const [name, f] of node.files) {
-    items.push({ name, isDir: false, mode: f.mode, oidHex: f.oidHex })
+interface DirNode {
+  readonly dirs: Map<string, DirNode>
+  readonly leaves: Map<string, { readonly gitMode: string; readonly oidHex: string }>
+}
+
+function makeDirNode(): DirNode {
+  return { dirs: new Map(), leaves: new Map() }
+}
+
+function gitModeForEntry(entry: TreeEntry): string {
+  if (entry.kind === "symlink") return "120000"
+  if ((entry.mode & 0o111) !== 0) return "100755"
+  return "100644"
+}
+
+function compareGitTreeKeys(aName: Uint8Array, aIsDir: boolean, bName: Uint8Array, bIsDir: boolean): number {
+  const minLen = Math.min(aName.byteLength, bName.byteLength)
+  for (let i = 0; i < minLen; i++) {
+    const diff = aName[i]! - bName[i]!
+    if (diff !== 0) return diff
   }
+  if (aName.byteLength === bName.byteLength) {
+    return (aIsDir ? 1 : 0) - (bIsDir ? 1 : 0)
+  }
+  if (aName.byteLength < bName.byteLength) {
+    // Git sorts directories as if followed by '/' (0x2f)
+    const aNext = aIsDir ? 0x2f : -1
+    return aNext - bName[minLen]!
+  }
+  const bNext = bIsDir ? 0x2f : -1
+  return aName[minLen]! - bNext
+}
+
+function hashDirNode(node: DirNode): string {
+  const items: Array<{ readonly nameBytes: Uint8Array; readonly isDir: boolean; readonly mode: string; readonly oidHex: string }> = []
   for (const [name, child] of node.dirs) {
-    const hashed = hashDirNode(child)
-    rawObjects.push(...hashed.rawObjects)
-    items.push({ name, isDir: true, mode: "40000", oidHex: hashed.oidHex })
+    const childOid = hashDirNode(child)
+    items.push({ nameBytes: encoder.encode(name), isDir: true, mode: "40000", oidHex: childOid })
+  }
+  for (const [name, leaf] of node.leaves) {
+    items.push({ nameBytes: encoder.encode(name), isDir: false, mode: leaf.gitMode, oidHex: leaf.oidHex })
   }
 
-  items.sort((a, b) => {
-    const ka = gitTreeSortKey(a.name, a.isDir)
-    const kb = gitTreeSortKey(b.name, b.isDir)
-    return ka < kb ? -1 : ka > kb ? 1 : 0
-  })
+  items.sort((a, b) => compareGitTreeKeys(a.nameBytes, a.isDir, b.nameBytes, b.isDir))
 
   const chunks: Uint8Array[] = []
   let total = 0
   for (const item of items) {
-    const prefix = encoder.encode(`${item.mode} ${item.name}\0`)
-    const rawOid = hexToRaw20(item.oidHex)
-    chunks.push(prefix, rawOid)
-    total += prefix.byteLength + rawOid.byteLength
+    const modePrefix = encoder.encode(`${item.mode} `)
+    const nul = new Uint8Array([0])
+    const oidBytes = hexToBytes(item.oidHex)
+    chunks.push(modePrefix, item.nameBytes, nul, oidBytes)
+    total += modePrefix.byteLength + item.nameBytes.byteLength + 1 + oidBytes.byteLength
   }
+
   const payload = new Uint8Array(total)
-  let off = 0
-  for (const chunk of chunks) {
-    payload.set(chunk, off)
-    off += chunk.byteLength
+  let offset = 0
+  for (const c of chunks) {
+    payload.set(c, offset)
+    offset += c.byteLength
   }
-  const full = gitObjectBuffer("tree", payload)
-  const oidHex = sha1Hex(full)
-  rawObjects.push({ oid: oidHex, body: full })
-  return { oidHex, rawObjects }
+  return gitObjectHash("tree", payload)
 }
 
 /**
- * Compute deterministic Git tree OID for a canonical set of manifest entries.
- * Uses a SHA-1 derived from each file's blob Git OID (or symlink target bytes).
+ * Compute the canonical Git tree OID for a sorted list of TreeEntry items.
  */
-export function buildGitTreeFromManifest(
-  entries: ReadonlyArray<TreeEntry>,
-  resolveBlobGitOid: (entry: TreeEntry) => string
-): { treeOid: string; treeObjects: Array<{ oid: string; body: Uint8Array }> } {
+export function computeGitTreeOid(entries: ReadonlyArray<TreeEntry>, blobOidsByPath: ReadonlyMap<string, string>): string {
   const root = makeDirNode()
   for (const entry of entries) {
     if (entry.kind === "dir") continue
@@ -114,31 +123,31 @@ export function buildGitTreeFromManifest(
       }
       cur = next
     }
-    const fileName = parts[parts.length - 1]!
-    const mode = entry.kind === "symlink" ? "120000" : (entry.mode & 0o111) !== 0 ? "100755" : "100644"
-    cur.files.set(fileName, { mode, oidHex: resolveBlobGitOid(entry) })
+    const leafName = parts[parts.length - 1]!
+    const oidHex =
+      entry.kind === "symlink"
+        ? hashGitBlob(encoder.encode(entry.target ?? ""))
+        : blobOidsByPath.get(entry.path) ?? hashGitBlob(new Uint8Array(0))
+    cur.leaves.set(leafName, { gitMode: gitModeForEntry(entry), oidHex })
   }
-  const hashed = hashDirNode(root)
-  return { treeOid: hashed.oidHex, treeObjects: hashed.rawObjects }
+  return hashDirNode(root)
 }
 
-export function buildGitCommitObject(params: {
+export function computeGitCommitOid(input: {
   readonly treeOid: string
   readonly parentOids: ReadonlyArray<string>
   readonly author: string
   readonly email: string
   readonly timestampSec: number
   readonly message: string
-}): { commitOid: string; body: Uint8Array } {
-  const lines: string[] = [`tree ${params.treeOid}`]
-  for (const parent of params.parentOids) {
-    lines.push(`parent ${parent}`)
+}): string {
+  const lines: string[] = [`tree ${input.treeOid}`]
+  for (const p of input.parentOids) {
+    lines.push(`parent ${p}`)
   }
-  lines.push(`author ${params.author} <${params.email}> ${params.timestampSec} +0000`)
-  lines.push(`committer ${params.author} <${params.email}> ${params.timestampSec} +0000`)
+  lines.push(`author ${input.author} <${input.email}> ${input.timestampSec} +0000`)
+  lines.push(`committer ${input.author} <${input.email}> ${input.timestampSec} +0000`)
   lines.push("")
-  lines.push(params.message.endsWith("\n") ? params.message : `${params.message}\n`)
-  const payload = encoder.encode(lines.join("\n"))
-  const body = gitObjectBuffer("commit", payload)
-  return { commitOid: sha1Hex(body), body }
+  lines.push(input.message.endsWith("\n") ? input.message : `${input.message}\n`)
+  return gitObjectHash("commit", encoder.encode(lines.join("\n")))
 }

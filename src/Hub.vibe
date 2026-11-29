@@ -3,11 +3,16 @@
  *
  * Production invariants (formally specified & proven in `formal/HubFormal/StateMachine.lean`):
  * 1. Main-branch write protection: only maintainers can write or land onto `defaultBranch`.
- * 2. Tenant blob isolation: private-repo blobs cannot be hash-probed by unauthorized actors.
- * 3. Optimistic concurrency (CAS): commits & stack lands reject stale expected heads.
- * 4. 3-way stack rebase: replays stack deltas cleanly onto moved `main`, reporting explicit conflicts.
- * 5. O(1) sandbox forks: clones mount pointers & overlay metadata without mutating parent or copying blobs.
- * 6. Full observability: Effect spans on every operation; zero secrets or customer payloads in logs/errors.
+ * 2. Tenant blob isolation: private-repo blobs cannot be hash-probed or exfiltrated via failed writes,
+ *    overlays, forks, or package stores. Provenance is verified BEFORE any scope grant is published.
+ * 3. Atomic CAS ref/stack/sandbox publication: concurrent writers against the same head yield
+ *    exactly one winner and `HubConflictError` for all others across Memory, SQLite, and SQL backends.
+ * 4. Collision-free commit identity: commits are keyed per-repo (`repoId:commitId`) with SHA-256
+ *    identity covering `repoId`, canonical `manifestSha256`, parents, author, timestamp, and message.
+ * 5. Create-if-absent identities: duplicate `createRepo`, `createSandbox`, `forkSandbox`, `createStack`
+ *    return `HubConflictError` rather than clobbering existing state.
+ * 6. 3-way stack rebase: preserves explicit directories and detects both content and file/dir conflicts.
+ * 7. Private-by-default peer sync with write-auth, CAS, and integrity verification.
  */
 import {
   HubConflictError,
@@ -17,11 +22,13 @@ import {
   HubPermissionError,
   HubStorageError
 } from "./Errors.vibe"
-import { buildGitCommitObject, buildGitTreeFromManifest, gitBlobOid } from "./GitFormat.ts"
+import { computeGitCommitOid, computeGitTreeOid, hashGitBlob, sha256Hex } from "./GitFormat.ts"
 import {
   applyManifestDelta,
+  canonicalizeTreeEntries,
   decodeSfs1Manifest,
   encodeSfs1Manifest,
+  normalizeManifestPath,
   type ManifestDeltaEntry,
   type TreeEntry
 } from "./Manifest.ts"
@@ -51,6 +58,7 @@ export interface CommitInput {
   message: string
   delta: ReadonlyArray<DeltaEntry>
   email?: string
+  allowedRepos?: ReadonlyArray<string>
 }
 
 export interface ResolvedRef {
@@ -91,7 +99,7 @@ export service Hub {
 
   getRole(actor: string, repoId: string): RepoRole | undefined!HubError
 
-  listRepos(actor: string): ReadonlyArray<RepoRecord>!HubError
+  listRepos(actor: string, allowedRepos?: ReadonlyArray<string>): ReadonlyArray<RepoRecord>!HubError
 
   resolveRef(actor: string, repoId: string, ref: string): ResolvedRef!HubError
 
@@ -103,9 +111,13 @@ export service Hub {
 
   putBlob(actor: string, bytes: Uint8Array, expectedSha256?: string): string!HubError
 
-  getBlob(actor: string, sha256: string): Uint8Array!HubError
+  getBlob(actor: string, sha256: string, allowedRepos?: ReadonlyArray<string>): Uint8Array!HubError
 
-  getBlobsBatch(actor: string, sha256s: ReadonlyArray<string>): ReadonlyArray<BatchBlobEntry>!HubError
+  getBlobsBatch(
+    actor: string,
+    sha256s: ReadonlyArray<string>,
+    allowedRepos?: ReadonlyArray<string>
+  ): ReadonlyArray<BatchBlobEntry>!HubError
 
   commit(input: CommitInput): CommitRecord!HubError
 
@@ -135,14 +147,16 @@ export service Hub {
     actor: string
     sandboxId?: string
     mounts?: ReadonlyArray<{ repoId: string; ref?: string }>
+    allowedActors?: ReadonlyArray<string>
   }): SandboxRecord!HubError
 
-  getSandbox(actor: string, sandboxId: string): SandboxRecord!HubError
+  getSandbox(actor: string, sandboxId: string, allowedRepos?: ReadonlyArray<string>): SandboxRecord!HubError
 
   forkSandbox(input: {
     actor: string
     sourceSandboxId: string
     newSandboxId?: string
+    allowedRepos?: ReadonlyArray<string>
   }): SandboxRecord!HubError
 
   saveOverlay(input: {
@@ -150,9 +164,12 @@ export service Hub {
     sandboxId: string
     mounts?: ReadonlyArray<SandboxMountRecord>
     overlay: ReadonlyArray<OverlayEntryRecord>
+    expectedGeneration?: number
+    allowedRepos?: ReadonlyArray<string>
   }): SandboxRecord!HubError
 
   registerPackageStore(input: {
+    actor?: string
     manager: "pnpm" | "bun"
     key: string
     os: string
@@ -169,6 +186,7 @@ export service Hub {
     repoId: string
     ref: string
     visibility?: "public" | "private"
+    expectedHeadCommitId?: string
   }): CommitRecord!HubError
 }
 
@@ -183,11 +201,14 @@ const NS_BLOB_GIT_OID = "blob_git_oid"
 const NS_BLOB_SCOPE = "blob_scope"
 
 const MAX_BATCH_BLOBS = 128
+const MAX_BATCH_BYTES = 32 * 1024 * 1024
+const CAS_MAX_RETRIES = 16
 
 interface BlobScopeRecord {
   publicStore: boolean
   repos: ReadonlyArray<string>
   uploaders: ReadonlyArray<string>
+  sandboxes: ReadonlyArray<string>
 }
 
 function repoKey(org: string, name: string): string {
@@ -196,6 +217,10 @@ function repoKey(org: string, name: string): string {
 
 function aclKey(repoId: string, actor: string): string {
   return `${repoId}:${actor}`
+}
+
+function commitKey(repoId: string, commitId: string): string {
+  return `${repoId}:${commitId}`
 }
 
 function refKey(repoId: string, ref: string): string {
@@ -210,10 +235,19 @@ function storeKey(manager: string, key: string): string {
   return `${manager}:${key}`
 }
 
-function canWriteRef(role: RepoRole, defaultBranch: string, ref: string): boolean {
+/**
+ * Ref write policy:
+ * - Maintainer: may write any ref, including `defaultBranch`.
+ * - Contributor: may write any non-default ref EXCEPT another actor's `stacks/<other>/*` ref.
+ * - Viewer: may write ONLY their own `stacks/<actor>/*` refs (no implicit repo-wide promotion).
+ */
+function canWriteRef(actor: string, role: RepoRole, defaultBranch: string, ref: string): boolean {
   if (role === "maintainer") return true
-  if (role === "contributor") return ref !== defaultBranch && ref !== `refs/heads/${defaultBranch}`
-  return false
+  if (ref === defaultBranch || ref === `refs/heads/${defaultBranch}`) return false
+  if (ref.startsWith("stacks/")) {
+    return ref.startsWith(`stacks/${actor}/`)
+  }
+  return role === "contributor"
 }
 
 function validateIdentifier(field: string, value: string): void!HubInvalidInputError {
@@ -226,7 +260,24 @@ function validateIdentifier(field: string, value: string): void!HubInvalidInputE
 function nextId(prefix: string): string!! {
   const hi = Random.nextIntBetween(0, 0x7fffffff)
   const lo = Random.nextIntBetween(0, 0x7fffffff)
-  return sync((p, a, b) => `${p}_${a.toString(16).padStart(8, "0")}${b.toString(16).padStart(8, "0")}`, prefix, hi, lo)
+  return sync(
+    (p, a, b) => `${p}_${a.toString(16).padStart(8, "0")}${b.toString(16).padStart(8, "0")}`,
+    prefix,
+    hi,
+    lo
+  )
+}
+
+function computeSnapshotCommitId(params: {
+  repoId: string
+  manifestSha256: string
+  parentIds: ReadonlyArray<string>
+  author: string
+  timestampSec: number
+  message: string
+}): string {
+  const payload = `sfs-commit-v1\0${params.repoId}\0${params.manifestSha256}\0${params.parentIds.join(",")}\0${params.author}\0${params.timestampSec}\0${params.message}`
+  return sha256Hex(new TextEncoder().encode(payload)).slice(0, 40)
 }
 
 export const HubLive = Layer.effect(Hub) {
@@ -252,7 +303,22 @@ export const HubLive = Layer.effect(Hub) {
     return undefined
   }
 
-  function requireRead(actor: string, repoId: string): { repo: RepoRecord; role: RepoRole }!HubError {
+  function assertRepoInTokenScope(actor: string, repoId: string, allowedRepos?: ReadonlyArray<string>): void!HubError {
+    if (allowedRepos !== undefined) {
+      const ok = sync((list, id) => list.includes(id), allowedRepos, repoId)
+      if (!ok) {
+        throw new HubPermissionError({
+          actor,
+          repo: repoId,
+          action: "read",
+          message: `token scope does not permit access to ${repoId}`
+        })
+      }
+    }
+  }
+
+  function requireRead(actor: string, repoId: string, allowedRepos?: ReadonlyArray<string>): { repo: RepoRecord; role: RepoRole }!HubError {
+    assertRepoInTokenScope(actor, repoId, allowedRepos)
     const repo = loadRepo(repoId)
     const role = resolveActorRole(actor, repo)
     if (role === undefined) {
@@ -266,54 +332,97 @@ export const HubLive = Layer.effect(Hub) {
     return { repo, role }
   }
 
-  function loadCommitRecord(commitId: string): CommitRecord!HubError {
-    const raw = meta.get(NS_COMMIT, commitId)
+  function loadCommitRecord(repoId: string, commitId: string): CommitRecord!HubError {
+    const raw = meta.get(NS_COMMIT, commitKey(repoId, commitId))
     if (raw === undefined) {
-      throw new HubNotFoundError({ kind: "commit", id: commitId, message: `commit ${commitId} not found` })
+      throw new HubNotFoundError({ kind: "commit", id: commitId, message: `commit ${commitId} not found in ${repoId}` })
     }
-    return sync((r) => JSON.parse(r) as CommitRecord, raw)
+    const rec = sync((r) => JSON.parse(r) as CommitRecord, raw)
+    if (rec.repoId !== repoId) {
+      throw new HubNotFoundError({ kind: "commit", id: commitId, message: `commit ${commitId} does not belong to ${repoId}` })
+    }
+    return rec
   }
 
-  function loadBlobScope(sha256: string): BlobScopeRecord!HubError {
-    const raw = meta.get(NS_BLOB_SCOPE, sha256)
+  function parseBlobScope(raw: string | undefined): BlobScopeRecord {
     if (raw === undefined) {
-      return { publicStore: false, repos: [], uploaders: [] }
+      return { publicStore: false, repos: [], uploaders: [], sandboxes: [] }
     }
-    return sync((r) => JSON.parse(r) as BlobScopeRecord, raw)
+    const parsed = JSON.parse(raw) as Partial<BlobScopeRecord>
+    return {
+      publicStore: parsed.publicStore ?? false,
+      repos: parsed.repos ?? [],
+      uploaders: parsed.uploaders ?? [],
+      sandboxes: parsed.sandboxes ?? []
+    }
   }
 
+  /**
+   * Atomic CAS-retry update for blob scope records so concurrent uploads/commits never lose grants.
+   */
   function recordBlobScope(
     sha256: string,
-    patch: { publicStore?: boolean; repoId?: string; uploader?: string }
+    patch: { publicStore?: boolean; repoId?: string; uploader?: string; sandboxId?: string }
   ): void!HubError {
-    const cur = loadBlobScope(sha256)
-    const next = sync(
-      (c, p): BlobScopeRecord => {
-        const repos = p.repoId !== undefined && !c.repos.includes(p.repoId) ? [...c.repos, p.repoId] : c.repos
-        const uploaders =
-          p.uploader !== undefined && !c.uploaders.includes(p.uploader) ? [...c.uploaders, p.uploader] : c.uploaders
-        return {
-          publicStore: c.publicStore || (p.publicStore ?? false),
-          repos,
-          uploaders
-        }
-      },
-      cur,
-      patch
-    )
-    meta.put(NS_BLOB_SCOPE, sha256, sync((n) => JSON.stringify(n), next))
+    for (let attempt = 0; attempt < CAS_MAX_RETRIES; attempt++) {
+      const prevRaw = meta.get(NS_BLOB_SCOPE, sha256)
+      const nextJson = sync(
+        (raw, p, parseFn) => {
+          const c = parseFn(raw)
+          const repos = p.repoId !== undefined && !c.repos.includes(p.repoId) ? [...c.repos, p.repoId] : c.repos
+          const uploaders =
+            p.uploader !== undefined && !c.uploaders.includes(p.uploader) ? [...c.uploaders, p.uploader] : c.uploaders
+          const sandboxes =
+            p.sandboxId !== undefined && !c.sandboxes.includes(p.sandboxId) ? [...c.sandboxes, p.sandboxId] : c.sandboxes
+          const next: BlobScopeRecord = {
+            publicStore: c.publicStore || (p.publicStore ?? false),
+            repos,
+            uploaders,
+            sandboxes
+          }
+          return JSON.stringify(next)
+        },
+        prevRaw,
+        patch,
+        parseBlobScope
+      )
+      if (prevRaw === nextJson) return
+      const swapped = meta.compareAndSwap(NS_BLOB_SCOPE, sha256, prevRaw, nextJson)
+      if (swapped) return
+    }
+    throw new HubStorageError({
+      operation: "blobScope.cas",
+      message: `failed to update blob scope for ${sha256.slice(0, 12)} after ${CAS_MAX_RETRIES} retries`
+    })
   }
 
-  function requireBlobReadAccess(actor: string, sha256: string): void!HubError {
-    const scope = loadBlobScope(sha256)
+  function canAccessSandbox(actor: string, sbx: SandboxRecord): boolean!! {
+    return sync((a, o, list) => a === o || list.includes(a), actor, sbx.owner, sbx.allowedActors)
+  }
+
+  function requireBlobReadAccess(actor: string, sha256: string, allowedRepos?: ReadonlyArray<string>): void!HubError {
+    const raw = meta.get(NS_BLOB_SCOPE, sha256)
+    const scope = sync((r, parseFn) => parseFn(r), raw, parseBlobScope)
     if (scope.publicStore) return
-    if (sync((u, a) => u.includes(a), scope.uploaders, actor)) return
+    // When token is repo-scoped, only grant access via a repo permitted by that token (or public store)
+    if (allowedRepos === undefined && sync((u, a) => u.includes(a), scope.uploaders, actor)) return
     for (const repoId of scope.repos) {
+      if (allowedRepos !== undefined && !sync((list, id) => list.includes(id), allowedRepos, repoId)) {
+        continue
+      }
       const rawRepo = meta.get(NS_REPO, repoId)
       if (rawRepo === undefined) continue
       const repo = sync((r) => JSON.parse(r) as RepoRecord, rawRepo)
       const role = resolveActorRole(actor, repo)
       if (role !== undefined) return
+    }
+    if (allowedRepos === undefined) {
+      for (const sbxId of scope.sandboxes) {
+        const sbxRaw = meta.get(NS_SANDBOX, sbxId)
+        if (sbxRaw === undefined) continue
+        const sbx = sync((r) => JSON.parse(r) as SandboxRecord, sbxRaw)
+        if (canAccessSandbox(actor, sbx)) return
+      }
     }
     // Fail-closed: prevent hash-probing of private blobs by unauthorized actors.
     throw new HubPermissionError({
@@ -331,29 +440,17 @@ export const HubLive = Layer.effect(Hub) {
     const sha256 = objects.put(bytes, opts.expectedSha256)
     const existing = meta.get(NS_BLOB_GIT_OID, sha256)
     if (existing === undefined) {
-      const oid = sync((b) => gitBlobOid(b), bytes)
-      meta.put(NS_BLOB_GIT_OID, sha256, sync((o) => JSON.stringify(o), oid))
+      const oid = sync((b) => hashGitBlob(b), bytes)
+      meta.createIfAbsent(NS_BLOB_GIT_OID, sha256, sync((o) => JSON.stringify(o), oid))
     }
-    recordBlobScope(sha256, {
-      ...(opts.uploader !== undefined ? { uploader: opts.uploader } : {}),
-      ...(opts.repoId !== undefined ? { repoId: opts.repoId } : {}),
-      ...(opts.publicStore !== undefined ? { publicStore: opts.publicStore } : {})
-    })
+    if (opts.uploader !== undefined || opts.repoId !== undefined || opts.publicStore === true) {
+      recordBlobScope(sha256, {
+        ...(opts.uploader !== undefined ? { uploader: opts.uploader } : {}),
+        ...(opts.repoId !== undefined ? { repoId: opts.repoId } : {}),
+        ...(opts.publicStore !== undefined ? { publicStore: opts.publicStore } : {})
+      })
+    }
     return sha256
-  }
-
-  function lookupBlobGitOid(entry: TreeEntry): string!HubError {
-    if (entry.kind === "symlink") {
-      return sync((t) => gitBlobOid(new TextEncoder().encode(t)), entry.target ?? "")
-    }
-    const cached = meta.get(NS_BLOB_GIT_OID, entry.sha256)
-    if (cached !== undefined) {
-      return sync((c) => JSON.parse(c) as string, cached)
-    }
-    const bytes = objects.get(entry.sha256)
-    const oid = sync((b) => gitBlobOid(b), bytes)
-    meta.put(NS_BLOB_GIT_OID, entry.sha256, sync((o) => JSON.stringify(o), oid))
-    return oid
   }
 
   function resolveRefInternal(actor: string, repoId: string, ref: string): ResolvedRef!HubError {
@@ -368,21 +465,18 @@ export const HubLive = Layer.effect(Hub) {
       ref,
       commitId: rec.commitId,
       role,
-      writable: canWriteRef(role, repo.defaultBranch, ref)
+      writable: canWriteRef(actor, role, repo.defaultBranch, ref)
     }
   }
 
   function readTreeSfs1Internal(actor: string, repoId: string, commitId: string): Uint8Array!HubError {
     requireRead(actor, repoId)
-    const commitRec = loadCommitRecord(commitId)
-    if (commitRec.repoId !== repoId) {
-      throw new HubNotFoundError({ kind: "commit", id: commitId, message: `commit ${commitId} does not belong to ${repoId}` })
-    }
+    const commitRec = loadCommitRecord(repoId, commitId)
     return objects.get(commitRec.manifestSha256)
   }
 
-  function decodeCommitEntries(commitId: string): ReadonlyArray<TreeEntry>!HubError {
-    const rec = loadCommitRecord(commitId)
+  function decodeCommitEntries(repoId: string, commitId: string): ReadonlyArray<TreeEntry>!HubError {
+    const rec = loadCommitRecord(repoId, commitId)
     const manifestBytes = objects.get(rec.manifestSha256)
     return try(
       (b) => decodeSfs1Manifest(b),
@@ -391,7 +485,11 @@ export const HubLive = Layer.effect(Hub) {
     )
   }
 
-  function writeCommitFromEntries(params: {
+  /**
+   * Stage, verify provenance + authoritative blob sizes, publish immutable snapshot,
+   * atomically CAS the target ref, and ONLY AFTER CAS success grant destination repo blob scopes.
+   */
+  function publishCommitAtomic(params: {
     actor: string
     email?: string
     repoId: string
@@ -399,48 +497,74 @@ export const HubLive = Layer.effect(Hub) {
     entries: ReadonlyArray<TreeEntry>
     message: string
     targetRef: string
+    expectedRefRaw: string | undefined
+    verifyBlobProvenance: boolean
+    allowedRepos?: ReadonlyArray<string>
   }): CommitRecord!HubError {
     const oidByPath = sync(() => new Map<string, string>())
+    const verifiedEntries: Array<TreeEntry> = []
+    const fileShas: Array<string> = []
+
+    // Phase 1: Authorize every referenced blob and compute authoritative size & Git OID BEFORE any writes!
     for (const entry of params.entries) {
-      if (entry.kind === "dir") continue
       if (entry.kind === "file") {
-        // Authorize this blob for anyone who can read this repo
-        recordBlobScope(entry.sha256, { repoId: params.repoId })
+        if (params.verifyBlobProvenance) {
+          requireBlobReadAccess(params.actor, entry.sha256, params.allowedRepos)
+        }
+        const blobBytes = objects.get(entry.sha256)
+        const oid = sync((b) => hashGitBlob(b), blobBytes)
+        sync((m, p, o) => m.set(p, o), oidByPath, entry.path, oid)
+        sync((arr, sha) => arr.push(sha), fileShas, entry.sha256)
+        sync(
+          (arr, e, sz) => arr.push({ ...e, size: sz }),
+          verifiedEntries,
+          entry,
+          blobBytes.byteLength
+        )
+      } else {
+        if (entry.kind === "symlink") {
+          const oid = sync((t) => hashGitBlob(new TextEncoder().encode(t)), entry.target ?? "")
+          sync((m, p, o) => m.set(p, o), oidByPath, entry.path, oid)
+        }
+        sync((arr, e) => arr.push(e), verifiedEntries, entry)
       }
-      const oid = lookupBlobGitOid(entry)
-      sync((m, p, o) => m.set(p, o), oidByPath, entry.path, oid)
     }
+
+    const canonical = try(
+      (entries) => canonicalizeTreeEntries(entries),
+      (cause) => new HubInvalidInputError({ field: "entries", message: String(cause) }),
+      verifiedEntries
+    )
 
     const encodedManifest = try(
       (entries) => encodeSfs1Manifest(entries),
       (cause) => new HubStorageError({ operation: "commit.encodeManifest", message: String(cause), cause }),
-      params.entries
+      canonical
     )
     const manifestSha256 = objects.put(encodedManifest)
-    recordBlobScope(manifestSha256, { repoId: params.repoId })
 
     const nowMs = Clock.currentTimeMillis()
     const timestampSec = sync((ms) => Math.floor(ms / 1000), nowMs)
     const parentGitOids: Array<string> = []
     for (const pid of params.parentIds) {
-      const pRec = loadCommitRecord(pid)
+      const pRec = loadCommitRecord(params.repoId, pid)
       sync((arr, o) => arr.push(o), parentGitOids, pRec.gitCommitOid)
     }
 
     const gitMeta = sync(
       (entries, m, parents, author, email, ts, msg) => {
-        const tree = buildGitTreeFromManifest(entries, (e) => m.get(e.path)!)
-        const commit = buildGitCommitObject({
-          treeOid: tree.treeOid,
+        const treeOid = computeGitTreeOid(entries, m)
+        const commitOid = computeGitCommitOid({
+          treeOid,
           parentOids: parents,
           author,
           email,
           timestampSec: ts,
           message: msg
         })
-        return { treeOid: tree.treeOid, commitOid: commit.commitOid }
+        return { treeOid, commitOid }
       },
-      params.entries,
+      canonical,
       oidByPath,
       parentGitOids,
       params.actor,
@@ -449,8 +573,27 @@ export const HubLive = Layer.effect(Hub) {
       params.message
     )
 
+    const commitId = sync(
+      (fn, repoId, mSha, parents, author, ts, msg) =>
+        fn({
+          repoId,
+          manifestSha256: mSha,
+          parentIds: parents,
+          author,
+          timestampSec: ts,
+          message: msg
+        }),
+      computeSnapshotCommitId,
+      params.repoId,
+      manifestSha256,
+      params.parentIds,
+      params.actor,
+      timestampSec,
+      params.message
+    )
+
     const commitRecord: CommitRecord = {
-      commitId: gitMeta.commitOid,
+      commitId,
       repoId: params.repoId,
       parentIds: params.parentIds,
       manifestSha256,
@@ -461,14 +604,38 @@ export const HubLive = Layer.effect(Hub) {
       timestampSec
     }
 
-    meta.put(NS_COMMIT, commitRecord.commitId, sync((r) => JSON.stringify(r), commitRecord))
+    // Phase 2: Stage immutable commit record under per-repo key (insert-if-absent)
+    const commitJson = sync((r) => JSON.stringify(r), commitRecord)
+    meta.createIfAbsent(NS_COMMIT, commitKey(params.repoId, commitRecord.commitId), commitJson)
+
+    // Phase 3: Atomic CAS on the target ref!
     const nextRef: RefRecord = {
       repoId: params.repoId,
       name: params.targetRef,
       commitId: commitRecord.commitId,
       updatedAt: nowMs
     }
-    meta.put(NS_REF, refKey(params.repoId, params.targetRef), sync((r) => JSON.stringify(r), nextRef))
+    const nextRefJson = sync((r) => JSON.stringify(r), nextRef)
+    const casOk = meta.compareAndSwap(NS_REF, refKey(params.repoId, params.targetRef), params.expectedRefRaw, nextRefJson)
+    if (!casOk) {
+      const currentRaw = meta.get(NS_REF, refKey(params.repoId, params.targetRef))
+      const actualHead = currentRaw !== undefined ? sync((r) => (JSON.parse(r) as RefRecord).commitId, currentRaw) : undefined
+      throw new HubConflictError({
+        repo: params.repoId,
+        ref: params.targetRef,
+        ...(params.expectedRefRaw !== undefined
+          ? { expected: sync((r) => (JSON.parse(r) as RefRecord).commitId, params.expectedRefRaw) }
+          : {}),
+        ...(actualHead !== undefined ? { actual: actualHead } : {}),
+        message: `atomic CAS conflict publishing ${params.repoId}:${params.targetRef}`
+      })
+    }
+
+    // Phase 4: ONLY after CAS ref publication succeeds, grant destination repo scope to manifest + file blobs!
+    recordBlobScope(manifestSha256, { repoId: params.repoId })
+    for (const sha of fileShas) {
+      recordBlobScope(sha, { repoId: params.repoId })
+    }
     return commitRecord
   }
 
@@ -488,16 +655,24 @@ export const HubLive = Layer.effect(Hub) {
           visibility: input.visibility ?? "public",
           createdAt: nowMs
         }
-        meta.put(NS_REPO, id, sync((r) => JSON.stringify(r), record))
+        const created = meta.createIfAbsent(NS_REPO, id, sync((r) => JSON.stringify(r), record))
+        if (!created) {
+          throw new HubConflictError({
+            repo: id,
+            message: `repository ${id} already exists`
+          })
+        }
         meta.put(NS_ACL, aclKey(id, input.actor), sync(() => JSON.stringify({ role: "maintainer" })))
 
-        writeCommitFromEntries({
+        publishCommitAtomic({
           actor: input.actor,
           repoId: id,
           parentIds: [],
           entries: [],
           message: "chore: initialize repository",
-          targetRef: defaultBranch
+          targetRef: defaultBranch,
+          expectedRefRaw: undefined,
+          verifyBlobProvenance: false
         })
         return record
       }
@@ -525,12 +700,15 @@ export const HubLive = Layer.effect(Hub) {
       }
     },
 
-    listRepos(actor) {
+    listRepos(actor, allowedRepos) {
       return withSpan("Hub.listRepos") {
         const allRaw = meta.list(NS_REPO)
         const visible: Array<RepoRecord> = []
         for (const raw of allRaw) {
           const repo = sync((r) => JSON.parse(r) as RepoRecord, raw)
+          if (allowedRepos !== undefined && !sync((list, id) => list.includes(id), allowedRepos, repo.id)) {
+            continue
+          }
           const role = resolveActorRole(actor, repo)
           if (role !== undefined) {
             sync((arr, item) => arr.push(item), visible, repo)
@@ -549,11 +727,7 @@ export const HubLive = Layer.effect(Hub) {
     getCommit(actor, repoId, commitId) {
       return withSpan("Hub.getCommit") {
         requireRead(actor, repoId)
-        const rec = loadCommitRecord(commitId)
-        if (rec.repoId !== repoId) {
-          throw new HubNotFoundError({ kind: "commit", id: commitId, message: `commit ${commitId} not in ${repoId}` })
-        }
-        return rec
+        return loadCommitRecord(repoId, commitId)
       }
     },
 
@@ -583,14 +757,14 @@ export const HubLive = Layer.effect(Hub) {
       }
     },
 
-    getBlob(actor, sha256) {
+    getBlob(actor, sha256, allowedRepos) {
       return withSpan("Hub.getBlob") {
-        requireBlobReadAccess(actor, sha256)
+        requireBlobReadAccess(actor, sha256, allowedRepos)
         return objects.get(sha256)
       }
     },
 
-    getBlobsBatch(actor, sha256s) {
+    getBlobsBatch(actor, sha256s, allowedRepos) {
       return withSpan("Hub.getBlobsBatch") {
         if (sha256s.length > MAX_BATCH_BLOBS) {
           throw new HubInvalidInputError({
@@ -599,9 +773,17 @@ export const HubLive = Layer.effect(Hub) {
           })
         }
         const results: Array<BatchBlobEntry> = []
+        let totalBytes = 0
         for (const h of sha256s) {
-          requireBlobReadAccess(actor, h)
+          requireBlobReadAccess(actor, h, allowedRepos)
           const bytes = objects.get(h)
+          totalBytes += bytes.byteLength
+          if (totalBytes > MAX_BATCH_BYTES) {
+            throw new HubInvalidInputError({
+              field: "sha256s",
+              message: `batch aggregate payload exceeds ${MAX_BATCH_BYTES} bytes`
+            })
+          }
           sync((arr, sha, b) => arr.push({ sha256: sha, bytes: b }), results, h, bytes)
         }
         return results
@@ -610,8 +792,8 @@ export const HubLive = Layer.effect(Hub) {
 
     commit(input) {
       return withSpan("Hub.commit") {
-        const { repo, role } = requireRead(input.actor, input.repoId)
-        if (!canWriteRef(role, repo.defaultBranch, input.targetRef)) {
+        const { repo, role } = requireRead(input.actor, input.repoId, input.allowedRepos)
+        if (!canWriteRef(input.actor, role, repo.defaultBranch, input.targetRef)) {
           throw new HubPermissionError({
             actor: input.actor,
             repo: input.repoId,
@@ -624,7 +806,7 @@ export const HubLive = Layer.effect(Hub) {
         const existingRefRaw = meta.get(NS_REF, refKey(input.repoId, input.targetRef))
         const existingRef = existingRefRaw !== undefined ? sync((r) => JSON.parse(r) as RefRecord, existingRefRaw) : undefined
 
-        // Optimistic concurrency (CAS) check: prevent silent lost updates on concurrent commits.
+        // Optimistic concurrency (CAS) pre-check (also enforced atomically at publication!)
         if (input.expectedHeadCommitId !== undefined && existingRef?.commitId !== input.expectedHeadCommitId) {
           throw new HubConflictError({
             repo: input.repoId,
@@ -635,8 +817,20 @@ export const HubLive = Layer.effect(Hub) {
           })
         }
 
+        // For an existing ref, baseCommitId MUST match the observed head (cannot silently discard history!)
+        if (existingRef !== undefined && input.baseCommitId !== undefined && input.baseCommitId !== existingRef.commitId) {
+          throw new HubConflictError({
+            repo: input.repoId,
+            ref: input.targetRef,
+            expected: input.baseCommitId,
+            actual: existingRef.commitId,
+            message: `baseCommitId ${input.baseCommitId} does not match current head ${existingRef.commitId}`
+          })
+        }
+
         const parentCommitId = input.baseCommitId ?? existingRef?.commitId
-        const baseEntries = parentCommitId !== undefined ? decodeCommitEntries(parentCommitId) : []
+        // Per-repo commit lookup guarantees cross-repo baseCommitId is rejected with HubNotFoundError!
+        const baseEntries = parentCommitId !== undefined ? decodeCommitEntries(input.repoId, parentCommitId) : []
         const nextEntries = try(
           (base, d) => applyManifestDelta(base, d),
           (cause) => new HubInvalidInputError({ field: "delta", message: String(cause) }),
@@ -644,27 +838,31 @@ export const HubLive = Layer.effect(Hub) {
           input.delta
         )
 
-        const commitRecord = writeCommitFromEntries({
+        const commitRecord = publishCommitAtomic({
           actor: input.actor,
           ...(input.email !== undefined ? { email: input.email } : {}),
           repoId: input.repoId,
           parentIds: parentCommitId !== undefined ? [parentCommitId] : [],
           entries: nextEntries,
           message: input.message,
-          targetRef: input.targetRef
+          targetRef: input.targetRef,
+          expectedRefRaw: existingRefRaw,
+          verifyBlobProvenance: true,
+          ...(input.allowedRepos !== undefined ? { allowedRepos: input.allowedRepos } : {})
         })
 
+        // Update any open stack tracking `targetRef` using CAS-retry and verifying repo ownership
         const nowMs = Clock.currentTimeMillis()
         const stacksRaw = meta.list(NS_STACK, `${input.repoId}:`)
         for (const sRaw of stacksRaw) {
           const stack = sync((s) => JSON.parse(s) as StackRecord, sRaw)
-          if (stack.status === "open" && stack.headRef === input.targetRef) {
+          if (stack.repoId === input.repoId && stack.status === "open" && stack.headRef === input.targetRef) {
             const updated: StackRecord = {
               ...stack,
               commitIds: [...stack.commitIds, commitRecord.commitId],
               updatedAt: nowMs
             }
-            meta.put(NS_STACK, stackKey(input.repoId, stack.stackId), sync((u) => JSON.stringify(u), updated))
+            meta.compareAndSwap(NS_STACK, stackKey(input.repoId, stack.stackId), sRaw, sync((u) => JSON.stringify(u), updated))
           }
         }
         return commitRecord
@@ -677,13 +875,10 @@ export const HubLive = Layer.effect(Hub) {
         const baseRef = input.baseRef ?? repo.defaultBranch
         const resolved = resolveRefInternal(input.actor, input.repoId, baseRef)
         const nowMs = Clock.currentTimeMillis()
-        const stackId = input.name ?? nextId("stk")
+        // Always mint a unique immutable stackId (caller `name` is displayName, preventing cross-user collisions!)
+        const stackId = nextId("stk")
+        const displayName = input.name ?? stackId
         const headRef = `stacks/${input.actor}/${stackId}`
-
-        const currentRole = resolveActorRole(input.actor, repo)
-        if (currentRole === "viewer") {
-          meta.put(NS_ACL, aclKey(input.repoId, input.actor), sync(() => JSON.stringify({ role: "contributor" })))
-        }
 
         const refRec: RefRecord = {
           repoId: input.repoId,
@@ -691,12 +886,16 @@ export const HubLive = Layer.effect(Hub) {
           commitId: resolved.commitId,
           updatedAt: nowMs
         }
-        meta.put(NS_REF, refKey(input.repoId, headRef), sync((r) => JSON.stringify(r), refRec))
+        const refOk = meta.createIfAbsent(NS_REF, refKey(input.repoId, headRef), sync((r) => JSON.stringify(r), refRec))
+        if (!refOk) {
+          throw new HubConflictError({ repo: input.repoId, ref: headRef, message: `stack ref ${headRef} already exists` })
+        }
 
         const stack: StackRecord = {
           stackId,
           repoId: input.repoId,
           owner: input.actor,
+          displayName,
           baseRef,
           baseCommitId: resolved.commitId,
           headRef,
@@ -705,7 +904,10 @@ export const HubLive = Layer.effect(Hub) {
           createdAt: nowMs,
           updatedAt: nowMs
         }
-        meta.put(NS_STACK, stackKey(input.repoId, stackId), sync((s) => JSON.stringify(s), stack))
+        const stackOk = meta.createIfAbsent(NS_STACK, stackKey(input.repoId, stackId), sync((s) => JSON.stringify(s), stack))
+        if (!stackOk) {
+          throw new HubConflictError({ repo: input.repoId, message: `stack ${stackId} already exists` })
+        }
         return stack
       }
     },
@@ -724,11 +926,18 @@ export const HubLive = Layer.effect(Hub) {
     rebaseStack(input) {
       return withSpan("Hub.rebaseStack") {
         const { role } = requireRead(input.actor, input.repoId)
-        const raw = meta.get(NS_STACK, stackKey(input.repoId, input.stackId))
-        if (raw === undefined) {
+        const stackRaw = meta.get(NS_STACK, stackKey(input.repoId, input.stackId))
+        if (stackRaw === undefined) {
           throw new HubNotFoundError({ kind: "stack", id: input.stackId, message: `stack ${input.stackId} not found` })
         }
-        const stack = sync((r) => JSON.parse(r) as StackRecord, raw)
+        const stack = sync((r) => JSON.parse(r) as StackRecord, stackRaw)
+        if (stack.status !== "open") {
+          throw new HubConflictError({
+            repo: input.repoId,
+            ref: stack.headRef,
+            message: `cannot rebase stack ${input.stackId} in status ${stack.status}`
+          })
+        }
         if (stack.owner !== input.actor && role !== "maintainer") {
           throw new HubPermissionError({
             actor: input.actor,
@@ -744,10 +953,15 @@ export const HubLive = Layer.effect(Hub) {
           return stack
         }
 
-        const stackHead = resolveRefInternal(input.actor, input.repoId, stack.headRef)
-        const oldBaseEntries = decodeCommitEntries(stack.baseCommitId)
-        const newMainEntries = decodeCommitEntries(currentBase.commitId)
-        const stackHeadEntries = decodeCommitEntries(stackHead.commitId)
+        const stackHeadRaw = meta.get(NS_REF, refKey(input.repoId, stack.headRef))
+        if (stackHeadRaw === undefined) {
+          throw new HubNotFoundError({ kind: "ref", id: `${input.repoId}:${stack.headRef}`, message: `stack ref missing` })
+        }
+        const stackHead = sync((r) => JSON.parse(r) as RefRecord, stackHeadRaw)
+
+        const oldBaseEntries = decodeCommitEntries(input.repoId, stack.baseCommitId)
+        const newMainEntries = decodeCommitEntries(input.repoId, currentBase.commitId)
+        const stackHeadEntries = decodeCommitEntries(input.repoId, stackHead.commitId)
 
         const merged = sync(
           (b, m, s) => threeWayMergeTrees(b, m, s),
@@ -756,23 +970,26 @@ export const HubLive = Layer.effect(Hub) {
           stackHeadEntries
         )
         if (!merged.ok) {
+          const conflictPaths = sync((cs) => cs.map((c) => `${c.path}(${c.reason})`), merged.conflicts)
           throw new HubConflictError({
             repo: input.repoId,
             ref: stack.headRef,
             expected: stack.baseCommitId,
             actual: currentBase.commitId,
-            conflicts: merged.conflicts,
-            message: `rebase conflict in ${merged.conflicts.join(", ")}`
+            conflicts: conflictPaths,
+            message: `rebase conflict in ${conflictPaths.join(", ")}`
           })
         }
 
-        const rebasedCommit = writeCommitFromEntries({
+        const rebasedCommit = publishCommitAtomic({
           actor: input.actor,
           repoId: input.repoId,
           parentIds: [currentBase.commitId],
           entries: merged.merged,
           message: `rebase: ${stack.stackId} onto ${currentBase.commitId.slice(0, 8)}`,
-          targetRef: stack.headRef
+          targetRef: stack.headRef,
+          expectedRefRaw: stackHeadRaw,
+          verifyBlobProvenance: true
         })
 
         const nowMs = Clock.currentTimeMillis()
@@ -782,7 +999,19 @@ export const HubLive = Layer.effect(Hub) {
           commitIds: [rebasedCommit.commitId],
           updatedAt: nowMs
         }
-        meta.put(NS_STACK, stackKey(input.repoId, stack.stackId), sync((u) => JSON.stringify(u), updated))
+        const swapped = meta.compareAndSwap(
+          NS_STACK,
+          stackKey(input.repoId, stack.stackId),
+          stackRaw,
+          sync((u) => JSON.stringify(u), updated)
+        )
+        if (!swapped) {
+          throw new HubConflictError({
+            repo: input.repoId,
+            ref: stack.headRef,
+            message: `concurrent stack update during rebase of ${stack.stackId}`
+          })
+        }
         return updated
       }
     },
@@ -799,13 +1028,25 @@ export const HubLive = Layer.effect(Hub) {
             message: `only maintainers can land stacks onto ${repo.defaultBranch}`
           })
         }
-        const raw = meta.get(NS_STACK, stackKey(input.repoId, input.stackId))
-        if (raw === undefined) {
+        const stackRaw = meta.get(NS_STACK, stackKey(input.repoId, input.stackId))
+        if (stackRaw === undefined) {
           throw new HubNotFoundError({ kind: "stack", id: input.stackId, message: `stack ${input.stackId} not found` })
         }
-        const stack = sync((r) => JSON.parse(r) as StackRecord, raw)
+        const stack = sync((r) => JSON.parse(r) as StackRecord, stackRaw)
+        if (stack.status !== "open") {
+          throw new HubConflictError({
+            repo: input.repoId,
+            ref: stack.baseRef,
+            message: `stack ${input.stackId} is already ${stack.status}`
+          })
+        }
+
         const headRef = resolveRefInternal(input.actor, input.repoId, stack.headRef)
-        const targetMain = resolveRefInternal(input.actor, input.repoId, stack.baseRef)
+        const targetMainRaw = meta.get(NS_REF, refKey(input.repoId, stack.baseRef))
+        if (targetMainRaw === undefined) {
+          throw new HubNotFoundError({ kind: "ref", id: `${input.repoId}:${stack.baseRef}`, message: `target ref missing` })
+        }
+        const targetMain = sync((r) => JSON.parse(r) as RefRecord, targetMainRaw)
         if (targetMain.commitId !== stack.baseCommitId) {
           throw new HubConflictError({
             repo: input.repoId,
@@ -816,14 +1057,17 @@ export const HubLive = Layer.effect(Hub) {
           })
         }
 
-        const headEntries = decodeCommitEntries(headRef.commitId)
-        const landedCommit = writeCommitFromEntries({
+        const headEntries = decodeCommitEntries(input.repoId, headRef.commitId)
+        // Atomic CAS on `stack.baseRef` guarantees only one concurrent land/commit wins!
+        const landedCommit = publishCommitAtomic({
           actor: input.actor,
           repoId: input.repoId,
           parentIds: [targetMain.commitId],
           entries: headEntries,
           message: input.message ?? `Land stack ${stack.stackId}`,
-          targetRef: stack.baseRef
+          targetRef: stack.baseRef,
+          expectedRefRaw: targetMainRaw,
+          verifyBlobProvenance: true
         })
 
         const nowMs = Clock.currentTimeMillis()
@@ -832,7 +1076,7 @@ export const HubLive = Layer.effect(Hub) {
           status: "landed",
           updatedAt: nowMs
         }
-        meta.put(NS_STACK, stackKey(input.repoId, stack.stackId), sync((s) => JSON.stringify(s), closedStack))
+        meta.compareAndSwap(NS_STACK, stackKey(input.repoId, stack.stackId), stackRaw, sync((s) => JSON.stringify(s), closedStack))
         return landedCommit
       }
     },
@@ -841,6 +1085,7 @@ export const HubLive = Layer.effect(Hub) {
       return withSpan("Hub.createSandbox") {
         const nowMs = Clock.currentTimeMillis()
         const sandboxId = input.sandboxId ?? nextId("sbx")
+        validateIdentifier("sandboxId", sandboxId)
         const mounts: Array<SandboxMountRecord> = []
         for (const req of input.mounts ?? []) {
           const repo = loadRepo(req.repoId)
@@ -860,26 +1105,40 @@ export const HubLive = Layer.effect(Hub) {
         const record: SandboxRecord = {
           sandboxId,
           owner: input.actor,
+          allowedActors: input.allowedActors ?? [],
+          generation: 1,
           mounts,
           overlay: [],
-          createdAt: nowMs,
           updatedAt: nowMs
         }
-        meta.put(NS_SANDBOX, sandboxId, sync((r) => JSON.stringify(r), record))
+        const created = meta.createIfAbsent(NS_SANDBOX, sandboxId, sync((r) => JSON.stringify(r), record))
+        if (!created) {
+          throw new HubConflictError({
+            repo: sandboxId,
+            message: `sandbox ${sandboxId} already exists`
+          })
+        }
         return record
       }
     },
 
-    getSandbox(actor, sandboxId) {
+    getSandbox(actor, sandboxId, allowedRepos) {
       return withSpan("Hub.getSandbox") {
         const raw = meta.get(NS_SANDBOX, sandboxId)
         if (raw === undefined) {
           throw new HubNotFoundError({ kind: "sandbox", id: sandboxId, message: `sandbox ${sandboxId} not found` })
         }
         const rec = sync((r) => JSON.parse(r) as SandboxRecord, raw)
-        // Verify caller can read every mounted repo in this sandbox
+        if (!canAccessSandbox(actor, rec)) {
+          throw new HubPermissionError({
+            actor,
+            repo: sandboxId,
+            action: "read",
+            message: `${actor} cannot access sandbox ${sandboxId}`
+          })
+        }
         for (const m of rec.mounts) {
-          requireRead(actor, m.repoId)
+          requireRead(actor, m.repoId, allowedRepos)
         }
         return rec
       }
@@ -896,26 +1155,46 @@ export const HubLive = Layer.effect(Hub) {
           })
         }
         const src = sync((r) => JSON.parse(r) as SandboxRecord, srcRaw)
-        const nowMs = Clock.currentTimeMillis()
+        if (!canAccessSandbox(input.actor, src)) {
+          throw new HubPermissionError({
+            actor: input.actor,
+            repo: input.sourceSandboxId,
+            action: "read",
+            message: `${input.actor} cannot fork sandbox ${input.sourceSandboxId}`
+          })
+        }
         const newSandboxId = input.newSandboxId ?? nextId("sbx")
+        validateIdentifier("sandboxId", newSandboxId)
+        if (newSandboxId === input.sourceSandboxId) {
+          throw new HubConflictError({
+            repo: newSandboxId,
+            message: `fork destination sandboxId cannot equal source sandboxId ${newSandboxId}`
+          })
+        }
 
+        const nowMs = Clock.currentTimeMillis()
         const forkedMounts: Array<SandboxMountRecord> = []
         for (const m of src.mounts) {
-          const { repo, role } = requireRead(input.actor, m.repoId)
+          const { repo, role } = requireRead(input.actor, m.repoId, input.allowedRepos)
           let targetRef = m.ref
-          let writable = canWriteRef(role, repo.defaultBranch, m.ref)
+          let writable = canWriteRef(input.actor, role, repo.defaultBranch, m.ref)
           if (!writable) {
+            // Fork onto actor's own stack ref — NEVER promote viewer to repo-wide contributor!
             targetRef = `stacks/${input.actor}/${newSandboxId}`
-            if (role === "viewer") {
-              meta.put(NS_ACL, aclKey(m.repoId, input.actor), sync(() => JSON.stringify({ role: "contributor" })))
-            }
             const forkedRef: RefRecord = {
               repoId: m.repoId,
               name: targetRef,
               commitId: m.baseCommitId,
               updatedAt: nowMs
             }
-            meta.put(NS_REF, refKey(m.repoId, targetRef), sync((r) => JSON.stringify(r), forkedRef))
+            const refOk = meta.createIfAbsent(NS_REF, refKey(m.repoId, targetRef), sync((r) => JSON.stringify(r), forkedRef))
+            if (!refOk) {
+              throw new HubConflictError({
+                repo: m.repoId,
+                ref: targetRef,
+                message: `fork ref ${targetRef} already exists`
+              })
+            }
             writable = true
           }
           sync(
@@ -930,23 +1209,36 @@ export const HubLive = Layer.effect(Hub) {
           )
         }
 
-        // Grant forked owner read access to carried-over overlay blobs
+        // Verify provenance of carried-over overlay blobs BEFORE granting sandbox-only scope!
         for (const entry of src.overlay) {
-          if (entry.sha256 !== undefined && entry.sha256.length === 64) {
-            recordBlobScope(entry.sha256, { uploader: input.actor, repoId: entry.repoId })
+          if (entry.op === "put" && entry.sha256 !== undefined) {
+            requireBlobReadAccess(src.owner, entry.sha256)
           }
         }
 
         const forked: SandboxRecord = {
           sandboxId: newSandboxId,
           owner: input.actor,
+          allowedActors: [],
+          generation: 1,
           parentSandboxId: src.sandboxId,
           mounts: forkedMounts,
           overlay: [...src.overlay],
-          createdAt: nowMs,
           updatedAt: nowMs
         }
-        meta.put(NS_SANDBOX, newSandboxId, sync((r) => JSON.stringify(r), forked))
+        const created = meta.createIfAbsent(NS_SANDBOX, newSandboxId, sync((r) => JSON.stringify(r), forked))
+        if (!created) {
+          throw new HubConflictError({
+            repo: newSandboxId,
+            message: `sandbox ${newSandboxId} already exists`
+          })
+        }
+        // Grant ONLY sandbox-scoped access (never repo-wide scope!) after create succeeds
+        for (const entry of src.overlay) {
+          if (entry.op === "put" && entry.sha256 !== undefined) {
+            recordBlobScope(entry.sha256, { sandboxId: newSandboxId })
+          }
+        }
         return forked
       }
     },
@@ -966,29 +1258,105 @@ export const HubLive = Layer.effect(Hub) {
             message: `${input.actor} does not own sandbox ${input.sandboxId}`
           })
         }
+        if (input.expectedGeneration !== undefined && existing.generation !== input.expectedGeneration) {
+          throw new HubConflictError({
+            repo: input.sandboxId,
+            expected: String(input.expectedGeneration),
+            actual: String(existing.generation),
+            message: `sandbox generation conflict on ${input.sandboxId}`
+          })
+        }
+
+        // Validate every mount and derive `writable` server-side (ignore caller-supplied writable flag!)
+        const rawMounts = input.mounts ?? existing.mounts
+        const validatedMounts: Array<SandboxMountRecord> = []
+        const mountedRepoSet = sync(() => new Set<string>())
+        for (const m of rawMounts) {
+          const { repo, role } = requireRead(input.actor, m.repoId, input.allowedRepos)
+          loadCommitRecord(m.repoId, m.baseCommitId)
+          sync((s, id) => s.add(id), mountedRepoSet, m.repoId)
+          sync(
+            (arr, item) => arr.push(item),
+            validatedMounts,
+            {
+              repoId: m.repoId,
+              ref: m.ref,
+              baseCommitId: m.baseCommitId,
+              writable: canWriteRef(input.actor, role, repo.defaultBranch, m.ref)
+            }
+          )
+        }
+
+        // Validate every overlay entry path, mount membership, and blob provenance BEFORE mutation!
+        const validatedOverlay: Array<OverlayEntryRecord> = []
         for (const entry of input.overlay) {
-          if (entry.sha256 !== undefined && entry.sha256.length === 64) {
-            recordBlobScope(entry.sha256, { uploader: input.actor, repoId: entry.repoId })
+          const isMounted = sync((s, id) => s.has(id), mountedRepoSet, entry.repoId)
+          if (!isMounted) {
+            throw new HubInvalidInputError({
+              field: "overlay.repoId",
+              message: `overlay entry references unmounted repo ${entry.repoId}`
+            })
+          }
+          const cleanPath = try(
+            (p) => normalizeManifestPath(p),
+            (cause) => new HubInvalidInputError({ field: "overlay.path", message: String(cause) }),
+            entry.path
+          )
+          if (entry.op === "put") {
+            if (entry.sha256 === undefined || !sync((h) => /^[0-9a-fA-F]{64}$/.test(h), entry.sha256)) {
+              throw new HubInvalidInputError({ field: "overlay.sha256", message: `invalid sha256 on overlay put` })
+            }
+            const lowerSha = sync((h) => h.toLowerCase(), entry.sha256)
+            requireBlobReadAccess(input.actor, lowerSha, input.allowedRepos)
+            const bytes = objects.get(lowerSha)
+            sync(
+              (arr, e, p, sha, sz) => arr.push({ ...e, path: p, sha256: sha, size: sz }),
+              validatedOverlay,
+              entry,
+              cleanPath,
+              lowerSha,
+              bytes.byteLength
+            )
+          } else {
+            sync((arr, e, p) => arr.push({ ...e, path: p }), validatedOverlay, entry, cleanPath)
           }
         }
+
         const nowMs = Clock.currentTimeMillis()
         const updated: SandboxRecord = {
           ...existing,
-          mounts: input.mounts ?? existing.mounts,
-          overlay: [...input.overlay],
+          generation: existing.generation + 1,
+          mounts: validatedMounts,
+          overlay: validatedOverlay,
           updatedAt: nowMs
         }
-        meta.put(NS_SANDBOX, input.sandboxId, sync((r) => JSON.stringify(r), updated))
+        const swapped = meta.compareAndSwap(NS_SANDBOX, input.sandboxId, raw, sync((r) => JSON.stringify(r), updated))
+        if (!swapped) {
+          throw new HubConflictError({
+            repo: input.sandboxId,
+            expected: String(existing.generation),
+            message: `concurrent overlay save on ${input.sandboxId}`
+          })
+        }
+        // Unpublished overlay blobs receive SANDBOX-ONLY scope (never repo-wide scope!)
+        for (const entry of validatedOverlay) {
+          if (entry.op === "put" && entry.sha256 !== undefined) {
+            recordBlobScope(entry.sha256, { sandboxId: input.sandboxId })
+          }
+        }
         return updated
       }
     },
 
     registerPackageStore(input) {
       return withSpan("Hub.registerPackageStore") {
+        const actor = input.actor ?? "system:pkgstore"
         const nowMs = Clock.currentTimeMillis()
+        // Verify caller provenance on EVERY blob before marking publicStore!
         for (const entry of input.entries) {
           if (entry.kind === "file") {
-            recordBlobScope(entry.sha256, { publicStore: true })
+            requireBlobReadAccess(actor, entry.sha256)
+            objects.get(entry.sha256)
           }
         }
         const encoded = try(
@@ -997,7 +1365,7 @@ export const HubLive = Layer.effect(Hub) {
           input.entries
         )
         const manifestSha256 = objects.put(encoded)
-        recordBlobScope(manifestSha256, { publicStore: true })
+
         const rec: PackageStoreRecord = {
           manager: input.manager,
           key: input.key,
@@ -1008,8 +1376,29 @@ export const HubLive = Layer.effect(Hub) {
           entryCount: input.entries.length,
           createdAt: nowMs
         }
-        meta.put(NS_STORE, storeKey(input.manager, input.key), sync((r) => JSON.stringify(r), rec))
-        meta.put(NS_STORE, storeKey(input.manager, "latest"), sync((r) => JSON.stringify(r), rec))
+        const recJson = sync((r) => JSON.stringify(r), rec)
+        // Immutable store keys are insert-only (or idempotent if identical manifest)
+        const inserted = meta.createIfAbsent(NS_STORE, storeKey(input.manager, input.key), recJson)
+        if (!inserted) {
+          const prevRaw = meta.get(NS_STORE, storeKey(input.manager, input.key))
+          const prev = prevRaw !== undefined ? sync((r) => JSON.parse(r) as PackageStoreRecord, prevRaw) : undefined
+          if (prev?.manifestSha256 !== manifestSha256) {
+            throw new HubConflictError({
+              repo: `${input.manager}:${input.key}`,
+              message: `package store key ${input.manager}:${input.key} already exists with different manifest`
+            })
+          }
+        }
+        // Platform-scoped alias + legacy latest alias
+        meta.put(NS_STORE, storeKey(input.manager, `${input.os}-${input.arch}`), recJson)
+        meta.put(NS_STORE, storeKey(input.manager, "latest"), recJson)
+
+        recordBlobScope(manifestSha256, { publicStore: true })
+        for (const entry of input.entries) {
+          if (entry.kind === "file") {
+            recordBlobScope(entry.sha256, { publicStore: true })
+          }
+        }
         return rec
       }
     },
@@ -1034,52 +1423,116 @@ export const HubLive = Layer.effect(Hub) {
       return withSpan("Hub.syncFromPeer") {
         const resolved = input.peer.resolveRef(input.actor, input.repoId, input.ref)
         const remoteCommit = input.peer.getCommit(input.actor, input.repoId, resolved.commitId)
+        if (remoteCommit.commitId !== resolved.commitId || remoteCommit.repoId !== input.repoId) {
+          throw new HubStorageError({
+            operation: "sync.verifyCommit",
+            message: `remote commit identity mismatch for ${input.repoId}:${input.ref}`
+          })
+        }
+
         const manifestBytes = input.peer.getTreeSfs1(input.actor, input.repoId, remoteCommit.commitId)
+        const actualManifestSha = sync((b) => sha256Hex(b), manifestBytes)
+        if (actualManifestSha !== remoteCommit.manifestSha256) {
+          throw new HubStorageError({
+            operation: "sync.verifyManifest",
+            message: `remote manifest sha256 mismatch: expected ${remoteCommit.manifestSha256}, got ${actualManifestSha}`
+          })
+        }
+
         const entries = try(
           (b) => decodeSfs1Manifest(b),
           (cause) => new HubStorageError({ operation: "sync.decodeManifest", message: String(cause), cause }),
           manifestBytes
         )
 
-        const existingRepo = meta.get(NS_REPO, input.repoId)
-        const nowMs = Clock.currentTimeMillis()
-        if (existingRepo === undefined) {
-          const parts = sync((id) => id.split("/"), input.repoId)
-          const org = parts[0] ?? "default"
-          const name = parts[1] ?? input.repoId
-          const repoRec: RepoRecord = {
-            id: input.repoId,
-            org,
-            name,
-            defaultBranch: "main",
-            visibility: input.visibility ?? "public",
-            createdAt: nowMs
+        const existingRepoRaw = meta.get(NS_REPO, input.repoId)
+        const existingRefRaw = meta.get(NS_REF, refKey(input.repoId, input.ref))
+        const existingRef = existingRefRaw !== undefined ? sync((r) => JSON.parse(r) as RefRecord, existingRefRaw) : undefined
+
+        // If destination repo already exists, enforce local write authorization AND expectedHeadCommitId CAS!
+        if (existingRepoRaw !== undefined) {
+          const { repo, role } = requireRead(input.actor, input.repoId)
+          if (!canWriteRef(input.actor, role, repo.defaultBranch, input.ref)) {
+            throw new HubPermissionError({
+              actor: input.actor,
+              repo: input.repoId,
+              action: "write",
+              ref: input.ref,
+              message: `${input.actor} (${role}) cannot sync into protected ref ${input.ref} on ${input.repoId}`
+            })
           }
-          meta.put(NS_REPO, input.repoId, sync((r) => JSON.stringify(r), repoRec))
-          meta.put(NS_ACL, aclKey(input.repoId, input.actor), sync((r) => JSON.stringify({ role: r }), resolved.role))
+          if (input.expectedHeadCommitId !== undefined && existingRef?.commitId !== input.expectedHeadCommitId) {
+            throw new HubConflictError({
+              repo: input.repoId,
+              ref: input.ref,
+              expected: input.expectedHeadCommitId,
+              ...(existingRef !== undefined ? { actual: existingRef.commitId } : {}),
+              message: `sync CAS mismatch on ${input.repoId}:${input.ref}`
+            })
+          }
         }
 
+        // Fetch and integrity-verify EVERY blob BEFORE publishing metadata!
+        const fileShas: Array<string> = []
         for (const entry of entries) {
           if (entry.kind !== "file") continue
           const already = objects.has(entry.sha256)
           if (!already) {
             const bytes = input.peer.getBlob(input.actor, entry.sha256)
-            storeBlobWithGitOid(bytes, { expectedSha256: entry.sha256, repoId: input.repoId })
+            storeBlobWithGitOid(bytes, { expectedSha256: entry.sha256 })
           } else {
-            recordBlobScope(entry.sha256, { repoId: input.repoId })
+            // Re-verify local integrity rather than trusting `has` blindly
+            objects.get(entry.sha256)
           }
+          sync((arr, s) => arr.push(s), fileShas, entry.sha256)
+        }
+        objects.put(manifestBytes, remoteCommit.manifestSha256)
+
+        const nowMs = Clock.currentTimeMillis()
+        if (existingRepoRaw === undefined) {
+          const parts = sync((id) => id.split("/"), input.repoId)
+          const org = parts[0] ?? "default"
+          const name = parts[1] ?? input.repoId
+          // Default imported repo visibility to PRIVATE (never silently expose private upstream as public!)
+          const repoRec: RepoRecord = {
+            id: input.repoId,
+            org,
+            name,
+            defaultBranch: "main",
+            visibility: input.visibility ?? "private",
+            createdAt: nowMs
+          }
+          meta.createIfAbsent(NS_REPO, input.repoId, sync((r) => JSON.stringify(r), repoRec))
+          meta.put(NS_ACL, aclKey(input.repoId, input.actor), sync((r) => JSON.stringify({ role: r }), resolved.role))
         }
 
-        objects.put(manifestBytes, remoteCommit.manifestSha256)
-        recordBlobScope(remoteCommit.manifestSha256, { repoId: input.repoId })
-        meta.put(NS_COMMIT, remoteCommit.commitId, sync((c) => JSON.stringify(c), remoteCommit))
+        meta.createIfAbsent(NS_COMMIT, commitKey(input.repoId, remoteCommit.commitId), sync((c) => JSON.stringify(c), remoteCommit))
+
         const refRec: RefRecord = {
           repoId: input.repoId,
           name: input.ref,
           commitId: remoteCommit.commitId,
           updatedAt: nowMs
         }
-        meta.put(NS_REF, refKey(input.repoId, input.ref), sync((r) => JSON.stringify(r), refRec))
+        const swapped = meta.compareAndSwap(
+          NS_REF,
+          refKey(input.repoId, input.ref),
+          existingRefRaw,
+          sync((r) => JSON.stringify(r), refRec)
+        )
+        if (!swapped) {
+          throw new HubConflictError({
+            repo: input.repoId,
+            ref: input.ref,
+            message: `concurrent update while syncing ${input.repoId}:${input.ref}`
+          })
+        }
+
+        // Grant destination repo scope ONLY after ref publication succeeds
+        recordBlobScope(remoteCommit.manifestSha256, { repoId: input.repoId })
+        for (const sha of fileShas) {
+          recordBlobScope(sha, { repoId: input.repoId })
+        }
         return remoteCommit
       }
     }

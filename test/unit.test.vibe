@@ -3,6 +3,7 @@ import * as nodeOs from "node:os"
 import * as nodePath from "node:path"
 import { describe, expect, it } from "@effect/vitest"
 import {
+  applyManifestDelta,
   decodeSfs1Manifest,
   encodeSfs1Manifest,
   handleCloudflareHubRequest,
@@ -11,6 +12,7 @@ import {
   ingestPackageStoreDirectory,
   makeHubHttpPeer,
   MetadataStoreMemory,
+  MetadataStoreSql,
   MetadataStoreSqlite,
   ObjectStoreDisk,
   ObjectStoreMemory,
@@ -22,6 +24,7 @@ import {
   verifyAuthToken
 } from "../src/index.ts"
 import { diskBlobPath } from "../src/internal/disk.ts"
+import { kvList, kvPut, openHubSqlite } from "../src/internal/sqlite.ts"
 import { HubStorageError } from "../src/Errors.vibe"
 
 const MemLayer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreMemory(), MetadataStoreMemory)))
@@ -148,8 +151,8 @@ describe("@smithers/hub unit & security suite", () => {
       const sA = Hub.putBlob("will", bA)
       const sB = Hub.putBlob("will", bB)
       const sA2 = Hub.putBlob("will", bA2)
-      const sB2 = Hub.putBlob("will", bB2)
-      const sA3 = Hub.putBlob("will", bA3)
+      const sB2 = Hub.putBlob("guest", bB2)
+      const sA3 = Hub.putBlob("guest", bA3)
 
       Hub.commit({
         actor: "will",
@@ -191,18 +194,18 @@ describe("@smithers/hub unit & security suite", () => {
       })
 
       // Landing stale stack fails until rebased
-      expect(Exit.isFailure(exit(Hub.landStack({ actor: "will", repoId: "smithersai/merge-demo", stackId: "clean" })))).toBe(true)
+      expect(Exit.isFailure(exit(Hub.landStack({ actor: "will", repoId: "smithersai/merge-demo", stackId: stackClean.stackId })))).toBe(true)
 
       // Rebasing non-overlapping stack succeeds cleanly and preserves BOTH a=2 and b=2!
-      const rebased = Hub.rebaseStack({ actor: "guest", repoId: "smithersai/merge-demo", stackId: "clean" })
+      const rebased = Hub.rebaseStack({ actor: "guest", repoId: "smithersai/merge-demo", stackId: stackClean.stackId })
       expect(rebased.baseCommitId).toBe(Hub.resolveRef("will", "smithersai/merge-demo", "main").commitId)
-      const landed = Hub.landStack({ actor: "will", repoId: "smithersai/merge-demo", stackId: "clean" })
+      const landed = Hub.landStack({ actor: "will", repoId: "smithersai/merge-demo", stackId: stackClean.stackId })
       const finalTree = Hub.getTree("will", "smithersai/merge-demo", landed.commitId)
       expect(finalTree.find((e) => e.path === "a.ts")?.sha256).toBe(sA2)
       expect(finalTree.find((e) => e.path === "b.ts")?.sha256).toBe(sB2)
 
       // Rebasing conflicting stack fails with explicit HubConflictError
-      expect(Exit.isFailure(exit(Hub.rebaseStack({ actor: "guest", repoId: "smithersai/merge-demo", stackId: "conflict" })))).toBe(true)
+      expect(Exit.isFailure(exit(Hub.rebaseStack({ actor: "guest", repoId: "smithersai/merge-demo", stackId: stackConflict.stackId })))).toBe(true)
 
       // Pure 3-way merge unit check
       const pureConflict = sync((a, b, c) => threeWayMergeTrees(a, b, c),
@@ -211,7 +214,7 @@ describe("@smithers/hub unit & security suite", () => {
         [{ path: "x.txt", kind: "file" as const, mode: 0o100644, size: 1, sha256: sA3 }]
       )
       expect(pureConflict.ok).toBe(false)
-      expect(pureConflict.conflicts).toEqual(["x.txt"])
+      expect(pureConflict.conflicts.map((c) => c.path)).toEqual(["x.txt"])
     }
   })
 
@@ -223,76 +226,80 @@ describe("@smithers/hub unit & security suite", () => {
       const dbPath = sync((d) => nodePath.join(d, "meta.db"), tmpDir)
       const diskLayer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreDisk(objDir), MetadataStoreSqlite(dbPath))))
 
-      const handle = do {
-        provide diskLayer {
-          Hub.createRepo({ actor: "will", org: "smithersai", name: "app" })
-          const b1 = sync(() => new TextEncoder().encode("file-one"))
-          const b2 = sync(() => new TextEncoder().encode("file-two"))
-          const s1 = Hub.putBlob("will", b1)
-          const s2 = Hub.putBlob("will", b2)
-          Hub.commit({
-            actor: "will",
-            repoId: "smithersai/app",
-            targetRef: "main",
-            message: "init",
-            delta: [
-              { path: "one.txt", op: "put", mode: 0o100644, size: b1.byteLength, sha256: s1 },
-              { path: "two.txt", op: "put", mode: 0o100644, size: b2.byteLength, sha256: s2 }
-            ]
-          })
-
-          // Corrupt blob s2 on disk and verify HubCorruptionError triggers!
-          const p2 = sync((dir, h) => diskBlobPath(dir, h), objDir, s2)
-          sync((p) => nodeFs.writeFileSync(p, "CORRUPTED_BYTES"), p2)
-          expect(Exit.isFailure(exit(Hub.getBlob("will", s2)))).toBe(true)
-          // Restore valid bytes on disk
-          sync((p, bytes) => nodeFs.writeFileSync(p, bytes), p2, b2)
-          expect(sync((b) => new TextDecoder().decode(b), Hub.getBlob("will", s2))).toBe("file-two")
-
-          // Register a pnpm store
-          const storeDir = sync((d) => nodePath.join(d, "store"), tmpDir)
-          sync((dir) => {
-            nodeFs.mkdirSync(nodePath.join(dir, "v11"), { recursive: true })
-            nodeFs.writeFileSync(nodePath.join(dir, "v11/item"), "pkg-bytes")
-          }, storeDir)
-          ingestPackageStoreDirectory({ manager: "pnpm", key: "k1", os: "darwin", arch: "arm64", lockfileHash: "h1", storeDir })
-
-          startNodeHubServer(0, "127.0.0.1", { authSecret: secret })
+      const r2Map = sync(() => new Map<string, Uint8Array>())
+      const r2Bucket: R2BucketBinding = sync(
+        (m) => ({
+          async get(key: string) {
+            const v = m.get(key)
+            return v ? { size: v.byteLength, async arrayBuffer() { return v.slice().buffer } } : null
+          },
+          async put(key: string, val: Uint8Array) { m.set(key, new Uint8Array(val)) },
+          async head(key: string) { return m.has(key) ? { key } : null }
+        }),
+        r2Map
+      )
+      const r2Layer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreR2(r2Bucket), MetadataStoreMemory)))
+      const r2Hub = do {
+        provide r2Layer {
+          Hub()
         }
       }
 
-      try {
-        const now = sync(() => Date.now())
-        const willToken = sync((s, n) => signAuthToken(s, { actor: "will", iatMs: n, expMs: n + 60_000 }), secret, now)
+      provide diskLayer {
+        Hub.createRepo({ actor: "will", org: "smithersai", name: "app" })
+        const b1 = sync(() => new TextEncoder().encode("file-one"))
+        const b2 = sync(() => new TextEncoder().encode("file-two"))
+        const s1 = Hub.putBlob("will", b1)
+        const s2 = Hub.putBlob("will", b2)
+        Hub.commit({
+          actor: "will",
+          repoId: "smithersai/app",
+          targetRef: "main",
+          message: "init",
+          delta: [
+            { path: "one.txt", op: "put", mode: 0o100644, size: b1.byteLength, sha256: s1 },
+            { path: "two.txt", op: "put", mode: 0o100644, size: b2.byteLength, sha256: s2 }
+          ]
+        })
 
-        // Unsigned request is rejected with 401 (fail-closed!)
-        const unauthStatus = try(
-          async (u) => (await fetch(`${u}/v1/repos`, { headers: { "x-smithers-actor": "will" } })).status,
-          (cause) => new HubStorageError({ operation: "test.unauth", message: String(cause), cause }),
-          handle.url
-        )
-        expect(unauthStatus).toBe(401)
+        // Corrupt blob s2 on disk and verify HubCorruptionError triggers!
+        const p2 = sync((dir, h) => diskBlobPath(dir, h), objDir, s2)
+        sync((p) => nodeFs.writeFileSync(p, "CORRUPTED_BYTES"), p2)
+        expect(Exit.isFailure(exit(Hub.getBlob("will", s2)))).toBe(true)
+        // Re-uploading valid bytes transparently repairs the corrupted object on disk!
+        Hub.putBlob("will", b2, s2)
+        expect(sync((b) => new TextDecoder().decode(b), Hub.getBlob("will", s2))).toBe("file-two")
 
-        // Authenticated Hub-to-Hub sync into R2-backed Hub B
-        const r2Map = sync(() => new Map<string, Uint8Array>())
-        const r2Bucket: R2BucketBinding = sync(
-          (m) => ({
-            async get(key: string) {
-              const v = m.get(key)
-              return v ? { async arrayBuffer() { return v.slice().buffer } } : null
-            },
-            async put(key: string, val: Uint8Array) { m.set(key, new Uint8Array(val)) },
-            async head(key: string) { return m.has(key) ? { key } : null }
-          }),
-          r2Map
-        )
-        const r2Layer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreR2(r2Bucket), MetadataStoreMemory)))
+        // Register a pnpm store
+        const storeDir = sync((d) => nodePath.join(d, "store"), tmpDir)
+        sync((dir) => {
+          nodeFs.mkdirSync(nodePath.join(dir, "v11"), { recursive: true })
+          nodeFs.writeFileSync(nodePath.join(dir, "v11/item"), "pkg-bytes")
+        }, storeDir)
+        ingestPackageStoreDirectory({ manager: "pnpm", key: "k1", os: "darwin", arch: "arm64", lockfileHash: "h1", storeDir })
 
-        provide r2Layer {
+        const handle = startNodeHubServer(0, "127.0.0.1", { authSecret: secret })
+
+        try {
+          const now = sync(() => Date.now())
+          const willToken = sync((s, n) => signAuthToken(s, { actor: "will", iatMs: n, expMs: n + 60_000 }), secret, now)
+
+          // Unsigned request is rejected with 401 (fail-closed!)
+          const unauthStatus = try(
+            async (u) => (await fetch(`${u}/v1/repos`, { headers: { "x-smithers-actor": "will" } })).status,
+            (cause) => new HubStorageError({ operation: "test.unauth", message: String(cause), cause }),
+            handle.url
+          )
+          expect(unauthStatus).toBe(401)
+
+          // Authenticated Hub-to-Hub sync into independent R2-backed Hub B (defaults imported repo to private!)
           const peer = makeHubHttpPeer(handle.url, willToken)
-          const synced = Hub.syncFromPeer({ actor: "will", peer, repoId: "smithersai/app", ref: "main" })
-          const entries = Hub.getTree("will", "smithersai/app", synced.commitId)
+          const synced = r2Hub.syncFromPeer({ actor: "will", peer, repoId: "smithersai/app", ref: "main" })
+          const entries = r2Hub.getTree("will", "smithersai/app", synced.commitId)
           expect(entries.length).toBe(2)
+          expect(sync((m) => m.size, r2Map)).toBeGreaterThanOrEqual(3)
+          // Verify imported repo defaulted to private (unauthorized guest cannot read!)
+          expect(Exit.isFailure(exit(r2Hub.resolveRef("guest", "smithersai/app", "main")))).toBe(true)
 
           // Verify binary batch prefetch endpoint `POST /v1/blobs/batch`
           const hashes = entries.map((e) => e.sha256)
@@ -312,35 +319,290 @@ describe("@smithers/hub unit & security suite", () => {
             hashes
           )
           expect(sync((b) => new TextDecoder().decode(b.subarray(0, 4)), batchBuf)).toBe("BCH1")
-        }
 
-        // Verify Cloudflare Worker entrypoint fails closed without Bearer and succeeds on /v1/health
-        const sqlMap = sync(() => new Map<string, string>())
-        const cfRes = handleCloudflareHubRequest(
-          {
-            OBJECT_STORE_BUCKET: r2Bucket,
-            METADATA_SQL: sync(
-              (m) => ({
-                async get(ns: string, k: string) { return m.get(`${ns}:${k}`) },
-                async put(ns: string, k: string, v: string) { m.set(`${ns}:${k}`, v) },
-                async del(ns: string, k: string) { m.delete(`${ns}:${k}`) },
-                async list(ns: string, p?: string) {
-                  const pref = `${ns}:${p ?? ""}`
-                  return Array.from(m.entries()).filter(([k]) => k.startsWith(pref)).map(([, v]) => v)
-                }
-              }),
-              sqlMap
-            ),
-            HUB_AUTH_SECRET: secret
-          },
-          sync(() => new Request("https://hub.smithers.sh/v1/health"))
-        )
-        expect(cfRes.status).toBe(200)
-      } finally {
-        try(async (h) => h.close(), () => undefined, handle)
+          // Verify Cloudflare Worker entrypoint fails closed without Bearer, supports health, and checks auth
+          const sqlMap = sync(() => new Map<string, string>())
+          const asyncSqlExec = sync(
+            (m) => ({
+              async get(ns: string, k: string) { return m.get(`${ns}:${k}`) },
+              async put(ns: string, k: string, v: string) { m.set(`${ns}:${k}`, v) },
+              async createIfAbsent(ns: string, k: string, v: string) {
+                const key = `${ns}:${k}`
+                if (m.has(key)) return false
+                m.set(key, v)
+                return true
+              },
+              async compareAndSwap(ns: string, k: string, exp: string | undefined, next: string) {
+                const key = `${ns}:${k}`
+                if (m.get(key) !== exp) return false
+                m.set(key, next)
+                return true
+              },
+              async del(ns: string, k: string) { m.delete(`${ns}:${k}`) },
+              async list(ns: string, p?: string) {
+                const pref = `${ns}:${p ?? ""}`
+                return Array.from(m.entries()).filter(([k]) => k.startsWith(pref)).map(([, v]) => v)
+              }
+            }),
+            sqlMap
+          )
+          const cfEnv = { OBJECT_STORE_BUCKET: r2Bucket, METADATA_SQL: asyncSqlExec, HUB_AUTH_SECRET: secret }
+          const cfHealth = handleCloudflareHubRequest(cfEnv, sync(() => new Request("https://hub.smithers.sh/v1/health")))
+          expect(cfHealth.status).toBe(200)
+          const cfUnauth = handleCloudflareHubRequest(cfEnv, sync(() => new Request("https://hub.smithers.sh/v1/repos")))
+          expect(cfUnauth.status).toBe(401)
+
+          // Verify Cache-Control on authenticated tree & blob responses is `private, no-store`!
+          const headRef = Hub.resolveRef("will", "smithersai/app", "main")
+          const treeRes = try(
+            async (u, tok, cid) => {
+              const r = await fetch(`${u}/v1/repos/smithersai/app/commits/${cid}/tree.sfs1`, {
+                headers: { authorization: `Bearer ${tok}` }
+              })
+              return { status: r.status, cc: r.headers.get("cache-control") }
+            },
+            (cause) => new HubStorageError({ operation: "test.treeCc", message: String(cause), cause }),
+            handle.url,
+            willToken,
+            headRef.commitId
+          )
+          expect(treeRes.status).toBe(200)
+          expect(treeRes.cc).toBe("private, no-store")
+
+          // Verify repo-scoped token cannot list repos outside its scope!
+          const scopedTok = sync(
+            (s, n) => signAuthToken(s, { actor: "will", iatMs: n, expMs: n + 60_000, repos: ["smithersai/other"] }),
+            secret,
+            now
+          )
+          const scopedRepos = try(
+            async (u, tok) => {
+              const r = await fetch(`${u}/v1/repos`, { headers: { authorization: `Bearer ${tok}` } })
+              return (await r.json()) as { repos: ReadonlyArray<{ id: string }> }
+            },
+            (cause) => new HubStorageError({ operation: "test.scopedRepos", message: String(cause), cause }),
+            handle.url,
+            scopedTok
+          )
+          expect(scopedRepos.repos.length).toBe(0)
+        } finally {
+          try(async (h) => h.close(), () => undefined, handle)
+        }
       }
     } finally {
       sync((d) => nodeFs.rmSync(d, { recursive: true, force: true }), tmpDir)
     }
+  })
+
+  it.live("enforces atomic two-writer CAS, collision-free commit IDs, private blob provenance, create-if-absent, SQLite literal prefix, and directory-preserving 3-way merge", () => {
+    // 1. Two concurrent writers against same expectedHead on async SqlExecutor -> EXACTLY ONE succeeds!
+    const asyncMap = sync(() => new Map<string, string>())
+    const asyncSql = sync(
+      (m) => ({
+        async get(ns: string, k: string) {
+          await Promise.resolve()
+          return m.get(`${ns}:${k}`)
+        },
+        async put(ns: string, k: string, v: string) {
+          await Promise.resolve()
+          m.set(`${ns}:${k}`, v)
+        },
+        async createIfAbsent(ns: string, k: string, v: string) {
+          await Promise.resolve()
+          const key = `${ns}:${k}`
+          if (m.has(key)) return false
+          m.set(key, v)
+          return true
+        },
+        async compareAndSwap(ns: string, k: string, exp: string | undefined, next: string) {
+          await Promise.resolve()
+          const key = `${ns}:${k}`
+          if (m.get(key) !== exp) return false
+          m.set(key, next)
+          return true
+        },
+        async del(ns: string, k: string) {
+          await Promise.resolve()
+          m.delete(`${ns}:${k}`)
+        },
+        async list(ns: string, p?: string) {
+          await Promise.resolve()
+          const pref = `${ns}:${p ?? ""}`
+          return Array.from(m.entries()).filter(([k]) => k.startsWith(pref)).map(([, v]) => v)
+        }
+      }),
+      asyncMap
+    )
+
+    const layer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreMemory(), MetadataStoreSql(asyncSql))))
+    provide layer {
+      // 2. Two repos created in the same second get distinct commit IDs and never clobber each other!
+      Hub.createRepo({ actor: "will", org: "acme", name: "repo-a", visibility: "private" })
+      Hub.createRepo({ actor: "will", org: "acme", name: "repo-b", visibility: "public" })
+      const refA = Hub.resolveRef("will", "acme/repo-a", "main")
+      const refB = Hub.resolveRef("will", "acme/repo-b", "main")
+      expect(refA.commitId).not.toBe(refB.commitId)
+      expect(Hub.getCommit("will", "acme/repo-a", refA.commitId).repoId).toBe("acme/repo-a")
+      expect(Hub.getCommit("will", "acme/repo-b", refB.commitId).repoId).toBe("acme/repo-b")
+
+      // 3. Duplicate createRepo is rejected with HubConflictError!
+      let dupRepoTag = ""
+      try {
+        Hub.createRepo({ actor: "eve", org: "acme", name: "repo-a", visibility: "public" })
+      } catch (e) {
+        dupRepoTag = e._tag
+      }
+      expect(dupRepoTag).toBe("HubConflictError")
+
+      // 4. Two concurrent writers racing on the SAME expectedHeadCommitId -> EXACTLY 1 wins, 1 conflicts!
+      const b1 = sync(() => new TextEncoder().encode("writer 1"))
+      const b2 = sync(() => new TextEncoder().encode("writer 2"))
+      const s1 = Hub.putBlob("will", b1)
+      const s2 = Hub.putBlob("will", b2)
+      const [r1, r2] = await.all([
+        do {
+          const c = Hub.commit({
+            actor: "will",
+            repoId: "acme/repo-b",
+            expectedHeadCommitId: refB.commitId,
+            targetRef: "main",
+            message: "race 1",
+            delta: [{ path: "a.txt", op: "put", mode: 0o100644, size: 0, sha256: s1 }]
+          })
+          const okRes: { ok: true; id: string } | { ok: false; tag: string } = { ok: true, id: c.commitId }
+          okRes
+        } catch (e) => ({ ok: false as const, tag: e._tag }),
+        do {
+          const c = Hub.commit({
+            actor: "will",
+            repoId: "acme/repo-b",
+            expectedHeadCommitId: refB.commitId,
+            targetRef: "main",
+            message: "race 2",
+            delta: [{ path: "b.txt", op: "put", mode: 0o100644, size: 0, sha256: s2 }]
+          })
+          const okRes: { ok: true; id: string } | { ok: false; tag: string } = { ok: true, id: c.commitId }
+          okRes
+        } catch (e) => ({ ok: false as const, tag: e._tag })
+      ])
+      const winners = [r1, r2].filter((x) => x.ok)
+      const losers = [r1, r2].filter((x) => !x.ok)
+      expect(winners.length).toBe(1)
+      expect(losers.length).toBe(1)
+      expect((losers[0] as { ok: false; tag: string }).tag).toBe("HubConflictError")
+
+      // Authoritative size derived from verified CAS bytes (even though caller sent size: 0)!
+      const winnerTree = Hub.getTree("will", "acme/repo-b", (winners[0] as { ok: true; id: string }).id)
+      expect(winnerTree[0]!.size).toBe(8)
+
+      // 5. Private blob exfiltration via referencing digest in public commit or overlay MUST fail
+      //    and MUST NOT mutate blob scope grants!
+      const secretBytes = sync(() => new TextEncoder().encode("TOP_SECRET_KEY"))
+      const secretSha = Hub.putBlob("will", secretBytes)
+      Hub.commit({
+        actor: "will",
+        repoId: "acme/repo-a",
+        targetRef: "main",
+        message: "secret",
+        delta: [{ path: "secret.txt", op: "put", sha256: secretSha }]
+      })
+      Hub.createRepo({ actor: "eve", org: "eve", name: "evil", visibility: "public" })
+      let exfilTag = ""
+      try {
+        Hub.commit({
+          actor: "eve",
+          repoId: "eve/evil",
+          targetRef: "main",
+          message: "steal",
+          delta: [{ path: "stolen.txt", op: "put", sha256: secretSha }]
+        })
+      } catch (e) {
+        exfilTag = e._tag
+      }
+      expect(exfilTag).toBe("HubPermissionError")
+
+      // Verify eve STILL cannot read secretSha after the failed exfiltration attempt!
+      let stillDeniedTag = ""
+      try {
+        Hub.getBlob("eve", secretSha)
+      } catch (e) {
+        stillDeniedTag = e._tag
+      }
+      expect(stillDeniedTag).toBe("HubPermissionError")
+
+      // 6. Cross-repo baseCommitId MUST be rejected!
+      let crossBaseTag = ""
+      try {
+        Hub.commit({
+          actor: "will",
+          repoId: "acme/repo-b",
+          baseCommitId: refA.commitId,
+          targetRef: "refs/heads/cross",
+          message: "bad cross base",
+          delta: []
+        })
+      } catch (e) {
+        crossBaseTag = e._tag
+      }
+      expect(crossBaseTag).toBe("HubNotFoundError")
+
+      // 7. Duplicate sandbox & self-fork rejected with HubConflictError!
+      Hub.createSandbox({ actor: "will", sandboxId: "sbx_unique", mounts: [{ repoId: "acme/repo-b", ref: "main" }] })
+      let dupSbxTag = ""
+      try {
+        Hub.createSandbox({ actor: "eve", sandboxId: "sbx_unique", mounts: [{ repoId: "acme/repo-b", ref: "main" }] })
+      } catch (e) {
+        dupSbxTag = e._tag
+      }
+      expect(dupSbxTag).toBe("HubConflictError")
+
+      let selfForkTag = ""
+      try {
+        Hub.forkSandbox({ actor: "will", sourceSandboxId: "sbx_unique", newSandboxId: "sbx_unique" })
+      } catch (e) {
+        selfForkTag = e._tag
+      }
+      expect(selfForkTag).toBe("HubConflictError")
+    }
+
+    // 8. SQLite literal binary prefix listing: `_` must NOT act as a SQL LIKE wildcard!
+    const sqliteCheck = sync(() => {
+      const db = openHubSqlite(":memory:")
+      try {
+        kvPut(db, "stack", "org/a_b:s1", JSON.stringify({ id: "a_b" }))
+        kvPut(db, "stack", "org/acb:s2", JSON.stringify({ id: "acb" }))
+        return kvList(db, "stack", "org/a_b:")
+      } finally {
+        db.close()
+      }
+    })
+    expect(sqliteCheck.length).toBe(1)
+    expect(sqliteCheck[0]).toContain("a_b")
+
+    // 9. Directory-preserving 3-way merge & file-vs-dir conflict detection + applyManifestDelta replacement!
+    const mergeChecks = sync(() => {
+      const emptyDirTree = [{ path: "empty", kind: "dir" as const, mode: 0o040755, size: 0, sha256: "0".repeat(64) }]
+      const idMerge = threeWayMergeTrees(emptyDirTree, emptyDirTree, emptyDirTree)
+      const fileVsDir = threeWayMergeTrees(
+        [],
+        [{ path: "p", kind: "file" as const, mode: 0o100644, size: 1, sha256: "a".repeat(64) }],
+        [{ path: "p/q", kind: "file" as const, mode: 0o100644, size: 1, sha256: "b".repeat(64) }]
+      )
+      const replaced = applyManifestDelta(
+        [
+          { path: "parent", kind: "dir" as const, mode: 0o040755, size: 0, sha256: "0".repeat(64) },
+          { path: "parent/child", kind: "file" as const, mode: 0o100644, size: 2, sha256: "c".repeat(64) }
+        ],
+        [{ path: "parent", op: "put", sha256: "d".repeat(64), size: 3 }]
+      )
+      return { idMerge, fileVsDir, replaced }
+    })
+    expect(mergeChecks.idMerge.ok).toBe(true)
+    expect(mergeChecks.idMerge.merged.length).toBe(1)
+    expect(mergeChecks.idMerge.merged[0]!.path).toBe("empty")
+    expect(mergeChecks.fileVsDir.ok).toBe(false)
+    expect(mergeChecks.fileVsDir.conflicts.some((c) => c.reason === "file-dir-conflict")).toBe(true)
+    expect(mergeChecks.replaced.length).toBe(1)
+    expect(mergeChecks.replaced[0]!.kind).toBe("file")
   })
 })

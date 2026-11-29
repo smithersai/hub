@@ -1,13 +1,15 @@
 /**
  * Smithers pnpm/bun content-addressed package store integration with Layer 1 (`@smithers/hub`).
+ * Streams file reads one-by-one into CAS rather than retaining all file bytes in memory.
  */
 import { type HubError, HubStorageError } from "./Errors.vibe"
 import { Hub } from "./Hub.vibe"
 import type { TreeEntry } from "./Manifest.ts"
 import type { PackageStoreRecord } from "./MetadataStore.vibe"
-import { walkLocalDirectory } from "./internal/packageStoreWalk.ts"
+import { readFileEntryOne, walkLocalPaths } from "./internal/packageStoreWalk.ts"
 
 export function ingestPackageStoreDirectory(input: {
+  actor?: string
   manager: "pnpm" | "bun"
   key: string
   os: string
@@ -15,21 +17,28 @@ export function ingestPackageStoreDirectory(input: {
   lockfileHash: string
   storeDir: string
 }): PackageStoreRecord!HubError!Hub {
+  const actor = input.actor ?? "system:pkgstore"
   const walked = try(
-    (dir) => walkLocalDirectory(dir),
+    (dir) => walkLocalPaths(dir),
     (cause) => new HubStorageError({ operation: "pkgstore.walk", message: String(cause), cause }),
     input.storeDir
   )
 
   const entries: Array<TreeEntry> = []
   for (const item of walked) {
-    if (item.bytes !== undefined) {
-      Hub.putBlob("system:pkgstore", item.bytes, item.entry.sha256)
+    const loaded = try(
+      (w) => readFileEntryOne(w),
+      (cause) => new HubStorageError({ operation: "pkgstore.readFile", message: String(cause), cause }),
+      item
+    )
+    if (loaded.bytes !== undefined) {
+      Hub.putBlob(actor, loaded.bytes, loaded.entry.sha256)
     }
-    sync((arr, e) => arr.push(e), entries, item.entry)
+    sync((arr, e) => arr.push(e), entries, loaded.entry)
   }
 
   return Hub.registerPackageStore({
+    actor,
     manager: input.manager,
     key: input.key,
     os: input.os,
@@ -47,7 +56,7 @@ export function ingestLocalRepoDirectory(input: {
   directory: string
 }): void!HubError!Hub {
   const walked = try(
-    (dir) => walkLocalDirectory(dir, new Set([".git", ".jj", "node_modules", ".zig-cache", "zig-out", "dist"])),
+    (dir) => walkLocalPaths(dir, new Set([".git", ".jj", "node_modules", ".zig-cache", "zig-out", "dist"])),
     (cause) => new HubStorageError({ operation: "repo.walk", message: String(cause), cause }),
     input.directory
   )
@@ -61,22 +70,27 @@ export function ingestLocalRepoDirectory(input: {
   }> = []
 
   for (const item of walked) {
-    if (item.bytes !== undefined) {
-      Hub.putBlob(input.actor, item.bytes, item.entry.sha256)
+    const loaded = try(
+      (w) => readFileEntryOne(w),
+      (cause) => new HubStorageError({ operation: "repo.readFile", message: String(cause), cause }),
+      item
+    )
+    if (loaded.bytes !== undefined) {
+      Hub.putBlob(input.actor, loaded.bytes, loaded.entry.sha256)
     }
-    if (item.entry.kind === "file") {
+    if (loaded.entry.kind === "file") {
       sync(
         (arr, e) => arr.push({ path: e.path, op: "put", mode: e.mode, size: e.size, sha256: e.sha256 }),
         delta,
-        item.entry
+        loaded.entry
       )
-    } else if (item.entry.kind === "dir") {
-      sync((arr, e) => arr.push({ path: e.path, op: "mkdir", mode: e.mode, size: 0 }), delta, item.entry)
+    } else if (loaded.entry.kind === "dir") {
+      sync((arr, e) => arr.push({ path: e.path, op: "mkdir", mode: e.mode, size: 0 }), delta, loaded.entry)
     } else {
       sync(
         (arr, e) => arr.push({ path: e.path, op: "symlink", mode: e.mode, size: e.size, target: e.target ?? "" }),
         delta,
-        item.entry
+        loaded.entry
       )
     }
   }

@@ -33,9 +33,31 @@ const MAGIC = new Uint8Array([0x53, 0x46, 0x53, 0x31]) // "SFS1"
 const VERSION = 1
 const ZERO_SHA256 = "0".repeat(64)
 const encoder = new TextEncoder()
-const decoder = new TextDecoder()
+const decoder = new TextDecoder("utf-8", { fatal: true })
+const MAX_SFS1_ENTRIES = 1_000_000
+
+function hasUnpairedSurrogate(str: string): boolean {
+  for (let i = 0; i < str.length; i++) {
+    const code = str.charCodeAt(i)
+    if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= str.length) return true
+      const next = str.charCodeAt(i + 1)
+      if (next < 0xdc00 || next > 0xdfff) return true
+      i++
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return true
+    }
+  }
+  return false
+}
 
 export function normalizeManifestPath(raw: string): string {
+  if (raw.includes("\0")) {
+    throw new Error(`manifest path contains NUL byte`)
+  }
+  if (hasUnpairedSurrogate(raw)) {
+    throw new Error(`manifest path contains unpaired UTF-16 surrogate`)
+  }
   const trimmed = raw.replace(/^\/+/, "").replace(/\/+$/, "")
   if (trimmed.length === 0) {
     throw new Error("manifest path cannot be empty")
@@ -104,19 +126,31 @@ export function canonicalizeTreeEntries(entries: ReadonlyArray<TreeEntry>): Read
   for (const entry of entries) {
     const path = normalizeManifestPath(entry.path)
     const sha256 = entry.kind === "file" ? entry.sha256.toLowerCase() : ZERO_SHA256
-    if (entry.kind === "file" && sha256.length !== 64) {
+    if (entry.kind === "file" && !/^[0-9a-f]{64}$/.test(sha256)) {
       throw new Error(`file entry "${path}" has invalid sha256`)
     }
-    const mode = entry.mode || (entry.kind === "dir" ? 0o040755 : entry.kind === "symlink" ? 0o120777 : 0o100644)
+    const perm = (entry.mode || (entry.kind === "dir" ? 0o755 : entry.kind === "symlink" ? 0o777 : 0o644)) & 0o7777
+    const mode =
+      entry.kind === "dir"
+        ? 0o040000 | perm
+        : entry.kind === "symlink"
+          ? 0o120000 | (perm || 0o777)
+          : 0o100000 | perm
     const target = entry.kind === "symlink" ? (entry.target ?? "") : undefined
+    if (entry.kind === "file" && (!Number.isSafeInteger(entry.size) || entry.size < 0)) {
+      throw new Error(`file entry "${path}" has invalid size: ${entry.size}`)
+    }
     const size = entry.kind === "dir" ? 0 : entry.kind === "symlink" ? encoder.encode(target ?? "").byteLength : entry.size
     byPath.set(path, { path, kind: entry.kind, mode, size, sha256, ...(target !== undefined ? { target } : {}) })
+  }
 
-    // Ensure every ancestor directory has an explicit dir entry.
+  // Ensure every ancestor directory exists and NEVER collides with a file/symlink!
+  for (const path of Array.from(byPath.keys())) {
     let slash = path.indexOf("/")
     while (slash !== -1) {
       const parent = path.slice(0, slash)
-      if (!byPath.has(parent)) {
+      const existing = byPath.get(parent)
+      if (existing === undefined) {
         byPath.set(parent, {
           path: parent,
           kind: "dir",
@@ -124,6 +158,8 @@ export function canonicalizeTreeEntries(entries: ReadonlyArray<TreeEntry>): Read
           size: 0,
           sha256: ZERO_SHA256
         })
+      } else if (existing.kind !== "dir") {
+        throw new Error(`invalid tree: non-directory "${parent}" has descendant "${path}"`)
       }
       slash = path.indexOf("/", slash + 1)
     }
@@ -193,6 +229,15 @@ export interface ManifestDeltaEntry {
   readonly target?: string | undefined
 }
 
+function removeDescendants(byPath: Map<string, TreeEntry>, dirPath: string): void {
+  const prefix = `${dirPath}/`
+  for (const existing of Array.from(byPath.keys())) {
+    if (existing.startsWith(prefix)) {
+      byPath.delete(existing)
+    }
+  }
+}
+
 export function applyManifestDelta(
   baseEntries: ReadonlyArray<TreeEntry>,
   delta: ReadonlyArray<ManifestDeltaEntry>
@@ -206,12 +251,7 @@ export function applyManifestDelta(
     const clean = normalizeManifestPath(change.path)
     if (change.op === "tombstone") {
       byPath.delete(clean)
-      const prefix = `${clean}/`
-      for (const existing of Array.from(byPath.keys())) {
-        if (existing.startsWith(prefix)) {
-          byPath.delete(existing)
-        }
-      }
+      removeDescendants(byPath, clean)
       continue
     }
     if (change.op === "mkdir") {
@@ -225,6 +265,8 @@ export function applyManifestDelta(
       continue
     }
     if (change.op === "symlink") {
+      // Replacing a directory with a symlink removes any previous descendants under that path
+      if (byPath.get(clean)?.kind === "dir") removeDescendants(byPath, clean)
       const target = change.target ?? ""
       byPath.set(clean, {
         path: clean,
@@ -236,9 +278,10 @@ export function applyManifestDelta(
       })
       continue
     }
-    if (change.sha256 === undefined || change.sha256.length !== 64) {
-      throw new Error(`delta put for "${clean}" requires 64-char sha256`)
+    if (change.sha256 === undefined || !/^[0-9a-fA-F]{64}$/.test(change.sha256)) {
+      throw new Error(`delta put for "${clean}" requires 64-char hex sha256`)
     }
+    if (byPath.get(clean)?.kind === "dir") removeDescendants(byPath, clean)
     byPath.set(clean, {
       path: clean,
       kind: "file",
@@ -266,8 +309,16 @@ export function decodeSfs1Manifest(buf: Uint8Array): ReadonlyArray<TreeEntry> {
     throw new Error(`unsupported SFS1 version: ${version}`)
   }
   const count = view.getUint32(8, true)
+  if (count > MAX_SFS1_ENTRIES) {
+    throw new Error(`SFS1 entry count ${count} exceeds limit ${MAX_SFS1_ENTRIES}`)
+  }
+  const flags = view.getUint32(12, true)
+  if (flags !== 0) {
+    throw new Error(`unsupported SFS1 flags: ${flags}`)
+  }
   let offset = 16
   const entries: TreeEntry[] = []
+  const seen = new Map<string, EntryKind>()
 
   for (let i = 0; i < count; i++) {
     if (offset + 49 > buf.byteLength) {
@@ -277,7 +328,11 @@ export function decodeSfs1Manifest(buf: Uint8Array): ReadonlyArray<TreeEntry> {
     offset += 1
     const mode = view.getUint32(offset, true)
     offset += 4
-    const size = Number(view.getBigUint64(offset, true))
+    const sizeBig = view.getBigUint64(offset, true)
+    if (sizeBig > BigInt(Number.MAX_SAFE_INTEGER)) {
+      throw new Error(`SFS1 entry ${i} size exceeds MAX_SAFE_INTEGER`)
+    }
+    const size = Number(sizeBig)
     offset += 8
     const sha256 = bytesToHex(buf.subarray(offset, offset + 32))
     offset += 32
@@ -286,7 +341,15 @@ export function decodeSfs1Manifest(buf: Uint8Array): ReadonlyArray<TreeEntry> {
     if (offset + pathLen + 2 > buf.byteLength) {
       throw new Error(`truncated SFS1 path in entry ${i}`)
     }
-    const path = decoder.decode(buf.subarray(offset, offset + pathLen))
+    const rawPath = decoder.decode(buf.subarray(offset, offset + pathLen))
+    const path = normalizeManifestPath(rawPath)
+    if (path !== rawPath) {
+      throw new Error(`non-canonical SFS1 path: "${rawPath}"`)
+    }
+    if (seen.has(path)) {
+      throw new Error(`duplicate SFS1 path: "${path}"`)
+    }
+    seen.set(path, kind)
     offset += pathLen
     const targetLen = view.getUint16(offset, true)
     offset += 2
@@ -294,12 +357,27 @@ export function decodeSfs1Manifest(buf: Uint8Array): ReadonlyArray<TreeEntry> {
       throw new Error(`truncated SFS1 target in entry ${i}`)
     }
     const target = targetLen > 0 ? decoder.decode(buf.subarray(offset, offset + targetLen)) : undefined
+    if (kind !== "symlink" && targetLen > 0) {
+      throw new Error(`non-symlink SFS1 entry "${path}" has non-empty target`)
+    }
     offset += targetLen
     entries.push({ path, kind, mode, size, sha256, ...(target !== undefined ? { target } : {}) })
   }
 
   if (offset !== buf.byteLength) {
     throw new Error(`trailing bytes in SFS1 manifest (${buf.byteLength - offset} bytes)`)
+  }
+
+  for (const path of seen.keys()) {
+    let slash = path.indexOf("/")
+    while (slash !== -1) {
+      const parent = path.slice(0, slash)
+      const pk = seen.get(parent)
+      if (pk !== undefined && pk !== "dir") {
+        throw new Error(`invalid SFS1 tree: non-dir "${parent}" has descendant "${path}"`)
+      }
+      slash = path.indexOf("/", slash + 1)
+    }
   }
 
   return entries

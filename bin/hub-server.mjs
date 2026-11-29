@@ -9,6 +9,7 @@ import * as nodePath from "node:path"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import {
+  assertValidAuthSecret,
   HubLive,
   MetadataStoreSqlite,
   ObjectStoreDisk,
@@ -30,6 +31,12 @@ for (let i = 0; i < args.length; i++) {
   else if (args[i] === "--dev-unsigned") allowUnsignedDevActor = true
 }
 
+if (authSecret !== undefined) {
+  assertValidAuthSecret(authSecret)
+} else if (!allowUnsignedDevActor) {
+  throw new Error("Refusing to start smithers-hub without --secret (min 16 bytes) or explicit --dev-unsigned")
+}
+
 const layer = HubLive.pipe(
   Layer.provide(
     Layer.mergeAll(
@@ -39,20 +46,25 @@ const layer = HubLive.pipe(
   )
 )
 
-const server = await Effect.runPromise(
+await Effect.runPromise(
   Effect.provide(
-    startNodeHubServer(port, host, {
-      ...(authSecret !== undefined ? { authSecret } : {}),
-      allowUnsignedDevActor
+    Effect.gen(function* () {
+      const server = yield* startNodeHubServer(port, host, {
+        ...(authSecret !== undefined ? { authSecret } : {}),
+        allowUnsignedDevActor
+      })
+      process.stdout.write(`${JSON.stringify({ ready: true, url: server.url, port: server.port, dataDir })}\n`)
+      yield* Effect.promise(
+        () =>
+          new Promise((resolve) => {
+            const shutdown = () => {
+              server.close().finally(resolve)
+            }
+            process.once("SIGINT", shutdown)
+            process.once("SIGTERM", shutdown)
+          })
+      )
     }),
     layer
   )
 )
-process.stdout.write(`${JSON.stringify({ ready: true, url: server.url, port: server.port, dataDir })}\n`)
-
-const shutdown = async () => {
-  await server.close()
-  process.exit(0)
-}
-process.on("SIGINT", shutdown)
-process.on("SIGTERM", shutdown)

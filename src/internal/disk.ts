@@ -1,55 +1,102 @@
+import * as nodeCrypto from "node:crypto"
 import * as nodeFs from "node:fs"
 import * as nodePath from "node:path"
-import { sha256Hex } from "../GitFormat.ts"
 
-export const DEFAULT_MAX_BLOB_BYTES = 64 * 1024 * 1024 // 64 MiB
+export const DEFAULT_MAX_BLOB_BYTES = 128 * 1024 * 1024
 
-export function validateSha256(hash: string): string {
-  const lower = hash.toLowerCase()
+export function validateSha256(sha256: string): string {
+  const lower = sha256.toLowerCase()
   if (!/^[0-9a-f]{64}$/.test(lower)) {
-    throw new Error(`invalid sha256 digest: "${hash}"`)
+    throw new Error(`Invalid SHA-256 hex digest: ${sha256}`)
   }
   return lower
 }
 
-export function diskBlobPath(rootDir: string, hash: string): string {
-  const clean = validateSha256(hash)
+export function blobPath(rootDir: string, sha256: string): string {
+  const clean = validateSha256(sha256)
   return nodePath.join(rootDir, clean.slice(0, 2), clean.slice(2, 4), clean)
+}
+
+export const diskBlobPath = blobPath
+
+function fsyncFileAndDir(filePath: string): void {
+  const dirPath = nodePath.dirname(filePath)
+  try {
+    const dirFd = nodeFs.openSync(dirPath, "r")
+    try {
+      nodeFs.fsyncSync(dirFd)
+    } finally {
+      nodeFs.closeSync(dirFd)
+    }
+  } catch {
+    // Directory fsync may be unsupported on some virtual filesystems; file fsync already completed.
+  }
 }
 
 export function diskPutBlob(
   rootDir: string,
   bytes: Uint8Array,
-  expectedHash?: string,
+  expectedSha256?: string,
   maxBytes = DEFAULT_MAX_BLOB_BYTES
 ): string {
   if (bytes.byteLength > maxBytes) {
-    throw new Error(`blob size ${bytes.byteLength} exceeds max ${maxBytes}`)
+    throw new Error(`Blob exceeds max size (${bytes.byteLength} > ${maxBytes})`)
   }
-  const digest = sha256Hex(bytes)
-  if (expectedHash !== undefined && validateSha256(expectedHash) !== digest) {
-    throw new Error(`sha256 mismatch: expected ${expectedHash}, computed ${digest}`)
+  const digest = nodeCrypto.createHash("sha256").update(bytes).digest("hex")
+  if (expectedSha256 !== undefined && validateSha256(expectedSha256) !== digest) {
+    throw new Error(`SHA-256 mismatch on put: expected ${expectedSha256}, got ${digest}`)
   }
-  const dest = diskBlobPath(rootDir, digest)
+  const dest = blobPath(rootDir, digest)
+  // Verify existing object integrity before deduplicating; repair transparently if corrupted!
   if (nodeFs.existsSync(dest)) {
-    return digest
+    try {
+      const existing = nodeFs.readFileSync(dest)
+      const existingDigest = nodeCrypto.createHash("sha256").update(existing).digest("hex")
+      if (existingDigest === digest) return digest
+    } catch {
+      // Fall through and atomically rewrite/repair
+    }
   }
-  nodeFs.mkdirSync(nodePath.dirname(dest), { recursive: true })
-  const tmp = `${dest}.tmp.${process.pid}.${Math.random().toString(16).slice(2)}`
-  nodeFs.writeFileSync(tmp, bytes)
-  nodeFs.renameSync(tmp, dest)
+  nodeFs.mkdirSync(nodePath.dirname(dest), { recursive: true, mode: 0o700 })
+  const tmp = `${dest}.${process.pid}.${nodeCrypto.randomBytes(6).toString("hex")}.tmp`
+  try {
+    const fd = nodeFs.openSync(tmp, "wx", 0o600)
+    try {
+      let off = 0
+      while (off < bytes.byteLength) {
+        off += nodeFs.writeSync(fd, bytes, off, bytes.byteLength - off)
+      }
+      nodeFs.fsyncSync(fd)
+    } finally {
+      nodeFs.closeSync(fd)
+    }
+    nodeFs.renameSync(tmp, dest)
+    fsyncFileAndDir(dest)
+  } catch (err) {
+    try {
+      nodeFs.rmSync(tmp, { force: true })
+    } catch {
+      // Best-effort cleanup of temp file
+    }
+    throw err
+  }
   return digest
 }
 
-export function diskGetBlob(rootDir: string, hash: string): Uint8Array | undefined {
-  const dest = diskBlobPath(rootDir, hash)
-  if (!nodeFs.existsSync(dest)) {
-    return undefined
-  }
-  const buf = nodeFs.readFileSync(dest)
-  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+export function diskGetBlob(rootDir: string, sha256: string): Uint8Array | undefined {
+  const dest = blobPath(rootDir, sha256)
+  if (!nodeFs.existsSync(dest)) return undefined
+  return new Uint8Array(nodeFs.readFileSync(dest))
 }
 
-export function diskHasBlob(rootDir: string, hash: string): boolean {
-  return nodeFs.existsSync(diskBlobPath(rootDir, hash))
+export function diskHasBlob(rootDir: string, sha256: string): boolean {
+  const dest = blobPath(rootDir, sha256)
+  if (!nodeFs.existsSync(dest)) return false
+  try {
+    const bytes = nodeFs.readFileSync(dest)
+    const actual = nodeCrypto.createHash("sha256").update(bytes).digest("hex")
+    return actual === validateSha256(sha256)
+  } catch {
+    return false
+  }
 }
