@@ -398,7 +398,11 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
     if (method === "GET" && segments[0] === "v1" && segments[1] === "sandboxes" && segments.length === 3) {
       const sandboxId = segments[2]!
       const sbx = Hub.getSandbox(actor, sandboxId, allowedRepos)
-      return sync((s) => Response.json(s, { headers: { "cache-control": "private, no-store" } }), sbx)
+      return sync(
+        (s, a) => Response.json({ ...s, callerActor: a }, { headers: { "cache-control": "private, no-store" } }),
+        sbx,
+        actor
+      )
     }
 
     // POST /v1/sandboxes
@@ -414,7 +418,7 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
         ...(body.mounts !== undefined ? { mounts: body.mounts } : {}),
         ...(allowedRepos !== undefined ? { allowedRepos } : {})
       })
-      return sync((s) => Response.json(s, { status: 201 }), sbx)
+      return sync((s, a) => Response.json({ ...s, callerActor: a }, { status: 201 }), sbx, actor)
     }
 
     // POST /v1/sandboxes/:id/fork
@@ -458,7 +462,7 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
         ...(allowedRepos !== undefined ? { allowedRepos } : {}),
         overlay: body.overlay
       })
-      return sync((s) => Response.json(s), updated)
+      return sync((s, a) => Response.json({ ...s, callerActor: a }), updated, actor)
     }
 
     return sync(() => Response.json({ error: "not found" }, { status: 404 }))
