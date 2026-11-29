@@ -1390,6 +1390,14 @@ export const HubLive = Layer.effect(Hub) {
           overlay: validatedOverlay,
           updatedAt: nowMs
         }
+        // Record sandbox attachment BEFORE publishing the sandbox CAS so a crash between writes can
+        // NEVER leave a published sandbox-B blob looking "fresh" to an out-of-scope token!
+        // (Premature scope records grant zero access because `requireBlobReadAccess` checks live `sbx.overlay`.)
+        for (const entry of validatedOverlay) {
+          if (entry.op === "put" && entry.sha256 !== undefined) {
+            recordBlobScope(entry.sha256, { sandboxId: input.sandboxId })
+          }
+        }
         const swapped = meta.compareAndSwap(NS_SANDBOX, input.sandboxId, raw, sync((r) => JSON.stringify(r), updated))
         if (!swapped) {
           throw new HubConflictError({
@@ -1397,12 +1405,6 @@ export const HubLive = Layer.effect(Hub) {
             expected: String(existing.generation),
             message: `concurrent overlay save on ${input.sandboxId}`
           })
-        }
-        // Unpublished overlay blobs receive SANDBOX-ONLY scope (never repo-wide scope!)
-        for (const entry of validatedOverlay) {
-          if (entry.op === "put" && entry.sha256 !== undefined) {
-            recordBlobScope(entry.sha256, { sandboxId: input.sandboxId })
-          }
         }
         return updated
       }
