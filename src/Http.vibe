@@ -438,7 +438,7 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
         ...(body.newSandboxId !== undefined ? { newSandboxId: body.newSandboxId } : {}),
         ...(allowedRepos !== undefined ? { allowedRepos } : {})
       })
-      return sync((s) => Response.json(s, { status: 201 }), forked)
+      return sync((s, a) => Response.json({ ...s, callerActor: a }, { status: 201 }), forked, actor)
     }
 
     // PUT /v1/sandboxes/:id/overlay
