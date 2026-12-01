@@ -31,7 +31,7 @@ function toBase64Url(buf: Uint8Array): string {
 }
 
 function fromBase64Url(str: string): Buffer | undefined {
-  if (!/^[A-Za-z0-9_-]+$/.test(str)) return undefined
+  if (!/^[A-Za-z0-9_-]+$/.test(str) || str.length % 4 === 1) return undefined
   const pad = str.length % 4 === 0 ? "" : "=".repeat(4 - (str.length % 4))
   return Buffer.from(str.replace(/-/g, "+").replace(/_/g, "/") + pad, "base64")
 }
@@ -46,6 +46,15 @@ export function signAuthToken(secret: string, payload: AuthTokenPayload): string
   assertValidAuthSecret(secret)
   if (!payload.actor || !VALID_ACTOR_RE.test(payload.actor)) {
     throw new Error("AuthTokenPayload.actor must match /^[A-Za-z0-9._@:-]{1,128}$/ (no slashes)")
+  }
+  if (
+    typeof payload.iatMs !== "number" ||
+    typeof payload.expMs !== "number" ||
+    !Number.isFinite(payload.iatMs) ||
+    !Number.isFinite(payload.expMs) ||
+    payload.expMs < payload.iatMs
+  ) {
+    throw new Error("AuthTokenPayload.iatMs and expMs must be finite numbers with expMs >= iatMs")
   }
   if (payload.repos !== undefined) {
     if (!Array.isArray(payload.repos) || !payload.repos.every((r) => typeof r === "string" && r.length > 0)) {
@@ -97,7 +106,13 @@ export function verifyAuthToken(secret: string, token: string, nowMs = Date.now(
   if (typeof obj.actor !== "string" || !VALID_ACTOR_RE.test(obj.actor)) {
     return { ok: false, reason: "invalid_actor" }
   }
-  if (typeof obj.iatMs !== "number" || typeof obj.expMs !== "number" || !Number.isFinite(obj.expMs)) {
+  if (
+    typeof obj.iatMs !== "number" ||
+    typeof obj.expMs !== "number" ||
+    !Number.isFinite(obj.iatMs) ||
+    !Number.isFinite(obj.expMs) ||
+    obj.expMs < obj.iatMs
+  ) {
     return { ok: false, reason: "invalid_timestamps" }
   }
   if (nowMs > obj.expMs) {

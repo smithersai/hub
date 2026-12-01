@@ -2,6 +2,7 @@ import * as nodeFs from "node:fs"
 import * as nodePath from "node:path"
 import { sha256Hex } from "../GitFormat.ts"
 import type { TreeEntry } from "../Manifest.ts"
+import { DEFAULT_MAX_BLOB_BYTES } from "./disk.ts"
 
 export interface WalkedPath {
   readonly kind: "file" | "dir" | "symlink"
@@ -17,6 +18,10 @@ export function walkLocalPaths(rootDir: string, skipNames: ReadonlySet<string> =
   const rootRealPath = nodeFs.realpathSync(rootDir)
 
   function visit(absDir: string, relPrefix: string): void {
+    const dirReal = nodeFs.realpathSync(absDir)
+    if (dirReal !== rootRealPath && !dirReal.startsWith(`${rootRealPath}${nodePath.sep}`)) {
+      throw new Error(`refusing to walk directory outside root: ${relPrefix}`)
+    }
     const dirents = nodeFs.readdirSync(absDir, { withFileTypes: true })
     dirents.sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
     for (const dirent of dirents) {
@@ -89,13 +94,29 @@ function assertNoSymlinkAncestors(rootRealPath: string, relPath: string): string
  * 2. The opened descriptor is a regular file matching the post-open `lstat` `(dev, ino)` identity.
  * 3. On Linux, `/proc/self/fd/<fd>` resolves strictly inside `rootRealPath` (kernel-pinned fd path check).
  */
-export function readFileEntryOne(item: WalkedPath): { readonly entry: TreeEntry; readonly bytes?: Uint8Array | undefined } {
+export function readFileEntryOne(
+  item: WalkedPath,
+  maxBytes = DEFAULT_MAX_BLOB_BYTES
+): { readonly entry: TreeEntry; readonly bytes?: Uint8Array | undefined } {
+  const safePath = assertNoSymlinkAncestors(item.rootRealPath, item.relPath)
+  const parentReal = nodeFs.realpathSync(nodePath.dirname(safePath))
+  if (parentReal !== item.rootRealPath && !parentReal.startsWith(`${item.rootRealPath}${nodePath.sep}`)) {
+    throw new Error(`refusing to ingest path outside root directory: ${item.relPath}`)
+  }
   if (item.kind === "dir") {
+    const st = nodeFs.lstatSync(safePath)
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      throw new Error(`refusing concurrently mutated directory during ingestion: ${item.relPath}`)
+    }
     return {
       entry: { path: item.relPath, kind: "dir", mode: item.mode, size: 0, sha256: "0".repeat(64) }
     }
   }
   if (item.kind === "symlink") {
+    const st = nodeFs.lstatSync(safePath)
+    if (!st.isSymbolicLink()) {
+      throw new Error(`refusing concurrently mutated symlink during ingestion: ${item.relPath}`)
+    }
     const target = item.target ?? ""
     return {
       entry: {
@@ -109,17 +130,17 @@ export function readFileEntryOne(item: WalkedPath): { readonly entry: TreeEntry;
     }
   }
 
-  const safePath = assertNoSymlinkAncestors(item.rootRealPath, item.relPath)
-  const parentReal = nodeFs.realpathSync(nodePath.dirname(safePath))
-  if (parentReal !== item.rootRealPath && !parentReal.startsWith(`${item.rootRealPath}${nodePath.sep}`)) {
-    throw new Error(`refusing to ingest path outside root directory: ${item.relPath}`)
-  }
-  const flags = nodeFs.constants.O_RDONLY | (nodeFs.constants.O_NOFOLLOW ?? 0)
+  // O_NONBLOCK prevents blocking indefinitely if a FIFO/named pipe is swapped in at `safePath`!
+  const flags =
+    nodeFs.constants.O_RDONLY | (nodeFs.constants.O_NOFOLLOW ?? 0) | (nodeFs.constants.O_NONBLOCK ?? 0)
   const fd = nodeFs.openSync(safePath, flags)
   try {
     const st = nodeFs.fstatSync(fd)
     if (!st.isFile()) {
       throw new Error(`refusing to ingest non-regular file: ${item.relPath}`)
+    }
+    if (st.size > maxBytes) {
+      throw new Error(`refusing oversized file during ingestion (${st.size} > ${maxBytes}): ${item.relPath}`)
     }
     // On Linux, verify the kernel-pinned open fd path itself stays inside rootRealPath!
     if (process.platform === "linux") {
@@ -135,6 +156,9 @@ export function readFileEntryOne(item: WalkedPath): { readonly entry: TreeEntry;
       throw new Error(`refusing concurrently mutated file during ingestion: ${item.relPath}`)
     }
     const buf = nodeFs.readFileSync(fd)
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`refusing oversized file bytes during ingestion (${buf.byteLength} > ${maxBytes}): ${item.relPath}`)
+    }
     const bytes = new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
     return {
       entry: {

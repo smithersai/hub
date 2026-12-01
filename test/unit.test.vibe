@@ -7,6 +7,7 @@ import {
   decodeSfs1Manifest,
   encodeSfs1Manifest,
   handleCloudflareHubRequest,
+  handleHubRequest,
   Hub,
   HubLive,
   ingestPackageStoreDirectory,
@@ -791,6 +792,215 @@ describe("@smithers/hub unit & security suite", () => {
         expect(storeEntries.filter((e) => e.kind === "file").map((e) => e.path)).toEqual(["legit.txt"])
       } finally {
         sync((d) => nodeFs.rmSync(d, { recursive: true, force: true }), tmpStore)
+      }
+    }
+  })
+
+  it.live("enforces Neon principal audit fixes: uppercase sha256 ACLs, multi-repo overlay blob reads, forkSandbox atomic rollback & pre-CAS scope, syncFromPeer size verification, bounded streaming JSON, private no-store on all GETs, malformed URL/JSON 400s, and symlink NUL rejection", () => {
+    const secret = "neon-audit-hub-signing-secret-2026!"
+    provide MemLayer {
+      // 1. Uppercase SHA-256 hex in getBlob must normalize and work identically to lowercase
+      Hub.createRepo({ actor: "alice", org: "neon", name: "repo-a", visibility: "private" })
+      Hub.createRepo({ actor: "alice", org: "neon", name: "repo-b", visibility: "private" })
+      const sharedBytes = sync(() => new TextEncoder().encode("shared-across-repos"))
+      const sharedSha = Hub.putBlob("alice", sharedBytes)
+      const upperSha = sync((s) => s.toUpperCase(), sharedSha)
+      expect(sync((b) => new TextDecoder().decode(b), Hub.getBlob("alice", upperSha))).toBe("shared-across-repos")
+
+      // 2. Multi-repo sandbox overlay containing the SAME blob in repo-b (first) and repo-a (second):
+      //    a token scoped ONLY to neon/repo-a MUST STILL be able to read the blob!
+      const refA = Hub.resolveRef("alice", "neon/repo-a", "main")
+      const refB = Hub.resolveRef("alice", "neon/repo-b", "main")
+      Hub.createSandbox({
+        actor: "alice",
+        sandboxId: "sbx_multi",
+        mounts: [
+          { repoId: "neon/repo-b", ref: "main" },
+          { repoId: "neon/repo-a", ref: "main" }
+        ]
+      })
+      Hub.saveOverlay({
+        actor: "alice",
+        sandboxId: "sbx_multi",
+        mounts: [
+          { repoId: "neon/repo-b", ref: "main", baseCommitId: refB.commitId, writable: true },
+          { repoId: "neon/repo-a", ref: "main", baseCommitId: refA.commitId, writable: true }
+        ],
+        overlay: [
+          { repoId: "neon/repo-b", path: "b.txt", op: "put", sha256: sharedSha, mode: 0o100644 },
+          { repoId: "neon/repo-a", path: "a.txt", op: "put", sha256: sharedSha, mode: 0o100644 }
+        ]
+      })
+      expect(
+        sync((b) => new TextDecoder().decode(b), Hub.getBlob("alice", upperSha, ["neon/repo-a"]))
+      ).toBe("shared-across-repos")
+
+      // 3. forkSandbox MUST NOT leave orphaned stack refs when a later mount fails authorization!
+      Hub.grantRole({ actor: "alice", repoId: "neon/repo-b", targetActor: "bob", role: "viewer" })
+      // Bob has viewer on repo-b, NO access to repo-a; create a shared sandbox mounting both
+      Hub.createSandbox({
+        actor: "alice",
+        sandboxId: "sbx_partial",
+        allowedActors: ["bob"],
+        mounts: [
+          { repoId: "neon/repo-b", ref: "main" },
+          { repoId: "neon/repo-a", ref: "main" }
+        ]
+      })
+      expect(
+        Exit.isFailure(
+          exit(Hub.forkSandbox({ actor: "bob", sourceSandboxId: "sbx_partial", newSandboxId: "sbx_orphan_check" }))
+        )
+      ).toBe(true)
+      // Verify NO orphaned `stacks/bob/sbx_orphan_check` ref was created in neon/repo-b!
+      expect(
+        Exit.isFailure(exit(Hub.resolveRef("alice", "neon/repo-b", "stacks/bob/sbx_orphan_check")))
+      ).toBe(true)
+
+      // 4. syncFromPeer MUST reject a peer manifest that lies about blob byte size!
+      const realBytes = sync(() => new TextEncoder().encode("real-5"))
+      const realSha = sync((b) => sha256Hex(b), realBytes)
+      const forgedManifest = sync(
+        (h) => encodeSfs1Manifest([{ path: "lied.txt", kind: "file", mode: 0o100644, size: 999999, sha256: h }]),
+        realSha
+      )
+      const forgedManifestSha = sync((b) => sha256Hex(b), forgedManifest)
+      const lyingPeer = sync(
+        (mBytes, mSha, bBytes) => ({
+          resolveRef: () =>
+            Effect.succeed({
+              repoId: "neon/lied-repo",
+              ref: "main",
+              commitId: "c_lied_1",
+              role: "maintainer" as const,
+              writable: true
+            }),
+          getCommit: () =>
+            Effect.succeed({
+              commitId: "c_lied_1",
+              repoId: "neon/lied-repo",
+              parentIds: [],
+              manifestSha256: mSha,
+              gitCommitOid: "0".repeat(40),
+              gitTreeOid: "0".repeat(40),
+              author: "alice",
+              message: "lied",
+              timestampSec: 1
+            }),
+          getTreeSfs1: () => Effect.succeed(mBytes),
+          getBlob: () => Effect.succeed(bBytes)
+        }),
+        forgedManifest,
+        forgedManifestSha,
+        realBytes
+      )
+      expect(
+        Exit.isFailure(exit(Hub.syncFromPeer({ actor: "alice", peer: lyingPeer, repoId: "neon/lied-repo", ref: "main" })))
+      ).toBe(true)
+
+      // 5. Manifest rejects NUL bytes in symlink targets AND rejects unknown delta ops!
+      expect(
+        sync(() => {
+          try {
+            applyManifestDelta([], [{ path: "lnk", op: "symlink", target: "safe\0evil" }])
+            return false
+          } catch {
+            return true
+          }
+        })
+      ).toBe(true)
+      expect(
+        sync(() => {
+          try {
+            applyManifestDelta([], [{ path: "x", op: "bogus" as "put", sha256: "a".repeat(64) }])
+            return false
+          } catch {
+            return true
+          }
+        })
+      ).toBe(true)
+
+      // 6. HTTP gateway checks: private no-store on tree.json & getCommit, malformed URL 400,
+      //    malformed JSON body 400, and streaming body bound 413 without Content-Length!
+      const handle = startNodeHubServer(0, "127.0.0.1", { authSecret: secret, maxBodyBytes: 1024 })
+      try {
+        const now = sync(() => Date.now())
+        const tok = sync((s, n) => signAuthToken(s, { actor: "alice", iatMs: n, expMs: n + 60_000 }), secret, now)
+
+        const checks = try(
+          async (baseUrl, bearer, cid) => {
+            const headers = { authorization: `Bearer ${bearer}` }
+            const treeJsonRes = await fetch(`${baseUrl}/v1/repos/neon/repo-a/commits/${cid}/tree.json`, { headers })
+            const commitRes = await fetch(`${baseUrl}/v1/repos/neon/repo-a/commits/${cid}`, { headers })
+            const badPctRes = await fetch(`${baseUrl}/v1/repos/neon/repo-a/commits/%E0%A4%A`, { headers })
+            const encodedSlashRes = await fetch(`${baseUrl}/v1/repos/neon%2Fevil/repo-a/refs/main`, { headers })
+            const badCommitJson = await fetch(`${baseUrl}/v1/repos/neon/repo-a/commits`, {
+              method: "POST",
+              headers: { ...headers, "content-type": "application/json" },
+              body: JSON.stringify({ message: "missing delta" })
+            })
+            const badBatchJson = await fetch(`${baseUrl}/v1/blobs/batch`, {
+              method: "POST",
+              headers: { ...headers, "content-type": "application/json" },
+              body: JSON.stringify({ sha256s: "not-an-array" })
+            })
+            // Streaming JSON body exceeding maxBodyBytes (1024) without Content-Length MUST return 413!
+            const bigStream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(`{"sha256s":["${"a".repeat(2048)}"]}`))
+                controller.close()
+              }
+            })
+            const bigStreamRes = await fetch(`${baseUrl}/v1/blobs/batch`, {
+              method: "POST",
+              headers: { ...headers, "content-type": "application/json" },
+              body: bigStream,
+              // @ts-expect-error Node fetch requires duplex for ReadableStream bodies
+              duplex: "half"
+            })
+            return {
+              treeJsonCc: treeJsonRes.headers.get("cache-control"),
+              commitCc: commitRes.headers.get("cache-control"),
+              badPctStatus: badPctRes.status,
+              encodedSlashStatus: encodedSlashRes.status,
+              badCommitStatus: badCommitJson.status,
+              badBatchStatus: badBatchJson.status,
+              bigStreamStatus: bigStreamRes.status
+            }
+          },
+          (cause) => new HubStorageError({ operation: "test.neonHttp", message: String(cause), cause }),
+          handle.url,
+          tok,
+          refA.commitId
+        )
+        expect(checks.treeJsonCc).toBe("private, no-store")
+        expect(checks.commitCc).toBe("private, no-store")
+        expect(checks.badPctStatus).toBe(400)
+        expect(checks.encodedSlashStatus).toBe(400)
+        expect(checks.badCommitStatus).toBe(400)
+        expect(checks.badBatchStatus).toBe(400)
+        expect(checks.bigStreamStatus).toBe(413)
+
+        // Direct handleHubRequest (Cloudflare Worker path) MUST also enforce maxBodyBytes on streaming JSON!
+        const directStream = sync((bearer) => {
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(`{"sha256s":["${"b".repeat(2048)}"]}`))
+              controller.close()
+            }
+          })
+          return new Request("https://hub.smithers.sh/v1/blobs/batch", {
+            method: "POST",
+            headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json" },
+            body: stream,
+            // @ts-expect-error Node fetch RequestInit supports duplex
+            duplex: "half"
+          })
+        }, tok)
+        const directRes = handleHubRequest(directStream, { authSecret: secret, maxBodyBytes: 1024 })
+        expect(directRes.status).toBe(413)
+      } finally {
+        try(async (h) => h.close(), () => undefined, handle)
       }
     }
   })

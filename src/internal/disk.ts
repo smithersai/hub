@@ -86,10 +86,32 @@ export function diskPutBlob(
   return digest
 }
 
-export function diskGetBlob(rootDir: string, sha256: string): Uint8Array | undefined {
+export function diskGetBlob(rootDir: string, sha256: string, maxBytes = DEFAULT_MAX_BLOB_BYTES): Uint8Array | undefined {
   const dest = blobPath(rootDir, sha256)
-  if (!nodeFs.existsSync(dest)) return undefined
-  return new Uint8Array(nodeFs.readFileSync(dest))
+  const flags = nodeFs.constants.O_RDONLY | (nodeFs.constants.O_NOFOLLOW ?? 0)
+  let fd: number
+  try {
+    fd = nodeFs.openSync(dest, flags)
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException)?.code === "ENOENT") return undefined
+    throw err
+  }
+  try {
+    const st = nodeFs.fstatSync(fd)
+    if (!st.isFile()) {
+      throw new Error(`Blob path is not a regular file: ${dest}`)
+    }
+    if (st.size > maxBytes) {
+      throw new Error(`Blob ${sha256} size ${st.size} exceeds limit ${maxBytes}`)
+    }
+    const buf = nodeFs.readFileSync(fd)
+    if (buf.byteLength > maxBytes) {
+      throw new Error(`Blob ${sha256} length ${buf.byteLength} exceeds limit ${maxBytes}`)
+    }
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength)
+  } finally {
+    nodeFs.closeSync(fd)
+  }
 }
 
 export function diskHasBlob(rootDir: string, sha256: string): boolean {

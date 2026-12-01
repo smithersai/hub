@@ -51,6 +51,19 @@ function hasUnpairedSurrogate(str: string): boolean {
   return false
 }
 
+export function validateSymlinkTarget(target: string): string {
+  if (target.includes("\0")) {
+    throw new Error("symlink target contains NUL byte")
+  }
+  if (hasUnpairedSurrogate(target)) {
+    throw new Error("symlink target contains unpaired UTF-16 surrogate")
+  }
+  if (encoder.encode(target).byteLength > 0xffff) {
+    throw new Error("symlink target exceeds u16 length")
+  }
+  return target
+}
+
 export function normalizeManifestPath(raw: string): string {
   if (raw.includes("\0")) {
     throw new Error(`manifest path contains NUL byte`)
@@ -136,7 +149,7 @@ export function canonicalizeTreeEntries(entries: ReadonlyArray<TreeEntry>): Read
         : entry.kind === "symlink"
           ? 0o120000 | (perm || 0o777)
           : 0o100000 | perm
-    const target = entry.kind === "symlink" ? (entry.target ?? "") : undefined
+    const target = entry.kind === "symlink" ? validateSymlinkTarget(entry.target ?? "") : undefined
     if (entry.kind === "file" && (!Number.isSafeInteger(entry.size) || entry.size < 0)) {
       throw new Error(`file entry "${path}" has invalid size: ${entry.size}`)
     }
@@ -270,7 +283,7 @@ export function applyManifestDelta(
     if (change.op === "symlink") {
       // Replacing a directory with a symlink removes any previous descendants under that path
       if (byPath.get(clean)?.kind === "dir") removeDescendants(byPath, clean)
-      const target = change.target ?? ""
+      const target = validateSymlinkTarget(change.target ?? "")
       byPath.set(clean, {
         path: clean,
         kind: "symlink",
@@ -280,6 +293,9 @@ export function applyManifestDelta(
         target
       })
       continue
+    }
+    if (change.op !== "put") {
+      throw new Error(`invalid delta op "${String((change as { op: unknown }).op)}" for "${clean}"`)
     }
     if (change.sha256 === undefined || !/^[0-9a-fA-F]{64}$/.test(change.sha256)) {
       throw new Error(`delta put for "${clean}" requires 64-char hex sha256`)
@@ -359,7 +375,7 @@ export function decodeSfs1Manifest(buf: Uint8Array): ReadonlyArray<TreeEntry> {
     if (offset + targetLen > buf.byteLength) {
       throw new Error(`truncated SFS1 target in entry ${i}`)
     }
-    const target = targetLen > 0 ? decoder.decode(buf.subarray(offset, offset + targetLen)) : undefined
+    const target = targetLen > 0 ? validateSymlinkTarget(decoder.decode(buf.subarray(offset, offset + targetLen))) : undefined
     if (kind !== "symlink" && targetLen > 0) {
       throw new Error(`non-symlink SFS1 entry "${path}" has non-empty target`)
     }

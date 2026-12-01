@@ -14,6 +14,7 @@ import {
   HubConflictError,
   HubCorruptionError,
   type HubError,
+  HubInvalidInputError,
   HubNotFoundError,
   HubPermissionError,
   HubStorageError
@@ -78,6 +79,32 @@ function readBoundedBodyBytes(request: Request, maxBytes: number, operation: str
     maxBytes
   )
 }
+
+function readBoundedJsonBody(
+  request: Request,
+  maxBytes: number,
+  operation: string,
+  allowEmpty = false
+): Record<string, unknown>!HubError {
+  const bytes = readBoundedBodyBytes(request, maxBytes, operation)
+  if (allowEmpty && bytes.byteLength === 0) {
+    return sync(() => ({}) as Record<string, unknown>)
+  }
+  return try(
+    (b) => {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(b)
+      const parsed = JSON.parse(text) as unknown
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("expected JSON object body")
+      }
+      return parsed as Record<string, unknown>
+    },
+    (cause) => new HubInvalidInputError({ field: operation, message: String(cause) }),
+    bytes
+  )
+}
+
+const PRIVATE_NO_STORE_HEADERS = { "cache-control": "private, no-store" } as const
 
 interface AuthenticatedPrincipal {
   actor: string
@@ -161,10 +188,26 @@ function authenticateRequest(
 
 export function handleHubRequest(request: Request, options: HubHttpOptions = {}): Response!!Hub {
   const parsed = sync((req) => {
-    const url = new URL(req.url)
-    const segments = url.pathname.split("/").filter((s) => s.length > 0).map(decodeURIComponent)
-    return { method: req.method.toUpperCase(), pathname: url.pathname, segments }
+    try {
+      const url = new URL(req.url)
+      const rawSegments = url.pathname.split("/").filter((s) => s.length > 0)
+      const segments: Array<string> = []
+      for (const rawSeg of rawSegments) {
+        const decoded = decodeURIComponent(rawSeg)
+        if (decoded.includes("/") || decoded.includes("\0")) {
+          return { ok: false as const, error: "invalid path segment" }
+        }
+        segments.push(decoded)
+      }
+      return { ok: true as const, method: req.method.toUpperCase(), pathname: url.pathname, segments }
+    } catch {
+      return { ok: false as const, error: "malformed request url" }
+    }
   }, request)
+
+  if (!parsed.ok) {
+    return sync((msg) => Response.json({ error: msg, tag: "HubInvalidInputError" }, { status: 400 }), parsed.error)
+  }
 
   const { method, segments } = parsed
   const maxBodyBytes = options.maxBodyBytes ?? DEFAULT_MAX_HTTP_BODY_BYTES
@@ -186,9 +229,13 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
   // Public package store reads (pnpm / bun content-addressed stores)
   // Mutable aliases (`latest`, `<os>-<arch>`) use `no-cache` + ETag; pinned keys use immutable cache.
   if (method === "GET" && segments[0] === "v1" && segments[1] === "stores" && segments[4] === "tree.sfs1" && segments.length === 5) {
-    const manager = segments[2] as "pnpm" | "bun"
+    const manager = segments[2]
+    if (manager !== "pnpm" && manager !== "bun") {
+      return sync(() => Response.json({ error: "invalid package manager", tag: "HubInvalidInputError" }, { status: 400 }))
+    }
     const key = segments[3]!
-    const isMutableAlias = key === "latest" || sync((k) => /^(linux|darwin|win32)-[a-z0-9_]+$/.test(k), key)
+    const isMutableAlias =
+      key === "latest" || sync((k) => /^(linux|darwin|win32|freebsd|openbsd|netbsd|aix|sunos)-[a-z0-9_]+$/.test(k), key)
     return do {
       const bytes = Hub.getPackageStoreSfs1(manager, key)
       sync(
@@ -272,7 +319,7 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
       const repoId = `${segments[2]}/${segments[3]}`
       const commitId = segments[5]!
       const entries = Hub.getTree(actor, repoId, commitId)
-      return sync((e) => Response.json({ entries: e }), entries)
+      return sync((e, h) => Response.json({ entries: e }, { headers: h }), entries, PRIVATE_NO_STORE_HEADERS)
     }
 
     // GET /v1/repos/:org/:repo/commits/:commitId
@@ -280,55 +327,58 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
       const repoId = `${segments[2]}/${segments[3]}`
       const commitId = segments[5]!
       const rec = Hub.getCommit(actor, repoId, commitId)
-      return sync((r) => Response.json(r), rec)
+      return sync((r, h) => Response.json(r, { headers: h }), rec, PRIVATE_NO_STORE_HEADERS)
     }
 
     // POST /v1/repos/:org/:repo/commits
     if (method === "POST" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "commits" && segments.length === 5) {
       const repoId = `${segments[2]}/${segments[3]}`
-      const body = try(
-        async (req) =>
-          (await req.json()) as {
-            baseCommitId?: string
-            expectedHeadCommitId?: string
-            targetRef: string
-            message: string
-            delta: ReadonlyArray<DeltaEntry>
-          },
-        (cause) => new HubStorageError({ operation: "http.commit.json", message: String(cause), cause }),
-        request
-      )
+      const rawBody = readBoundedJsonBody(request, maxBodyBytes, "http.commit.json")
+      const validCommit = sync((b) => {
+        if (typeof b.targetRef !== "string" || typeof b.message !== "string" || !Array.isArray(b.delta)) {
+          return undefined
+        }
+        if (b.baseCommitId !== undefined && typeof b.baseCommitId !== "string") return undefined
+        if (b.expectedHeadCommitId !== undefined && typeof b.expectedHeadCommitId !== "string") return undefined
+        return b as {
+          baseCommitId?: string
+          expectedHeadCommitId?: string
+          targetRef: string
+          message: string
+          delta: ReadonlyArray<DeltaEntry>
+        }
+      }, rawBody)
+      if (validCommit === undefined) {
+        throw new HubInvalidInputError({
+          field: "body",
+          message: "commit body requires string targetRef, string message, and array delta"
+        })
+      }
       const commitRec = Hub.commit({
         actor,
         repoId,
-        ...(body.baseCommitId !== undefined ? { baseCommitId: body.baseCommitId } : {}),
-        ...(body.expectedHeadCommitId !== undefined ? { expectedHeadCommitId: body.expectedHeadCommitId } : {}),
-        targetRef: body.targetRef,
-        message: body.message,
-        delta: body.delta,
+        ...(validCommit.baseCommitId !== undefined ? { baseCommitId: validCommit.baseCommitId } : {}),
+        ...(validCommit.expectedHeadCommitId !== undefined ? { expectedHeadCommitId: validCommit.expectedHeadCommitId } : {}),
+        targetRef: validCommit.targetRef,
+        message: validCommit.message,
+        delta: validCommit.delta,
         ...(allowedRepos !== undefined ? { allowedRepos } : {})
       })
-      return sync((r) => Response.json(r, { status: 201 }), commitRec)
+      return sync((r, h) => Response.json(r, { status: 201, headers: h }), commitRec, PRIVATE_NO_STORE_HEADERS)
     }
 
     // POST /v1/repos/:org/:repo/stacks
     if (method === "POST" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "stacks" && segments.length === 5) {
       const repoId = `${segments[2]}/${segments[3]}`
-      const body = try(
-        async (req) => {
-          const t = await req.text()
-          return t.length > 0 ? (JSON.parse(t) as { baseRef?: string; name?: string }) : {}
-        },
-        (cause) => new HubStorageError({ operation: "http.createStack.json", message: String(cause), cause }),
-        request
-      )
+      const rawBody = readBoundedJsonBody(request, maxBodyBytes, "http.createStack.json", true)
+      const body = sync((b) => b as { baseRef?: string; name?: string }, rawBody)
       const stack = Hub.createStack({
         actor,
         repoId,
         ...(body.baseRef !== undefined ? { baseRef: body.baseRef } : {}),
         ...(body.name !== undefined ? { name: body.name } : {})
       })
-      return sync((s) => Response.json(s, { status: 201 }), stack)
+      return sync((s, h) => Response.json(s, { status: 201, headers: h }), stack, PRIVATE_NO_STORE_HEADERS)
     }
 
     // POST /v1/repos/:org/:repo/stacks/:id/rebase
@@ -336,7 +386,7 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
       const repoId = `${segments[2]}/${segments[3]}`
       const stackId = segments[5]!
       const rebased = Hub.rebaseStack({ actor, repoId, stackId })
-      return sync((s) => Response.json(s), rebased)
+      return sync((s, h) => Response.json(s, { headers: h }), rebased, PRIVATE_NO_STORE_HEADERS)
     }
 
     // POST /v1/repos/:org/:repo/stacks/:id/land
@@ -344,17 +394,20 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
       const repoId = `${segments[2]}/${segments[3]}`
       const stackId = segments[5]!
       const landed = Hub.landStack({ actor, repoId, stackId })
-      return sync((c) => Response.json(c), landed)
+      return sync((c, h) => Response.json(c, { headers: h }), landed, PRIVATE_NO_STORE_HEADERS)
     }
 
     // POST /v1/blobs/batch (sibling prefetching for sfsd)
     if (method === "POST" && segments[0] === "v1" && segments[1] === "blobs" && segments[2] === "batch" && segments.length === 3) {
-      const body = try(
-        async (req) => (await req.json()) as { sha256s: ReadonlyArray<string> },
-        (cause) => new HubStorageError({ operation: "http.batch.json", message: String(cause), cause }),
-        request
+      const rawBody = readBoundedJsonBody(request, maxBodyBytes, "http.batch.json")
+      const sha256s = sync(
+        (b) => (Array.isArray(b.sha256s) && b.sha256s.every((x) => typeof x === "string") ? (b.sha256s as ReadonlyArray<string>) : undefined),
+        rawBody
       )
-      const items = Hub.getBlobsBatch(actor, body.sha256s, allowedRepos)
+      if (sha256s === undefined) {
+        throw new HubInvalidInputError({ field: "sha256s", message: "batch body requires sha256s string array" })
+      }
+      const items = Hub.getBlobsBatch(actor, sha256s, allowedRepos)
       return sync(
         (enc, list) =>
           new Response(new Uint8Array(enc(list)), {
@@ -391,7 +444,12 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
       const sha256 = segments[2]!
       const bytes = readBoundedBodyBytes(request, maxBodyBytes, "http.putBlob.body")
       const stored = Hub.putBlob(actor, bytes, sha256 === "auto" ? undefined : sha256)
-      return sync((h, sz) => Response.json({ sha256: h, size: sz }, { status: 201 }), stored, bytes.byteLength)
+      return sync(
+        (h, sz, hdrs) => Response.json({ sha256: h, size: sz }, { status: 201, headers: hdrs }),
+        stored,
+        bytes.byteLength,
+        PRIVATE_NO_STORE_HEADERS
+      )
     }
 
     // GET /v1/sandboxes/:id
@@ -407,53 +465,71 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
 
     // POST /v1/sandboxes
     if (method === "POST" && segments[0] === "v1" && segments[1] === "sandboxes" && segments.length === 2) {
-      const body = try(
-        async (req) => (await req.json()) as { sandboxId?: string; mounts?: ReadonlyArray<{ repoId: string; ref?: string }> },
-        (cause) => new HubStorageError({ operation: "http.createSandbox.json", message: String(cause), cause }),
-        request
-      )
+      const rawBody = readBoundedJsonBody(request, maxBodyBytes, "http.createSandbox.json", true)
+      const body = sync((b) => {
+        if (b.sandboxId !== undefined && typeof b.sandboxId !== "string") return undefined
+        if (b.mounts !== undefined && !Array.isArray(b.mounts)) return undefined
+        return b as { sandboxId?: string; mounts?: ReadonlyArray<{ repoId: string; ref?: string }> }
+      }, rawBody)
+      if (body === undefined) {
+        throw new HubInvalidInputError({ field: "body", message: "invalid createSandbox body" })
+      }
       const sbx = Hub.createSandbox({
         actor,
         ...(body.sandboxId !== undefined ? { sandboxId: body.sandboxId } : {}),
         ...(body.mounts !== undefined ? { mounts: body.mounts } : {}),
         ...(allowedRepos !== undefined ? { allowedRepos } : {})
       })
-      return sync((s, a) => Response.json({ ...s, callerActor: a }, { status: 201 }), sbx, actor)
+      return sync(
+        (s, a, h) => Response.json({ ...s, callerActor: a }, { status: 201, headers: h }),
+        sbx,
+        actor,
+        PRIVATE_NO_STORE_HEADERS
+      )
     }
 
     // POST /v1/sandboxes/:id/fork
     if (method === "POST" && segments[0] === "v1" && segments[1] === "sandboxes" && segments[3] === "fork" && segments.length === 4) {
       const sourceSandboxId = segments[2]!
-      const body = try(
-        async (req) => {
-          const text = await req.text()
-          return text.length > 0 ? (JSON.parse(text) as { newSandboxId?: string }) : {}
-        },
-        (cause) => new HubStorageError({ operation: "http.forkSandbox.json", message: String(cause), cause }),
-        request
-      )
+      const rawBody = readBoundedJsonBody(request, maxBodyBytes, "http.forkSandbox.json", true)
+      const body = sync((b) => {
+        if (b.newSandboxId !== undefined && typeof b.newSandboxId !== "string") return undefined
+        return b as { newSandboxId?: string }
+      }, rawBody)
+      if (body === undefined) {
+        throw new HubInvalidInputError({ field: "body", message: "invalid forkSandbox body" })
+      }
       const forked = Hub.forkSandbox({
         actor,
         sourceSandboxId,
         ...(body.newSandboxId !== undefined ? { newSandboxId: body.newSandboxId } : {}),
         ...(allowedRepos !== undefined ? { allowedRepos } : {})
       })
-      return sync((s, a) => Response.json({ ...s, callerActor: a }, { status: 201 }), forked, actor)
+      return sync(
+        (s, a, h) => Response.json({ ...s, callerActor: a }, { status: 201, headers: h }),
+        forked,
+        actor,
+        PRIVATE_NO_STORE_HEADERS
+      )
     }
 
     // PUT /v1/sandboxes/:id/overlay
     if (method === "PUT" && segments[0] === "v1" && segments[1] === "sandboxes" && segments[3] === "overlay" && segments.length === 4) {
       const sandboxId = segments[2]!
-      const body = try(
-        async (req) =>
-          (await req.json()) as {
-            mounts?: ReadonlyArray<SandboxMountRecord>
-            overlay: ReadonlyArray<OverlayEntryRecord>
-            expectedGeneration?: number
-          },
-        (cause) => new HubStorageError({ operation: "http.saveOverlay.json", message: String(cause), cause }),
-        request
-      )
+      const rawBody = readBoundedJsonBody(request, maxBodyBytes, "http.saveOverlay.json")
+      const body = sync((b) => {
+        if (!Array.isArray(b.overlay)) return undefined
+        if (b.mounts !== undefined && !Array.isArray(b.mounts)) return undefined
+        if (b.expectedGeneration !== undefined && typeof b.expectedGeneration !== "number") return undefined
+        return b as {
+          mounts?: ReadonlyArray<SandboxMountRecord>
+          overlay: ReadonlyArray<OverlayEntryRecord>
+          expectedGeneration?: number
+        }
+      }, rawBody)
+      if (body === undefined) {
+        throw new HubInvalidInputError({ field: "body", message: "saveOverlay body requires overlay array" })
+      }
       const updated = Hub.saveOverlay({
         actor,
         sandboxId,
@@ -462,7 +538,12 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
         ...(allowedRepos !== undefined ? { allowedRepos } : {}),
         overlay: body.overlay
       })
-      return sync((s, a) => Response.json({ ...s, callerActor: a }), updated, actor)
+      return sync(
+        (s, a, h) => Response.json({ ...s, callerActor: a }, { headers: h }),
+        updated,
+        actor,
+        PRIVATE_NO_STORE_HEADERS
+      )
     }
 
     return sync(() => Response.json({ error: "not found" }, { status: 404 }))
@@ -479,7 +560,8 @@ export function makeHubHttpPeer(baseUrl: string, bearerToken?: string): PeerHubC
       return try(
         async (base, o, r, rf, act, tok) => {
           const headers: Record<string, string> = tok !== undefined ? { authorization: `Bearer ${tok}` } : { "x-smithers-actor": act }
-          const res = await fetch(`${base}/v1/repos/${encodeURIComponent(o!)}/${encodeURIComponent(r!)}/refs/${rf}`, { headers })
+          const encodedRef = rf.split("/").map(encodeURIComponent).join("/")
+          const res = await fetch(`${base}/v1/repos/${encodeURIComponent(o!)}/${encodeURIComponent(r!)}/refs/${encodedRef}`, { headers })
           if (!res.ok) throw new Error(`HTTP ${res.status}: ${await res.text()}`)
           return (await res.json()) as ResolvedRef
         },

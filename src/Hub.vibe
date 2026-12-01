@@ -29,6 +29,7 @@ import {
   decodeSfs1Manifest,
   encodeSfs1Manifest,
   normalizeManifestPath,
+  validateSymlinkTarget,
   type ManifestDeltaEntry,
   type TreeEntry
 } from "./Manifest.ts"
@@ -252,9 +253,44 @@ function canWriteRef(actor: string, role: RepoRole, defaultBranch: string, ref: 
 }
 
 function validateIdentifier(field: string, value: string): void!HubInvalidInputError {
-  const ok = sync((v) => v.length > 0 && v.length <= 128 && /^[A-Za-z0-9._-]+$/.test(v), value)
+  const ok = sync(
+    (v) => v.length > 0 && v.length <= 128 && v !== "." && v !== ".." && /^[A-Za-z0-9._-]+$/.test(v),
+    value
+  )
   if (!ok) {
     throw new HubInvalidInputError({ field, message: `invalid ${field}: "${value}"` })
+  }
+}
+
+function validateActorName(field: string, value: string): void!HubInvalidInputError {
+  const ok = sync((v) => typeof v === "string" && /^[A-Za-z0-9._@:-]{1,128}$/.test(v), value)
+  if (!ok) {
+    throw new HubInvalidInputError({ field, message: `invalid ${field}: "${value}"` })
+  }
+}
+
+function validateRefName(field: string, value: string): void!HubInvalidInputError {
+  const ok = sync((v) => {
+    if (typeof v !== "string" || v.length === 0 || v.length > 256) return false
+    if (v.startsWith("/") || v.endsWith("/") || v.includes("\0")) return false
+    for (let i = 0; i < v.length; i++) {
+      const code = v.charCodeAt(i)
+      if (code <= 0x20 || code === 0x7f) return false
+    }
+    const segs = v.split("/")
+    for (const seg of segs) {
+      if (seg.length === 0 || seg === "." || seg === "..") return false
+    }
+    return true
+  }, value)
+  if (!ok) {
+    throw new HubInvalidInputError({ field, message: `invalid ${field}: "${value}"` })
+  }
+}
+
+function validateRepoRole(field: string, role: string): void!HubInvalidInputError {
+  if (role !== "maintainer" && role !== "contributor" && role !== "viewer") {
+    throw new HubInvalidInputError({ field, message: `invalid ${field}: "${role}"` })
   }
 }
 
@@ -403,22 +439,25 @@ export const HubLive = Layer.effect(Hub) {
   }
 
   function requireBlobReadAccess(actor: string, sha256: string, allowedRepos?: ReadonlyArray<string>): void!HubError {
-    const raw = meta.get(NS_BLOB_SCOPE, sha256)
+    const cleanSha = sync((h) => (typeof h === "string" ? h.toLowerCase() : ""), sha256)
+    if (!sync((h) => /^[0-9a-f]{64}$/.test(h), cleanSha)) {
+      throw new HubInvalidInputError({ field: "sha256", message: `invalid sha256 digest: "${sha256}"` })
+    }
+    const raw = meta.get(NS_BLOB_SCOPE, cleanSha)
     const scope = sync((r, parseFn) => parseFn(r), raw, parseBlobScope)
     if (scope.publicStore) return
     // Allow uploader to read/publish their own truly unattached freshly uploaded blobs under a
-    // repo-scoped token; once attached to ANY sandbox or repo, scope enforcement MUST apply!
+    // repo-scoped token; once attached to ANY sandbox or repo, fall through so live repo ACL
+    // and token-scope enforcement ALWAYS apply!
     const isUploader = sync((u, a) => u.includes(a), scope.uploaders, actor)
     if (isUploader) {
       if (allowedRepos === undefined) return
-      const allowedFreshOrInScope = sync(
-        (repos, sandboxes, allowed) =>
-          (repos.length === 0 && sandboxes.length === 0) || repos.some((r) => allowed.includes(r)),
+      const isFreshUnattached = sync(
+        (repos, sandboxes) => repos.length === 0 && sandboxes.length === 0,
         scope.repos,
-        scope.sandboxes,
-        allowedRepos
+        scope.sandboxes
       )
-      if (allowedFreshOrInScope) return
+      if (isFreshUnattached) return
     }
     for (const repoId of scope.repos) {
       if (allowedRepos !== undefined && !sync((list, id) => list.includes(id), allowedRepos, repoId)) {
@@ -431,35 +470,41 @@ export const HubLive = Layer.effect(Hub) {
       if (role !== undefined) return
     }
     // Sandbox-scoped reads require: (1) sandbox access, (2) blob is STILL active in sbx.overlay,
-    // and (3) actor STILL holds read access to that overlay entry's repository (revocation-safe!).
+    // and (3) actor STILL holds read access to at least one referencing overlay entry's repo!
     for (const sbxId of scope.sandboxes) {
       const sbxRaw = meta.get(NS_SANDBOX, sbxId)
       if (sbxRaw === undefined) continue
       const sbx = sync((r) => JSON.parse(r) as SandboxRecord, sbxRaw)
       if (!canAccessSandbox(actor, sbx)) continue
-      const refRepoId = sync(
+      const matchingRepoIds = sync(
         (ov, targetSha) => {
-          const hit = ov.find((e) => e.op === "put" && e.sha256 === targetSha)
-          return hit?.repoId
+          const repos: Array<string> = []
+          for (const e of ov) {
+            if (e.op === "put" && e.sha256 !== undefined && e.sha256.toLowerCase() === targetSha) {
+              if (!repos.includes(e.repoId)) repos.push(e.repoId)
+            }
+          }
+          return repos
         },
         sbx.overlay,
-        sha256
+        cleanSha
       )
-      if (refRepoId === undefined) continue
-      if (allowedRepos !== undefined && !sync((list, id) => list.includes(id), allowedRepos, refRepoId)) {
-        continue
+      for (const refRepoId of matchingRepoIds) {
+        if (allowedRepos !== undefined && !sync((list, id) => list.includes(id), allowedRepos, refRepoId)) {
+          continue
+        }
+        const rawRepo = meta.get(NS_REPO, refRepoId)
+        if (rawRepo === undefined) continue
+        const repo = sync((r) => JSON.parse(r) as RepoRecord, rawRepo)
+        if (resolveActorRole(actor, repo) !== undefined) return
       }
-      const rawRepo = meta.get(NS_REPO, refRepoId)
-      if (rawRepo === undefined) continue
-      const repo = sync((r) => JSON.parse(r) as RepoRecord, rawRepo)
-      if (resolveActorRole(actor, repo) !== undefined) return
     }
     // Fail-closed: prevent hash-probing of private blobs by unauthorized actors.
     throw new HubPermissionError({
       actor,
       repo: "blob",
       action: "read",
-      message: `${actor} is not authorized to read blob ${sha256.slice(0, 12)}`
+      message: `${actor} is not authorized to read blob ${cleanSha.slice(0, 12)}`
     })
   }
 
@@ -680,6 +725,7 @@ export const HubLive = Layer.effect(Hub) {
         const id = repoKey(input.org, input.name)
         const nowMs = Clock.currentTimeMillis()
         const defaultBranch = input.defaultBranch ?? "main"
+        validateRefName("defaultBranch", defaultBranch)
         const record: RepoRecord = {
           id,
           org: input.org,
@@ -713,6 +759,8 @@ export const HubLive = Layer.effect(Hub) {
 
     grantRole(input) {
       return withSpan("Hub.grantRole") {
+        validateActorName("targetActor", input.targetActor)
+        validateRepoRole("role", input.role)
         const { role } = requireRead(input.actor, input.repoId)
         if (role !== "maintainer") {
           throw new HubPermissionError({
@@ -825,6 +873,7 @@ export const HubLive = Layer.effect(Hub) {
 
     commit(input) {
       return withSpan("Hub.commit") {
+        validateRefName("targetRef", input.targetRef)
         const { repo, role } = requireRead(input.actor, input.repoId, input.allowedRepos)
         if (!canWriteRef(input.actor, role, repo.defaultBranch, input.targetRef)) {
           throw new HubPermissionError({
@@ -884,18 +933,30 @@ export const HubLive = Layer.effect(Hub) {
           ...(input.allowedRepos !== undefined ? { allowedRepos: input.allowedRepos } : {})
         })
 
-        // Update any open stack tracking `targetRef` using CAS-retry and verifying repo ownership
+        // Update any open stack tracking `targetRef` using a true CAS-retry loop!
         const nowMs = Clock.currentTimeMillis()
         const stacksRaw = meta.list(NS_STACK, `${input.repoId}:`)
         for (const sRaw of stacksRaw) {
-          const stack = sync((s) => JSON.parse(s) as StackRecord, sRaw)
-          if (stack.repoId === input.repoId && stack.status === "open" && stack.headRef === input.targetRef) {
+          const initialStack = sync((s) => JSON.parse(s) as StackRecord, sRaw)
+          if (initialStack.repoId !== input.repoId || initialStack.status !== "open" || initialStack.headRef !== input.targetRef) {
+            continue
+          }
+          const key = stackKey(input.repoId, initialStack.stackId)
+          let prevRaw: string | undefined = sRaw
+          for (let attempt = 0; attempt < CAS_MAX_RETRIES; attempt++) {
+            if (prevRaw === undefined) break
+            const cur = sync((s) => JSON.parse(s) as StackRecord, prevRaw)
+            if (cur.repoId !== input.repoId || cur.status !== "open" || cur.headRef !== input.targetRef) break
+            if (sync((ids, cid) => ids.includes(cid), cur.commitIds, commitRecord.commitId)) break
             const updated: StackRecord = {
-              ...stack,
-              commitIds: [...stack.commitIds, commitRecord.commitId],
+              ...cur,
+              commitIds: [...cur.commitIds, commitRecord.commitId],
               updatedAt: nowMs
             }
-            meta.compareAndSwap(NS_STACK, stackKey(input.repoId, stack.stackId), sRaw, sync((u) => JSON.stringify(u), updated))
+            if (meta.compareAndSwap(NS_STACK, key, prevRaw, sync((u) => JSON.stringify(u), updated))) {
+              break
+            }
+            prevRaw = meta.get(NS_STACK, key)
           }
         }
         return commitRecord
@@ -906,6 +967,7 @@ export const HubLive = Layer.effect(Hub) {
       return withSpan("Hub.createStack") {
         const { repo } = requireRead(input.actor, input.repoId)
         const baseRef = input.baseRef ?? repo.defaultBranch
+        validateRefName("baseRef", baseRef)
         const resolved = resolveRefInternal(input.actor, input.repoId, baseRef)
         const nowMs = Clock.currentTimeMillis()
         // Always mint a unique immutable stackId (caller `name` is displayName, preventing cross-user collisions!)
@@ -1026,19 +1088,26 @@ export const HubLive = Layer.effect(Hub) {
         })
 
         const nowMs = Clock.currentTimeMillis()
-        const updated: StackRecord = {
-          ...stack,
-          baseCommitId: currentBase.commitId,
-          commitIds: [rebasedCommit.commitId],
-          updatedAt: nowMs
+        const key = stackKey(input.repoId, stack.stackId)
+        let prevRaw: string | undefined = stackRaw
+        let updated: StackRecord | undefined
+        for (let attempt = 0; attempt < CAS_MAX_RETRIES; attempt++) {
+          if (prevRaw === undefined) break
+          const cur = sync((r) => JSON.parse(r) as StackRecord, prevRaw)
+          if (cur.status !== "open" || cur.baseCommitId !== stack.baseCommitId) break
+          const candidate: StackRecord = {
+            ...cur,
+            baseCommitId: currentBase.commitId,
+            commitIds: [rebasedCommit.commitId],
+            updatedAt: nowMs
+          }
+          if (meta.compareAndSwap(NS_STACK, key, prevRaw, sync((u) => JSON.stringify(u), candidate))) {
+            updated = candidate
+            break
+          }
+          prevRaw = meta.get(NS_STACK, key)
         }
-        const swapped = meta.compareAndSwap(
-          NS_STACK,
-          stackKey(input.repoId, stack.stackId),
-          stackRaw,
-          sync((u) => JSON.stringify(u), updated)
-        )
-        if (!swapped) {
+        if (updated === undefined) {
           throw new HubConflictError({
             repo: input.repoId,
             ref: stack.headRef,
@@ -1104,12 +1173,22 @@ export const HubLive = Layer.effect(Hub) {
         })
 
         const nowMs = Clock.currentTimeMillis()
-        const closedStack: StackRecord = {
-          ...stack,
-          status: "landed",
-          updatedAt: nowMs
+        const key = stackKey(input.repoId, stack.stackId)
+        let prevRaw: string | undefined = stackRaw
+        for (let attempt = 0; attempt < CAS_MAX_RETRIES; attempt++) {
+          if (prevRaw === undefined) break
+          const cur = sync((r) => JSON.parse(r) as StackRecord, prevRaw)
+          if (cur.status !== "open") break
+          const closedStack: StackRecord = {
+            ...cur,
+            status: "landed",
+            updatedAt: nowMs
+          }
+          if (meta.compareAndSwap(NS_STACK, key, prevRaw, sync((s) => JSON.stringify(s), closedStack))) {
+            break
+          }
+          prevRaw = meta.get(NS_STACK, key)
         }
-        meta.compareAndSwap(NS_STACK, stackKey(input.repoId, stack.stackId), stackRaw, sync((s) => JSON.stringify(s), closedStack))
         return landedCommit
       }
     },
@@ -1216,47 +1295,106 @@ export const HubLive = Layer.effect(Hub) {
         }
 
         const nowMs = Clock.currentTimeMillis()
-        const forkedMounts: Array<SandboxMountRecord> = []
+        // Phase 1: Pre-validate sandbox non-existence, ALL mount permissions, and ALL carried-over
+        // overlay blobs BEFORE creating any fork refs (prevents orphaned refs on failure!).
+        if (meta.get(NS_SANDBOX, newSandboxId) !== undefined) {
+          throw new HubConflictError({
+            repo: newSandboxId,
+            message: `sandbox ${newSandboxId} already exists`
+          })
+        }
+        const mountPlans: Array<{
+          repoId: string
+          targetRef: string
+          baseCommitId: string
+          writable: boolean
+          needsNewRef: boolean
+        }> = []
+        const mountedRepoSet = sync(() => new Set<string>())
         for (const m of src.mounts) {
           const { repo, role } = requireRead(input.actor, m.repoId, input.allowedRepos)
-          let targetRef = m.ref
-          let writable = canWriteRef(input.actor, role, repo.defaultBranch, m.ref)
-          if (!writable) {
-            // Fork onto actor's own stack ref — NEVER promote viewer to repo-wide contributor!
-            targetRef = `stacks/${input.actor}/${newSandboxId}`
-            const forkedRef: RefRecord = {
+          sync((s, id) => s.add(id), mountedRepoSet, m.repoId)
+          const canDirectWrite = canWriteRef(input.actor, role, repo.defaultBranch, m.ref)
+          const targetRef = canDirectWrite ? m.ref : `stacks/${input.actor}/${newSandboxId}`
+          if (!canDirectWrite && meta.get(NS_REF, refKey(m.repoId, targetRef)) !== undefined) {
+            throw new HubConflictError({
+              repo: m.repoId,
+              ref: targetRef,
+              message: `fork ref ${targetRef} already exists`
+            })
+          }
+          sync(
+            (arr, item) => arr.push(item),
+            mountPlans,
+            {
               repoId: m.repoId,
-              name: targetRef,
-              commitId: m.baseCommitId,
+              targetRef,
+              baseCommitId: m.baseCommitId,
+              writable: true,
+              needsNewRef: !canDirectWrite
+            }
+          )
+        }
+
+        // Verify provenance & mount membership of carried-over overlay blobs BEFORE mutating state!
+        const carriedOverlayShas: Array<string> = []
+        for (const entry of src.overlay) {
+          if (!sync((s, id) => s.has(id), mountedRepoSet, entry.repoId)) {
+            throw new HubInvalidInputError({
+              field: "overlay.repoId",
+              message: `source sandbox overlay references unmounted repo ${entry.repoId}`
+            })
+          }
+          if (entry.op === "put" && entry.sha256 !== undefined) {
+            const lowerSha = sync((h) => h.toLowerCase(), entry.sha256)
+            requireBlobReadAccess(src.owner, lowerSha)
+            objects.get(lowerSha)
+            sync((arr, h) => arr.push(h), carriedOverlayShas, lowerSha)
+          }
+        }
+
+        // Phase 2: Create any needed per-actor fork refs (tracking created keys for rollback on conflict!)
+        const createdRefKeys: Array<string> = []
+        const forkedMounts: Array<SandboxMountRecord> = []
+        for (const plan of mountPlans) {
+          if (plan.needsNewRef) {
+            const forkedRef: RefRecord = {
+              repoId: plan.repoId,
+              name: plan.targetRef,
+              commitId: plan.baseCommitId,
               updatedAt: nowMs
             }
-            const refOk = meta.createIfAbsent(NS_REF, refKey(m.repoId, targetRef), sync((r) => JSON.stringify(r), forkedRef))
+            const rKey = refKey(plan.repoId, plan.targetRef)
+            const refOk = meta.createIfAbsent(NS_REF, rKey, sync((r) => JSON.stringify(r), forkedRef))
             if (!refOk) {
+              for (const k of createdRefKeys) {
+                meta.del(NS_REF, k)
+              }
               throw new HubConflictError({
-                repo: m.repoId,
-                ref: targetRef,
-                message: `fork ref ${targetRef} already exists`
+                repo: plan.repoId,
+                ref: plan.targetRef,
+                message: `fork ref ${plan.targetRef} already exists`
               })
             }
-            writable = true
+            sync((arr, k) => arr.push(k), createdRefKeys, rKey)
           }
           sync(
             (arr, item) => arr.push(item),
             forkedMounts,
             {
-              repoId: m.repoId,
-              ref: targetRef,
-              baseCommitId: m.baseCommitId,
-              writable
+              repoId: plan.repoId,
+              ref: plan.targetRef,
+              baseCommitId: plan.baseCommitId,
+              writable: plan.writable
             }
           )
         }
 
-        // Verify provenance of carried-over overlay blobs BEFORE granting sandbox-only scope!
-        for (const entry of src.overlay) {
-          if (entry.op === "put" && entry.sha256 !== undefined) {
-            requireBlobReadAccess(src.owner, entry.sha256)
-          }
+        // Phase 3: Record sandbox-scoped blob attachment BEFORE publishing the sandbox record so a
+        // crash between writes can NEVER leave a forked sandbox blob looking "fresh" or detached!
+        // (Premature scope records grant zero access because `requireBlobReadAccess` checks live `sbx.overlay`.)
+        for (const sha of carriedOverlayShas) {
+          recordBlobScope(sha, { sandboxId: newSandboxId })
         }
 
         const forked: SandboxRecord = {
@@ -1271,16 +1409,13 @@ export const HubLive = Layer.effect(Hub) {
         }
         const created = meta.createIfAbsent(NS_SANDBOX, newSandboxId, sync((r) => JSON.stringify(r), forked))
         if (!created) {
+          for (const k of createdRefKeys) {
+            meta.del(NS_REF, k)
+          }
           throw new HubConflictError({
             repo: newSandboxId,
             message: `sandbox ${newSandboxId} already exists`
           })
-        }
-        // Grant ONLY sandbox-scoped access (never repo-wide scope!) after create succeeds
-        for (const entry of src.overlay) {
-          if (entry.op === "put" && entry.sha256 !== undefined) {
-            recordBlobScope(entry.sha256, { sandboxId: newSandboxId })
-          }
         }
         return forked
       }
@@ -1316,6 +1451,12 @@ export const HubLive = Layer.effect(Hub) {
         }
 
         // Validate every proposed mount (unique repoId, valid ref, valid commit, server-derived writable!)
+        if (input.mounts !== undefined && !sync((m) => Array.isArray(m), input.mounts)) {
+          throw new HubInvalidInputError({ field: "mounts", message: "mounts must be an array" })
+        }
+        if (!sync((ov) => Array.isArray(ov), input.overlay)) {
+          throw new HubInvalidInputError({ field: "overlay", message: "overlay must be an array" })
+        }
         const rawMounts = input.mounts ?? existing.mounts
         const validatedMounts: Array<SandboxMountRecord> = []
         const mountedRepoSet = sync(() => new Set<string>())
@@ -1328,6 +1469,7 @@ export const HubLive = Layer.effect(Hub) {
           if (dup) {
             throw new HubInvalidInputError({ field: "mounts", message: `duplicate mount for repo ${m.repoId}` })
           }
+          validateRefName("mounts.ref", m.ref)
           const { repo, role } = requireRead(input.actor, m.repoId, input.allowedRepos)
           resolveRefInternal(input.actor, m.repoId, m.ref)
           loadCommitRecord(m.repoId, m.baseCommitId)
@@ -1370,15 +1512,58 @@ export const HubLive = Layer.effect(Hub) {
             requireBlobReadAccess(input.actor, lowerSha, input.allowedRepos)
             const bytes = objects.get(lowerSha)
             sync(
-              (arr, e, p, sha, sz) => arr.push({ ...e, path: p, sha256: sha, size: sz }),
+              (arr, e, p, sha, sz) =>
+                arr.push({
+                  repoId: e.repoId,
+                  path: p,
+                  op: "put",
+                  kind: "file",
+                  ...(e.mode !== undefined ? { mode: e.mode } : {}),
+                  size: sz,
+                  sha256: sha
+                }),
               validatedOverlay,
               entry,
               cleanPath,
               lowerSha,
               bytes.byteLength
             )
+          } else if (entry.op === "symlink") {
+            const cleanTarget = try(
+              (t) => validateSymlinkTarget(t),
+              (cause) => new HubInvalidInputError({ field: "overlay.target", message: String(cause) }),
+              entry.target ?? ""
+            )
+            sync(
+              (arr, e, p, tgt) =>
+                arr.push({
+                  repoId: e.repoId,
+                  path: p,
+                  op: "symlink",
+                  kind: "symlink",
+                  ...(e.mode !== undefined ? { mode: e.mode } : {}),
+                  size: new TextEncoder().encode(tgt).byteLength,
+                  target: tgt
+                }),
+              validatedOverlay,
+              entry,
+              cleanPath,
+              cleanTarget
+            )
           } else {
-            sync((arr, e, p) => arr.push({ ...e, path: p }), validatedOverlay, entry, cleanPath)
+            sync(
+              (arr, e, p) =>
+                arr.push({
+                  repoId: e.repoId,
+                  path: p,
+                  op: e.op,
+                  ...(e.op === "mkdir" ? { kind: "dir" as const } : {}),
+                  ...(e.mode !== undefined ? { mode: e.mode } : {})
+                }),
+              validatedOverlay,
+              entry,
+              cleanPath
+            )
           }
         }
 
@@ -1412,19 +1597,35 @@ export const HubLive = Layer.effect(Hub) {
 
     registerPackageStore(input) {
       return withSpan("Hub.registerPackageStore") {
+        if (input.manager !== "pnpm" && input.manager !== "bun") {
+          throw new HubInvalidInputError({ field: "manager", message: `invalid package store manager: "${String(input.manager)}"` })
+        }
+        validateIdentifier("key", input.key)
+        validateIdentifier("os", input.os)
+        validateIdentifier("arch", input.arch)
+        if (input.key === "latest" || input.key === `${input.os}-${input.arch}`) {
+          throw new HubInvalidInputError({
+            field: "key",
+            message: `package store key "${input.key}" cannot collide with mutable alias`
+          })
+        }
         const actor = input.actor ?? "system:pkgstore"
         const nowMs = Clock.currentTimeMillis()
-        // Verify caller provenance on EVERY blob before marking publicStore!
+        // Verify caller provenance & authoritative byte size on EVERY blob before marking publicStore!
+        const verifiedEntries: Array<TreeEntry> = []
         for (const entry of input.entries) {
           if (entry.kind === "file") {
             requireBlobReadAccess(actor, entry.sha256)
-            objects.get(entry.sha256)
+            const blobBytes = objects.get(entry.sha256)
+            sync((arr, e, sz) => arr.push({ ...e, size: sz }), verifiedEntries, entry, blobBytes.byteLength)
+          } else {
+            sync((arr, e) => arr.push(e), verifiedEntries, entry)
           }
         }
         const encoded = try(
           (entries) => encodeSfs1Manifest(entries),
           (cause) => new HubStorageError({ operation: "pkgstore.encode", message: String(cause), cause }),
-          input.entries
+          verifiedEntries
         )
         const manifestSha256 = objects.put(encoded)
 
@@ -1490,8 +1691,11 @@ export const HubLive = Layer.effect(Hub) {
         }
         validateIdentifier("org", repoParts[0]!)
         validateIdentifier("name", repoParts[1]!)
+        validateRefName("ref", input.ref)
 
         const resolved = input.peer.resolveRef(input.actor, input.repoId, input.ref)
+        validateRepoRole("peer.role", resolved.role)
+        validateIdentifier("peer.commitId", resolved.commitId)
         const remoteCommit = input.peer.getCommit(input.actor, input.repoId, resolved.commitId)
         if (remoteCommit.commitId !== resolved.commitId || remoteCommit.repoId !== input.repoId) {
           throw new HubStorageError({
@@ -1542,7 +1746,7 @@ export const HubLive = Layer.effect(Hub) {
           }
         }
 
-        // Fetch and integrity-verify EVERY blob BEFORE publishing metadata!
+        // Fetch and integrity-verify EVERY blob (both SHA-256 AND exact manifest byte size!) BEFORE publishing metadata!
         // SECURITY: On a local object-store hit, ONLY skip peer fetch if `actor` ALREADY has local read
         // authorization for that blob; otherwise MUST fetch + verify bytes from the authenticated peer
         // so a malicious peer manifest referencing an already-local private digest can NEVER exfiltrate it!
@@ -1551,11 +1755,24 @@ export const HubLive = Layer.effect(Hub) {
           if (entry.kind !== "file") continue
           const alreadyLocal = objects.has(entry.sha256)
           const locallyAuthorized = alreadyLocal && Exit.isSuccess(exit(requireBlobReadAccess(input.actor, entry.sha256)))
+          let verifiedBytes: Uint8Array
           if (!locallyAuthorized) {
-            const bytes = input.peer.getBlob(input.actor, entry.sha256)
-            storeBlobWithGitOid(bytes, { expectedSha256: entry.sha256 })
+            verifiedBytes = input.peer.getBlob(input.actor, entry.sha256)
+            if (verifiedBytes.byteLength !== entry.size) {
+              throw new HubStorageError({
+                operation: "sync.verifyBlobSize",
+                message: `remote blob ${entry.sha256} size mismatch: manifest claims ${entry.size}, got ${verifiedBytes.byteLength}`
+              })
+            }
+            storeBlobWithGitOid(verifiedBytes, { expectedSha256: entry.sha256 })
           } else {
-            objects.get(entry.sha256)
+            verifiedBytes = objects.get(entry.sha256)
+            if (verifiedBytes.byteLength !== entry.size) {
+              throw new HubStorageError({
+                operation: "sync.verifyBlobSize",
+                message: `local blob ${entry.sha256} size mismatch: manifest claims ${entry.size}, got ${verifiedBytes.byteLength}`
+              })
+            }
           }
           sync((arr, s) => arr.push(s), fileShas, entry.sha256)
         }
@@ -1586,6 +1803,19 @@ export const HubLive = Layer.effect(Hub) {
                 ref: input.ref,
                 message: `${input.actor} cannot write ref ${input.ref} on existing ${input.repoId}`
               })
+            }
+            if (input.expectedHeadCommitId !== undefined) {
+              const racedRefRaw = meta.get(NS_REF, refKey(input.repoId, input.ref))
+              const racedRef = racedRefRaw !== undefined ? sync((r) => JSON.parse(r) as RefRecord, racedRefRaw) : undefined
+              if (racedRef?.commitId !== input.expectedHeadCommitId) {
+                throw new HubConflictError({
+                  repo: input.repoId,
+                  ref: input.ref,
+                  expected: input.expectedHeadCommitId,
+                  ...(racedRef !== undefined ? { actual: racedRef.commitId } : {}),
+                  message: `sync CAS mismatch on ${input.repoId}:${input.ref}`
+                })
+              }
             }
           }
         }

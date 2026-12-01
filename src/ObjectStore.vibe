@@ -137,10 +137,11 @@ export function ObjectStoreDisk(directory: string, maxBytes = DEFAULT_MAX_BLOB_B
         sha256
       )
       const found = try(
-        (dir, h) => diskGetBlob(dir, h),
+        (dir, h, limit) => diskGetBlob(dir, h, limit),
         (cause) => new HubStorageError({ operation: "objectStore.disk.get", message: String(cause), cause }),
         directory,
-        clean
+        clean,
+        maxBytes
       )
       if (found === undefined) {
         throw new HubNotFoundError({ kind: "blob", id: clean, message: `blob ${clean} not found` })
