@@ -646,6 +646,7 @@ export function startNodeHubServer(
         assertValidAuthSecret(opts.authSecret)
       }
       const maxBody = opts.maxBodyBytes ?? defaultMaxBody
+      let boundPort = p
       const server = nodeHttp.createServer(async (req, res) => {
         try {
           const contentLenHeader = req.headers["content-length"]
@@ -680,7 +681,7 @@ export function startNodeHubServer(
             else if (Array.isArray(v)) headers.set(k, v.join(", "))
           }
           const method = req.method ?? "GET"
-          const webReq = new Request(`http://${h}:${p}${req.url ?? "/"}`, {
+          const webReq = new Request(`http://${h}:${boundPort}${req.url ?? "/"}`, {
             method,
             headers,
             ...(method !== "GET" && method !== "HEAD" ? { body: bodyBytes } : {})
@@ -704,7 +705,7 @@ export function startNodeHubServer(
         server.listen(p, h, () => resolve())
       })
       const addr = server.address()
-      const boundPort = typeof addr === "object" && addr !== null ? addr.port : p
+      boundPort = typeof addr === "object" && addr !== null ? addr.port : p
       return {
         url: `http://${h}:${boundPort}`,
         port: boundPort,

@@ -23,12 +23,53 @@ let host = "127.0.0.1"
 let authSecret = process.env.SMITHERS_HUB_AUTH_SECRET
 let allowUnsignedDevActor = false
 
+function printUsage() {
+  process.stdout.write(
+    [
+      "Usage: smithers-hub [options]",
+      "",
+      "Options:",
+      "  --dir <path>      State directory for objects/ and meta.db (default: ./.hub-data)",
+      "  --port <number>   TCP port to bind, 0 for ephemeral (default: 7780)",
+      "  --host <addr>     Bind address (default: 127.0.0.1)",
+      "  --secret <value>  HMAC-SHA256 signing secret, min 16 bytes (or SMITHERS_HUB_AUTH_SECRET)",
+      "  --dev-unsigned    Allow unsigned x-smithers-actor header (local dev/tests only)",
+      "  -h, --help        Show this help message",
+      ""
+    ].join("\n")
+  )
+}
+
+function requireFlagValue(flag, index) {
+  const value = args[index + 1]
+  if (value === undefined || value.startsWith("-")) {
+    throw new Error(`Missing value for ${flag}`)
+  }
+  return value
+}
+
 for (let i = 0; i < args.length; i++) {
-  if (args[i] === "--dir" && args[i + 1]) dataDir = args[++i]
-  else if (args[i] === "--port" && args[i + 1]) port = Number(args[++i])
-  else if (args[i] === "--host" && args[i + 1]) host = args[++i]
-  else if (args[i] === "--secret" && args[i + 1]) authSecret = args[++i]
-  else if (args[i] === "--dev-unsigned") allowUnsignedDevActor = true
+  const arg = args[i]
+  if (arg === "-h" || arg === "--help") {
+    printUsage()
+    process.exit(0)
+  } else if (arg === "--dir") {
+    dataDir = requireFlagValue(arg, i++)
+  } else if (arg === "--port") {
+    const raw = requireFlagValue(arg, i++)
+    port = Number(raw)
+    if (!Number.isInteger(port) || port < 0 || port > 65535) {
+      throw new Error(`Invalid --port "${raw}": expected an integer between 0 and 65535`)
+    }
+  } else if (arg === "--host") {
+    host = requireFlagValue(arg, i++)
+  } else if (arg === "--secret") {
+    authSecret = requireFlagValue(arg, i++)
+  } else if (arg === "--dev-unsigned") {
+    allowUnsignedDevActor = true
+  } else {
+    throw new Error(`Unknown option: ${arg}`)
+  }
 }
 
 if (authSecret !== undefined) {

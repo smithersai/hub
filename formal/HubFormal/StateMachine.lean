@@ -384,4 +384,122 @@ theorem syncImport_defaults_private (st st' : HubState) (actor : Actor) (repoId 
     subst h_eq
     exact ⟨{ id := repoId, defaultBranch := br, visibility := Visibility.priv }, by simp, rfl⟩
 
+/-- ACL revocation transition: removes an actor's explicit role on `repoId`. -/
+def revokeRole (st : HubState) (repoId : RepoId) (target : Actor) : HubState :=
+  { st with acls := fun r a => if r == repoId && a == target then none else st.acls r a }
+
+/-- Theorem 13: Revoking an actor's explicit role on a private repo immediately blocks
+    blob reads scoped solely to that repo (no lingering cross-tenant blob access). -/
+theorem role_revocation_revokes_private_blob_access (st : HubState) (repo : Repo) (actor : Actor)
+    (h : BlobHash)
+    (hrepo : st.repos repo.id = some repo)
+    (hpriv : repo.visibility = Visibility.priv)
+    (hnot_pub : (st.blobScopes h).publicStore = false)
+    (hnot_up : (st.blobScopes h).uploaders.contains actor = false)
+    (honly_repo : ∀ r ∈ (st.blobScopes h).repos, r = repo.id) :
+    canReadBlob (revokeRole st repo.id actor) actor h = false := by
+  apply private_blob_isolation
+  · exact hnot_pub
+  · exact hnot_up
+  · intro r hr_mem
+    have hr_eq : r = repo.id := honly_repo r hr_mem
+    subst hr_eq
+    unfold canReadRepo revokeRole resolveRole
+    dsimp only
+    rw [hrepo]
+    simp [hpriv]
+
+/-- Helper: `List.mapM` returning `some` implies every element maps to `some`. -/
+private theorem list_mapM_some_forall {α β : Type} (f : α → Option β) :
+    ∀ (xs : List α) (ys : List β), xs.mapM f = some ys → ∀ x ∈ xs, (f x).isSome = true
+  | [], _, _, _, hmem => by cases hmem
+  | x :: xs, ys, hmap, z, hmem => by
+    simp only [List.mapM_cons, Option.bind_eq_bind] at hmap
+    cases hfx : f x with
+    | none => rw [hfx] at hmap; cases hmap
+    | some y =>
+      rw [hfx] at hmap
+      cases hrest : xs.mapM f with
+      | none => rw [hrest] at hmap; cases hmap
+      | some rest =>
+        cases hmem with
+        | head => simp [hfx]
+        | tail _ htail => exact list_mapM_some_forall f xs rest hrest z htail
+
+/-- Theorem 14: Atomic `forkSandbox` rejects the entire fork if ANY mounted repo is unreadable by `actor`. -/
+theorem forkSandbox_rejects_unauthorized_mount (st : HubState) (actor : Actor) (srcId newId : SandboxId)
+    (src : Sandbox) (m : SandboxMount)
+    (hsrc : st.sandboxes srcId = some src)
+    (hmem : m ∈ src.mounts)
+    (hdenied : canReadRepo st m.repoId actor = false) :
+    forkSandbox st actor srcId newId = none := by
+  unfold forkSandbox
+  split
+  · rfl
+  · rw [hsrc]
+    dsimp only
+    cases hm : src.mounts.mapM (forkMount st actor newId) with
+    | none => rfl
+    | some fm =>
+      have hsome := list_mapM_some_forall (forkMount st actor newId) src.mounts fm hm m hmem
+      unfold forkMount at hsome
+      unfold canReadRepo at hdenied
+      cases hr : st.repos m.repoId with
+      | none => rw [hr] at hsome; simp at hsome
+      | some repo =>
+        rw [hr] at hsome hdenied
+        dsimp only at hsome hdenied
+        cases hrole : resolveRole st repo actor with
+        | none => rw [hrole] at hsome; simp at hsome
+        | some r => rw [hrole] at hdenied; simp at hdenied
+
+/-- Theorem 15: Two serialized `landStack` calls targeting the same `stackBaseCommit` cannot both succeed
+    when the first advances `defaultBranch` to a distinct landed commit. -/
+theorem landStack_cas_prevents_concurrent_double_land (st st1 : HubState)
+    (a1 a2 : Actor) (repo : Repo) (baseC land1 land2 : CommitId)
+    (hrepo : st.repos repo.id = some repo)
+    (hland1 : landStack st a1 repo.id baseC land1 = some st1)
+    (hne : land1 ≠ baseC) :
+    landStack st1 a2 repo.id baseC land2 = none := by
+  unfold landStack at hland1
+  rw [hrepo] at hland1
+  dsimp only at hland1
+  cases hrole : resolveRole st repo a1 with
+  | none => rw [hrole] at hland1; cases hland1
+  | some r =>
+    rw [hrole] at hland1
+    cases r with
+    | contributor => cases hland1
+    | viewer => cases hland1
+    | maintainer =>
+      dsimp only at hland1
+      split at hland1
+      · cases hland1
+      · injection hland1 with h_eq
+        subst h_eq
+        unfold landStack
+        dsimp only
+        rw [hrepo]
+        dsimp only
+        cases resolveRole { repos := st.repos, acls := st.acls, refs := fun r rf => if r == repo.id && rf == repo.defaultBranch then some land1 else st.refs r rf, blobScopes := st.blobScopes, sandboxes := st.sandboxes } repo a2 with
+        | none => rfl
+        | some r2 =>
+          cases r2 with
+          | contributor => rfl
+          | viewer => rfl
+          | maintainer =>
+            simp [hne]
+
+/-- Theorem 16: If the underlying `commit` fails (e.g. CAS conflict or ACL rejection), `commitWithBlobs`
+    fails cleanly with `none` and grants zero destination repo blob scopes. -/
+theorem commitWithBlobs_commit_failure_returns_none (st : HubState) (actor : Actor)
+    (repoId : RepoId) (ref : RefName) (exp : Option CommitId) (newC : CommitId)
+    (blobs : List BlobHash)
+    (hfail : commit st actor repoId ref exp newC = none) :
+    commitWithBlobs st actor repoId ref exp newC blobs = none := by
+  unfold commitWithBlobs
+  split
+  · rfl
+  · rw [hfail]
+
 end HubFormal

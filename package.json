@@ -9,6 +9,12 @@
   "bin": {
     "smithers-hub": "./bin/hub-server.mjs"
   },
+  "files": [
+    "dist",
+    "bin",
+    "README.md",
+    "LICENSE"
+  ],
   "exports": {
     "./package.json": "./package.json",
     ".": {
@@ -22,6 +28,10 @@
     "./Auth": {
       "types": "./dist/esm/Auth.d.ts",
       "import": "./dist/esm/Auth.js"
+    },
+    "./GitFormat": {
+      "types": "./dist/esm/GitFormat.d.ts",
+      "import": "./dist/esm/GitFormat.js"
     },
     "./Manifest": {
       "types": "./dist/esm/Manifest.d.ts",

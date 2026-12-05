@@ -402,8 +402,9 @@ export const HubLive = Layer.effect(Hub) {
     sha256: string,
     patch: { publicStore?: boolean; repoId?: string; uploader?: string; sandboxId?: string }
   ): void!HubError {
+    const cleanSha = sync((h) => h.toLowerCase(), sha256)
     for (let attempt = 0; attempt < CAS_MAX_RETRIES; attempt++) {
-      const prevRaw = meta.get(NS_BLOB_SCOPE, sha256)
+      const prevRaw = meta.get(NS_BLOB_SCOPE, cleanSha)
       const nextJson = sync(
         (raw, p, parseFn) => {
           const c = parseFn(raw)
@@ -425,12 +426,12 @@ export const HubLive = Layer.effect(Hub) {
         parseBlobScope
       )
       if (prevRaw === nextJson) return
-      const swapped = meta.compareAndSwap(NS_BLOB_SCOPE, sha256, prevRaw, nextJson)
+      const swapped = meta.compareAndSwap(NS_BLOB_SCOPE, cleanSha, prevRaw, nextJson)
       if (swapped) return
     }
     throw new HubStorageError({
       operation: "blobScope.cas",
-      message: `failed to update blob scope for ${sha256.slice(0, 12)} after ${CAS_MAX_RETRIES} retries`
+      message: `failed to update blob scope for ${cleanSha.slice(0, 12)} after ${CAS_MAX_RETRIES} retries`
     })
   }
 
@@ -720,6 +721,7 @@ export const HubLive = Layer.effect(Hub) {
   return {
     createRepo(input) {
       return withSpan("Hub.createRepo") {
+        validateActorName("actor", input.actor)
         validateIdentifier("org", input.org)
         validateIdentifier("name", input.name)
         const id = repoKey(input.org, input.name)
@@ -865,7 +867,7 @@ export const HubLive = Layer.effect(Hub) {
               message: `batch aggregate payload exceeds ${MAX_BATCH_BYTES} bytes`
             })
           }
-          sync((arr, sha, b) => arr.push({ sha256: sha, bytes: b }), results, h, bytes)
+          sync((arr, sha, b) => arr.push({ sha256: sha.toLowerCase(), bytes: b }), results, h, bytes)
         }
         return results
       }
@@ -873,6 +875,7 @@ export const HubLive = Layer.effect(Hub) {
 
     commit(input) {
       return withSpan("Hub.commit") {
+        validateActorName("actor", input.actor)
         validateRefName("targetRef", input.targetRef)
         const { repo, role } = requireRead(input.actor, input.repoId, input.allowedRepos)
         if (!canWriteRef(input.actor, role, repo.defaultBranch, input.targetRef)) {
@@ -965,6 +968,7 @@ export const HubLive = Layer.effect(Hub) {
 
     createStack(input) {
       return withSpan("Hub.createStack") {
+        validateActorName("actor", input.actor)
         const { repo } = requireRead(input.actor, input.repoId)
         const baseRef = input.baseRef ?? repo.defaultBranch
         validateRefName("baseRef", baseRef)
@@ -1195,6 +1199,10 @@ export const HubLive = Layer.effect(Hub) {
 
     createSandbox(input) {
       return withSpan("Hub.createSandbox") {
+        validateActorName("actor", input.actor)
+        for (const allowed of input.allowedActors ?? []) {
+          validateActorName("allowedActors", allowed)
+        }
         const nowMs = Clock.currentTimeMillis()
         const sandboxId = input.sandboxId ?? nextId("sbx")
         validateIdentifier("sandboxId", sandboxId)
@@ -1268,6 +1276,7 @@ export const HubLive = Layer.effect(Hub) {
 
     forkSandbox(input) {
       return withSpan("Hub.forkSandbox") {
+        validateActorName("actor", input.actor)
         const srcRaw = meta.get(NS_SANDBOX, input.sourceSandboxId)
         if (srcRaw === undefined) {
           throw new HubNotFoundError({
@@ -1684,6 +1693,7 @@ export const HubLive = Layer.effect(Hub) {
 
     syncFromPeer(input) {
       return withSpan("Hub.syncFromPeer") {
+        validateActorName("actor", input.actor)
         // Validate exact canonical `<org>/<name>` repoId on entry
         const repoParts = sync((id) => id.split("/"), input.repoId)
         if (repoParts.length !== 2) {

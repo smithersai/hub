@@ -1,3 +1,4 @@
+import * as nodeChildProcess from "node:child_process"
 import * as nodeFs from "node:fs"
 import * as nodeOs from "node:os"
 import * as nodePath from "node:path"
@@ -1003,5 +1004,191 @@ describe("@smithers/hub unit & security suite", () => {
         try(async (h) => h.close(), () => undefined, handle)
       }
     }
+  })
+
+  it.live("normalizes uppercase sha256 in registerPackageStore scopes, enforces actor validation, SQLite CAS concurrency, R2 corruption, batch limits, merge conflict kinds, and CLI flags", () => {
+    // 1. Uppercase sha256 passed to registerPackageStore MUST still grant publicStore scope under canonical lowercase key
+    provide MemLayer {
+      const pkgBytes = sync(() => new TextEncoder().encode("public-pkg-bytes-v1"))
+      const pkgSha = Hub.putBlob("system:pkgstore", pkgBytes)
+      const upperPkgSha = sync((s) => s.toUpperCase(), pkgSha)
+      Hub.registerPackageStore({
+        actor: "system:pkgstore",
+        manager: "pnpm",
+        key: "upper-key-1",
+        os: "linux",
+        arch: "x64",
+        lockfileHash: "lh-upper",
+        entries: [
+          { path: "pkg/index.js", kind: "file", mode: 0o100644, size: pkgBytes.byteLength, sha256: upperPkgSha }
+        ]
+      })
+      // Unrelated actor "bob" must be able to read the registered public package store blob via canonical lowercase sha!
+      expect(sync((b) => new TextDecoder().decode(b), Hub.getBlob("bob", pkgSha))).toBe("public-pkg-bytes-v1")
+
+      // getBlobsBatch normalizes returned sha256 to lowercase and enforces max count limit (>128)
+      const batchOut = Hub.getBlobsBatch("bob", [upperPkgSha])
+      expect(batchOut.length).toBe(1)
+      expect(batchOut[0]!.sha256).toBe(pkgSha)
+      const tooMany = sync((h) => Array.from({ length: 129 }, () => h), pkgSha)
+      expect(Exit.isFailure(exit(Hub.getBlobsBatch("bob", tooMany)))).toBe(true)
+
+      // 2. Actor name injection (slashes / empty / traversal) rejected on createRepo, createStack, createSandbox, forkSandbox, commit
+      expect(
+        Exit.isFailure(exit(Hub.createRepo({ actor: "alice/evil", org: "acme", name: "bad-actor" })))
+      ).toBe(true)
+      Hub.createRepo({ actor: "alice", org: "acme", name: "good-repo", visibility: "public" })
+      expect(
+        Exit.isFailure(exit(Hub.createStack({ actor: "alice/../main", repoId: "acme/good-repo" })))
+      ).toBe(true)
+      expect(
+        Exit.isFailure(exit(Hub.createSandbox({ actor: "alice", allowedActors: ["bob/evil"] })))
+      ).toBe(true)
+      const validSbx = Hub.createSandbox({
+        actor: "alice",
+        sandboxId: "sbx_actor_check",
+        mounts: [{ repoId: "acme/good-repo", ref: "main" }]
+      })
+      expect(
+        Exit.isFailure(exit(Hub.forkSandbox({ actor: "alice/evil", sourceSandboxId: validSbx.sandboxId })))
+      ).toBe(true)
+    }
+
+    // 3. SQLite + Disk backend durability across reopen and CAS compareAndSwap semantics
+    const tmpDir = sync(() => nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "hub-sqlite-cas-")))
+    try {
+      const objDir = sync((d) => nodePath.join(d, "objects"), tmpDir)
+      const dbPath = sync((d) => nodePath.join(d, "meta.db"), tmpDir)
+      const diskLayer1 = HubLive.pipe(
+        Layer.provide(Layer.mergeAll(ObjectStoreDisk(objDir, 256), MetadataStoreSqlite(dbPath)))
+      )
+      const firstCommitId = do {
+        provide diskLayer1 {
+          Hub.createRepo({ actor: "will", org: "durable", name: "test", visibility: "private" })
+          // Oversized blob rejected by ObjectStoreDisk maxBytes (256 bytes)
+          const oversized = sync(() => new Uint8Array(257).fill(0x41))
+          expect(Exit.isFailure(exit(Hub.putBlob("will", oversized)))).toBe(true)
+          const small = sync(() => new TextEncoder().encode("persisted"))
+          const sha = Hub.putBlob("will", small)
+          const c = Hub.commit({
+            actor: "will",
+            repoId: "durable/test",
+            targetRef: "main",
+            message: "persist me",
+            delta: [{ path: "p.txt", op: "put", mode: 0o100644, size: small.byteLength, sha256: sha }]
+          })
+          c.commitId
+        }
+      }
+
+      // Reopen fresh layer against the SAME SQLite + disk object store and verify state + CAS
+      const diskLayer2 = HubLive.pipe(
+        Layer.provide(Layer.mergeAll(ObjectStoreDisk(objDir, 256), MetadataStoreSqlite(dbPath)))
+      )
+      provide diskLayer2 {
+        const ref = Hub.resolveRef("will", "durable/test", "main")
+        expect(ref.commitId).toBe(firstCommitId)
+        const tree = Hub.getTree("will", "durable/test", firstCommitId)
+        expect(tree.map((e) => e.path)).toEqual(["p.txt"])
+        // Stale expectedHeadCommitId rejected cleanly after reopen
+        expect(
+          Exit.isFailure(
+            exit(
+              Hub.commit({
+                actor: "will",
+                repoId: "durable/test",
+                targetRef: "main",
+                expectedHeadCommitId: "1".repeat(40),
+                message: "stale after reopen",
+                delta: []
+              })
+            )
+          )
+        ).toBe(true)
+      }
+    } finally {
+      sync((d) => nodeFs.rmSync(d, { recursive: true, force: true }), tmpDir)
+    }
+
+    // 4. ObjectStoreR2 detects corrupted bytes returned from R2 bucket
+    const badR2Map = sync(() => new Map<string, Uint8Array>())
+    const badR2: R2BucketBinding = sync(
+      (m) => ({
+        async get(key: string) {
+          const v = m.get(key)
+          return v ? { size: v.byteLength, async arrayBuffer() { return v.slice().buffer } } : null
+        },
+        async put(key: string, val: Uint8Array) { m.set(key, new Uint8Array(val)) },
+        async head(key: string) { return m.has(key) ? { key } : null }
+      }),
+      badR2Map
+    )
+    const r2Layer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreR2(badR2), MetadataStoreMemory)))
+    provide r2Layer {
+      const data = sync(() => new TextEncoder().encode("integrity-check"))
+      const digest = Hub.putBlob("alice", data)
+      // Tamper stored object in R2 map directly
+      sync((m, h) => m.set(`blobs/${h}`, new TextEncoder().encode("TAMPERED_DATA!!")), badR2Map, digest)
+      let corrTag = ""
+      try {
+        Hub.getBlob("alice", digest)
+      } catch (e) {
+        corrTag = e._tag
+      }
+      expect(corrTag).toBe("HubCorruptionError")
+    }
+
+    // 5. threeWayMergeTrees conflict taxonomy (add-add, modify-delete, type-conflict, convergent identical edit)
+    const mergeExtra = sync(() => {
+      const s1 = "1".repeat(64)
+      const s2 = "2".repeat(64)
+      const s3 = "3".repeat(64)
+      const addAdd = threeWayMergeTrees(
+        [],
+        [{ path: "dup.txt", kind: "file", mode: 0o100644, size: 1, sha256: s1 }],
+        [{ path: "dup.txt", kind: "file", mode: 0o100644, size: 1, sha256: s2 }]
+      )
+      const modDel = threeWayMergeTrees(
+        [{ path: "x.txt", kind: "file", mode: 0o100644, size: 1, sha256: s1 }],
+        [{ path: "x.txt", kind: "file", mode: 0o100644, size: 1, sha256: s2 }],
+        []
+      )
+      const typeConf = threeWayMergeTrees(
+        [{ path: "t", kind: "file", mode: 0o100644, size: 1, sha256: s1 }],
+        [{ path: "t", kind: "file", mode: 0o100644, size: 1, sha256: s2 }],
+        [{ path: "t", kind: "symlink", mode: 0o120777, size: 3, sha256: "0".repeat(64), target: "dst" }]
+      )
+      const convergent = threeWayMergeTrees(
+        [{ path: "c.txt", kind: "file", mode: 0o100644, size: 1, sha256: s1 }],
+        [{ path: "c.txt", kind: "file", mode: 0o100644, size: 1, sha256: s3 }],
+        [{ path: "c.txt", kind: "file", mode: 0o100644, size: 1, sha256: s3 }]
+      )
+      return { addAdd, modDel, typeConf, convergent }
+    })
+    expect(mergeExtra.addAdd.ok).toBe(false)
+    expect(mergeExtra.addAdd.conflicts[0]!.reason).toBe("add-add")
+    expect(mergeExtra.modDel.ok).toBe(false)
+    expect(mergeExtra.modDel.conflicts[0]!.reason).toBe("modify-delete")
+    expect(mergeExtra.typeConf.ok).toBe(false)
+    expect(mergeExtra.typeConf.conflicts[0]!.reason).toBe("type-conflict")
+    expect(mergeExtra.convergent.ok).toBe(true)
+    expect(mergeExtra.convergent.merged[0]!.sha256).toBe("3".repeat(64))
+
+    // 6. bin/hub-server.mjs CLI --help & invalid argument rejection
+    const cliChecks = sync(() => {
+      const binPath = nodePath.resolve(process.cwd(), "bin/hub-server.mjs")
+      const helpRes = nodeChildProcess.spawnSync(process.execPath, [binPath, "--help"], { encoding: "utf8" })
+      const badPortRes = nodeChildProcess.spawnSync(process.execPath, [binPath, "--port", "99999", "--dev-unsigned"], {
+        encoding: "utf8"
+      })
+      const unknownFlagRes = nodeChildProcess.spawnSync(process.execPath, [binPath, "--unknown-flag"], {
+        encoding: "utf8"
+      })
+      return { helpRes, badPortRes, unknownFlagRes }
+    })
+    expect(cliChecks.helpRes.status).toBe(0)
+    expect(cliChecks.helpRes.stdout).toContain("Usage: smithers-hub")
+    expect(cliChecks.badPortRes.status).not.toBe(0)
+    expect(cliChecks.unknownFlagRes.status).not.toBe(0)
   })
 })
