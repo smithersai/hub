@@ -833,6 +833,7 @@ export const HubLive = Layer.effect(Hub) {
 
     putBlob(actor, bytes, expectedSha256) {
       return withSpan("Hub.putBlob") {
+        validateActorName("actor", actor)
         return storeBlobWithGitOid(bytes, {
           ...(expectedSha256 !== undefined ? { expectedSha256 } : {}),
           uploader: actor

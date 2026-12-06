@@ -1,14 +1,19 @@
 # `@smithers/hub` — Layer 1 CitC VCS Hub
 
-Platform-agnostic Layer 1 VCS Hub written in Effect v4 + VibeLang.
+[![CI](https://github.com/smithersai/hub/actions/workflows/ci.yml/badge.svg)](https://github.com/smithersai/hub/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+Platform-agnostic Layer 1 CitC VCS Hub written in **Effect v4 + VibeLang**, combining content-addressed SHA-256 blob storage, compare-and-swap (CAS) metadata durability, signed principal auth, scoped tenant blob isolation, stacked changesets with 3-way rebasing, O(1) sandbox forks, and machine-checked Lean 4 proofs.
+
+See [`docs/architecture.md`](docs/architecture.md) for the full technical design and [`AGENTS.md`](AGENTS.md) for engineering conventions.
 
 ## Features
 
-- **Injected `ObjectStore`**: immutable SHA-256 content-addressed blobs & `SFS1` binary tree manifests with integrity verification on every `put`/`get` (`ObjectStoreDisk`, `ObjectStoreR2`, `ObjectStoreMemory`).
-- **Injected `MetadataStore`**: mutable repos, refs, commits, stacked changesets, 3-way stack rebasing, per-repo ACLs, scoped blob authorization (zero cross-tenant hash probing), durable sandbox manifests/overlays, and Smithers `pnpm`/`bun` package store manifests (`MetadataStoreSqlite`, `MetadataStoreSql`, `MetadataStoreMemory`).
-- **Signed Auth**: HMAC-SHA256 bearer tokens (`sh1.<payload>.<hmac>`) with constant-time verification, expiry, and repo scoping (fail-closed by default).
-- **Hub-to-Hub Sync**: any local Hub (`smithers-hub`) syncs commits and deduplicated blobs with any peer Hub (local or Cloudflare Workers) over HTTP, verifying manifest hashes and authoritative blob byte sizes.
-- **Formally Verified**: 16 zero-`sorry` Lean 4 theorems in [`formal/HubFormal/StateMachine.lean`](formal/HubFormal/StateMachine.lean) covering main-branch write protection, private repo/blob isolation, ACL revocation, atomic sandbox forks, CAS concurrency on commits & stack landing, and private-by-default peer sync.
+- **Injected `ObjectStore`**: Immutable SHA-256 content-addressed blobs & `SFS1` binary tree manifests with integrity verification on every `put`/`get` (`ObjectStoreDisk` with atomic temp+fsync+dir-fsync-chain, `ObjectStoreR2`, `ObjectStoreMemory`).
+- **Injected `MetadataStore`**: Atomic `createIfAbsent` and `compareAndSwap` across repos, refs, commits, stacked changesets, 3-way stack rebasing, per-repo ACLs, scoped blob authorization (zero cross-tenant hash probing), durable sandbox overlays, and shared `pnpm`/`bun` package store trees (`MetadataStoreSqlite` in WAL+FULL mode, `MetadataStoreSql`, `MetadataStoreMemory`).
+- **Signed Principal Security**: Fail-closed HMAC-SHA256 bearer tokens (`sh1.<payload>.<hmac>`) with constant-time `timingSafeEqual` verification, expiry checks, and repository scoping.
+- **Hub-to-Hub Sync**: Any local Hub (`smithers-hub`) syncs commits and deduplicated blobs with any peer Hub (local or Cloudflare Workers) over HTTP, verifying manifest hashes and authoritative blob byte sizes.
+- **Formally Verified**: 16 zero-`sorry`, zero-custom-axiom Lean 4 theorems in [`formal/HubFormal/StateMachine.lean`](formal/HubFormal/StateMachine.lean) covering main-branch write protection, private repo/blob isolation, ACL revocation, atomic sandbox forks, CAS concurrency on commits & stack landing, and private-by-default peer sync.
 
 ## Requirements
 
@@ -56,14 +61,36 @@ Run `node ./bin/hub-server.mjs --help` for all CLI flags (`--dir`, `--port`, `--
 | `POST /v1/sandboxes/:id/fork` | O(1) sandbox fork with automatic writable stack refs |
 | `PUT /v1/sandboxes/:id/overlay` | CAS-guarded durable overlay checkpoint |
 
-## Verification
+## Verification, Fuzzing, Benchmarks & Formal Proofs
+
+All six quality pillars are enforced locally and in [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
 
 ```bash
-pnpm run check          # Typecheck src and test with VibeLang
-pnpm run build          # Compile ESM + .d.ts to dist/esm/
-pnpm test               # Unit, security, concurrency, and 600-step fuzz suites
-(cd formal && lake build) # Machine-check all 16 Lean 4 theorems (0 sorry)
+# Typecheck & compile ESM + .d.ts
+pnpm run check
+pnpm run build
+
+# Unit, durability, HTTP/Worker, and fuzz test suites
+pnpm run test
+
+# Dedicated stateful (600-step) + adversarial (1,200+ randomized actor/blob/scope/CAS race) fuzzing
+pnpm run test:fuzz
+HUB_FUZZ_SEED=42 pnpm run test:fuzz
+
+# Reproducible latency/throughput benchmarks (warmup + p50/p95/p99/ops/sec)
+pnpm run bench              # Full benchmark suite
+pnpm run bench -- --smoke   # Fast CI smoke mode
+pnpm run bench -- --json    # Machine-readable JSON output
+
+# Machine-check all 16 Lean 4 theorems (0 sorry, 0 admit, 0 custom axioms)
+(cd formal && lake build)
 ```
+
+## Documentation
+
+- [`docs/architecture.md`](docs/architecture.md) — Blob scoping, changesets, principal security, durability, and formal proof mapping
+- [`AGENTS.md`](AGENTS.md) — Coding conventions, security invariants, and `jj` workflow
+- [`formal/HubFormal/StateMachine.lean`](formal/HubFormal/StateMachine.lean) — Lean 4 formal specification
 
 ## License
 

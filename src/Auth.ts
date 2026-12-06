@@ -33,7 +33,9 @@ function toBase64Url(buf: Uint8Array): string {
 function fromBase64Url(str: string): Buffer | undefined {
   if (!/^[A-Za-z0-9_-]+$/.test(str) || str.length % 4 === 1) return undefined
   const pad = str.length % 4 === 0 ? "" : "=".repeat(4 - (str.length % 4))
-  return Buffer.from(str.replace(/-/g, "+").replace(/_/g, "/") + pad, "base64")
+  const decoded = Buffer.from(str.replace(/-/g, "+").replace(/_/g, "/") + pad, "base64")
+  if (toBase64Url(decoded) !== str) return undefined
+  return decoded
 }
 
 export function assertValidAuthSecret(secret: string): void {

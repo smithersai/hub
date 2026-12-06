@@ -1,0 +1,91 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check-test-fuzz-bench:
+    name: Typecheck, Build, Test, Fuzz & Bench Smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Typecheck (VibeLang + TypeScript)
+        run: pnpm run check
+
+      - name: Build ESM + declarations
+        run: pnpm run build
+
+      - name: Unit, security, durability & fuzz tests
+        run: pnpm run test
+
+      - name: Adversarial fuzz suite
+        run: pnpm run test:fuzz
+
+      - name: Benchmark smoke
+        run: pnpm run bench -- --smoke
+
+      - name: CLI help smoke
+        run: node bin/hub-server.mjs --help >/dev/null
+
+  formal-verify:
+    name: Lean 4 Formal Verification (0 sorry)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Forbid sorry, admit, and custom axioms
+        run: |
+          node -e '
+            const fs = require("node:fs");
+            const files = ["formal/HubFormal.lean", "formal/HubFormal/StateMachine.lean"];
+            for (const f of files) {
+              const src = fs.readFileSync(f, "utf8")
+                .replace(/\/-[\s\S]*?-\//g, "")
+                .replace(/--.*$/gm, "");
+              if (/\b(sorry|admit)\b/.test(src)) {
+                console.error("Found sorry/admit in", f);
+                process.exit(1);
+              }
+              if (/^\s*axiom\b/m.test(src)) {
+                console.error("Found custom axiom in", f);
+                process.exit(1);
+              }
+            }
+            console.log("Lean 0-sorry / 0-axiom check passed");
+          '
+
+      - name: Setup Lean 4 (elan)
+        uses: leanprover/lean-action@v1
+        with:
+          lean-version-file: formal/lean-toolchain
+          lake-package-directory: formal
+          build: false
+
+      - name: Build and verify Lean 4 proofs
+        working-directory: formal
+        run: lake build

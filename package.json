@@ -73,7 +73,9 @@
     "build": "rm -rf dist && vibelang -p tsconfig.json",
     "check": "vibelang -p tsconfig.json --noEmit && vibelang -p tsconfig.test.json --noEmit",
     "test": "vitest run",
-    "test:watch": "vitest"
+    "test:fuzz": "vitest run test/fuzz.test.vibe test/adversarial.fuzz.test.vibe",
+    "test:watch": "vitest",
+    "bench": "node bench/run.ts"
   },
   "dependencies": {
     "vibelang-runtime": "0.0.3"

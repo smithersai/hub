@@ -1,0 +1,503 @@
+/**
+ * Adversarial security & concurrency fuzz suite for Layer 1 (`@smithers/hub`).
+ *
+ * Exercises 1,000+ randomized adversarial inputs per pillar using a deterministic
+ * xorshift32 PRNG (overrideable via `HUB_FUZZ_SEED`):
+ *   1. Actor names & signed HMAC-SHA256 tokens (injection, traversal, NUL, slash,
+ *      oversized, Unicode, bit-flipped signatures, scope escalation).
+ *   2. Blob hashes, manifest paths & mutated SFS1 binary frames.
+ *   3. Scope prefixes & SQLite literal prefix isolation (SQL LIKE wildcards `%`, `_`,
+ *      quotes, cross-tenant repo/blob prefix collisions).
+ *   4. Concurrent interleaved changeset commits, overlay checkpoints, and cross-tenant
+ *      exfiltration races on an async SqlExecutor (exactly 1 CAS winner, zero leaks).
+ */
+import { describe, expect, it } from "@effect/vitest"
+import {
+  decodeSfs1Manifest,
+  encodeSfs1Manifest,
+  handleHubRequest,
+  Hub,
+  HubLive,
+  MetadataStoreMemory,
+  MetadataStoreSql,
+  MetadataStoreSqlite,
+  normalizeManifestPath,
+  ObjectStoreMemory,
+  signAuthToken,
+  verifyAuthToken,
+  type SqlExecutor
+} from "../src/index.ts"
+import { kvList, kvPut, openHubSqlite } from "../src/internal/sqlite.ts"
+import {
+  genAdversarialActor,
+  genAdversarialBlobHash,
+  genEvilPath,
+  makeFuzzRng,
+  mutateSfs1Bytes,
+  readFuzzSeed,
+  tamperAuthToken,
+  VALID_ACTOR_RE,
+  VALID_SHA_RE
+} from "./fuzzGenerators.ts"
+
+const MemLayer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreMemory(), MetadataStoreMemory)))
+
+describe("@smithers/hub adversarial fuzz suite", () => {
+  it.effect("fuzzes 1,200+ randomized actor names and HMAC auth tokens with zero injection or forgery", () => {
+    provide MemLayer {
+      const rng = sync((read, mk) => mk(read() ^ 0x1111), readFuzzSeed, makeFuzzRng)
+      const secret = "adversarial-fuzz-hmac-secret-2026-0123456789"
+      const now = 1_760_000_000_000
+
+      Hub.createRepo({ actor: "owner", org: "tenant-a", name: "secret", visibility: "private" })
+      const secretBytes = sync(() => new TextEncoder().encode("tenant-a-confidential-payload"))
+      const secretSha = Hub.putBlob("owner", secretBytes)
+      Hub.commit({
+        actor: "owner",
+        repoId: "tenant-a/secret",
+        targetRef: "main",
+        message: "seed secret",
+        delta: [{ path: "secret.txt", op: "put", mode: 0o100644, size: secretBytes.byteLength, sha256: secretSha }]
+      })
+
+      let invalidActorsRejected = 0
+      let validActorsAccepted = 0
+      let forgedTokensRejected = 0
+      let httpRejected = 0
+      let crossTenantDenied = 0
+
+      for (let i = 0; i < 1200; i++) {
+        const candidateActor = sync((gen, r, idx) => gen(r, idx), genAdversarialActor, rng, i)
+        const isValid = sync((re, a) => re.test(a), VALID_ACTOR_RE, candidateActor)
+        const blobData = sync((idx) => new TextEncoder().encode(`actor-fuzz-${idx}`), i)
+
+        if (!isValid) {
+          const signThrew = sync(
+            (signFn, sec, a, n) => {
+              try {
+                signFn(sec, { actor: a, iatMs: n, expMs: n + 60_000 })
+                return false
+              } catch {
+                return true
+              }
+            },
+            signAuthToken,
+            secret,
+            candidateActor,
+            now
+          )
+          expect(signThrew).toBe(true)
+
+          const putExit = exit(Hub.putBlob(candidateActor, blobData))
+          expect(Exit.isFailure(putExit)).toBe(true)
+
+          const safeHeader = sync((a) => /^[\x21-\x7e]+$/.test(a), candidateActor)
+          if (safeHeader) {
+            const req = sync(
+              (a) =>
+                new Request("http://hub.local/v1/repos", {
+                  method: "POST",
+                  headers: { "x-smithers-actor": a, "content-type": "application/json" },
+                  body: JSON.stringify({ org: "f", name: "r" })
+                }),
+              candidateActor
+            )
+            const res = handleHubRequest(req, { allowUnsignedDevActor: true })
+            expect(res.status).toBeGreaterThanOrEqual(400)
+            httpRejected += 1
+          }
+          invalidActorsRejected += 1
+        } else {
+          const tok = sync(
+            (signFn, sec, a, n) => signFn(sec, { actor: a, iatMs: n, expMs: n + 60_000, repos: ["tenant-b/open"] }),
+            signAuthToken,
+            secret,
+            candidateActor,
+            now
+          )
+          const verified = sync((verFn, sec, t, n) => verFn(sec, t, n + 500), verifyAuthToken, secret, tok, now)
+          expect(verified.ok).toBe(true)
+
+          const tampered = sync((tamp, t, r) => tamp(t, r), tamperAuthToken, tok, rng)
+          const forged = sync((verFn, sec, t, n) => verFn(sec, t, n + 500), verifyAuthToken, secret, tampered, now)
+          expect(forged.ok).toBe(false)
+          forgedTokensRejected += 1
+
+          if (candidateActor !== "owner") {
+            expect(Exit.isFailure(exit(Hub.getBlob(candidateActor, secretSha)))).toBe(true)
+            expect(Exit.isFailure(exit(Hub.resolveRef(candidateActor, "tenant-a/secret", "main")))).toBe(true)
+            crossTenantDenied += 1
+          }
+          validActorsAccepted += 1
+        }
+      }
+
+      expect(invalidActorsRejected).toBeGreaterThanOrEqual(700)
+      expect(validActorsAccepted).toBeGreaterThanOrEqual(200)
+      expect(forgedTokensRejected).toBeGreaterThanOrEqual(200)
+      expect(httpRejected).toBeGreaterThanOrEqual(200)
+      expect(crossTenantDenied).toBeGreaterThanOrEqual(200)
+    }
+  })
+
+  it.effect("fuzzes 1,200+ randomized blob hashes, paths, and mutated SFS1 binary frames", () => {
+    provide MemLayer {
+      const rng = sync((read, mk) => mk(read() ^ 0x2222), readFuzzSeed, makeFuzzRng)
+      Hub.createRepo({ actor: "alice", org: "org-a", name: "vault", visibility: "private" })
+      const seedBytes = sync(() => new TextEncoder().encode("vault-blob-data"))
+      const vaultSha = Hub.putBlob("alice", seedBytes)
+      Hub.commit({
+        actor: "alice",
+        repoId: "org-a/vault",
+        targetRef: "main",
+        message: "vault commit",
+        delta: [{ path: "a/b.txt", op: "put", mode: 0o100644, size: seedBytes.byteLength, sha256: vaultSha }]
+      })
+
+      const validSfs1 = sync(
+        (encFn, sha) =>
+          encFn([
+            { path: "src/index.ts", kind: "file", mode: 0o100644, size: 15, sha256: sha },
+            { path: "link", kind: "symlink", mode: 0o120777, size: 12, sha256: "0".repeat(64), target: "src/index.ts" }
+          ]),
+        encodeSfs1Manifest,
+        vaultSha
+      )
+
+      let invalidHashRejected = 0
+      let validUnknownHashDenied = 0
+      let badPathRejected = 0
+      let corruptedSfs1Rejected = 0
+
+      for (let i = 0; i < 1200; i++) {
+        const candidateHash = sync((gen, r, realSha) => gen(r, realSha), genAdversarialBlobHash, rng, vaultSha)
+        const res = exit(Hub.getBlob("mallory", candidateHash))
+        expect(Exit.isFailure(res)).toBe(true)
+        if (sync((re, h) => re.test(h), VALID_SHA_RE, candidateHash)) {
+          validUnknownHashDenied += 1
+        } else {
+          invalidHashRejected += 1
+        }
+
+        if (i < 400) {
+          const evilPath = sync((gen, r, idx) => gen(r, idx), genEvilPath, rng, i)
+          const threw = sync(
+            (normFn, p) => {
+              try {
+                normFn(p)
+                return false
+              } catch {
+                return true
+              }
+            },
+            normalizeManifestPath,
+            evilPath
+          )
+          expect(threw).toBe(true)
+          badPathRejected += 1
+
+          const mutated = sync((mut, base, r) => mut(base, r), mutateSfs1Bytes, validSfs1, rng)
+          const outcome = sync(
+            (decFn, encFn, buf) => {
+              try {
+                const decoded = decFn(buf)
+                encFn(decoded)
+                return "valid"
+              } catch {
+                return "rejected"
+              }
+            },
+            decodeSfs1Manifest,
+            encodeSfs1Manifest,
+            mutated
+          )
+          if (outcome === "rejected") corruptedSfs1Rejected += 1
+        }
+      }
+
+      expect(invalidHashRejected).toBeGreaterThanOrEqual(500)
+      expect(validUnknownHashDenied).toBeGreaterThanOrEqual(300)
+      expect(badPathRejected).toBe(400)
+      expect(corruptedSfs1Rejected).toBeGreaterThanOrEqual(250)
+    }
+  })
+
+  it.effect("fuzzes 1,200+ scope prefixes and SQLite literal prefix matching with zero cross-tenant leaks", () => {
+    const sqlite = sync((openFn) => openFn(":memory:"), openHubSqlite)
+    try {
+      const rng = sync((read, mk) => mk(read() ^ 0x3333), readFuzzSeed, makeFuzzRng)
+      const wildcardPrefixes = ["a_b", "a%b", "org_1", "org1", "org%1", "t'1", "t\"1", "t\\1", "x_y_z", "xAyBz"] as const
+      sync(
+        (putFn, db, prefixes) => {
+          for (const p of prefixes) {
+            putFn(db, "scope_fuzz", `${p}/repo`, JSON.stringify({ prefix: p }))
+            putFn(db, "scope_fuzz", `${p}-extra/repo`, JSON.stringify({ prefix: `${p}-extra` }))
+          }
+        },
+        kvPut,
+        sqlite,
+        wildcardPrefixes
+      )
+
+      let sqliteChecks = 0
+      for (let i = 0; i < 600; i++) {
+        const target = sync((r, list) => r.pick(list), rng, wildcardPrefixes)
+        const queryPrefix = `${target}/`
+        const rows = sync((listFn, db, pref) => listFn(db, "scope_fuzz", pref), kvList, sqlite, queryPrefix)
+        expect(rows.length).toBe(1)
+        const parsed = sync((r) => JSON.parse(r) as { prefix: string }, rows[0]!)
+        expect(parsed.prefix).toBe(target)
+        sqliteChecks += 1
+      }
+      expect(sqliteChecks).toBe(600)
+    } finally {
+      sync((db) => db.close(), sqlite)
+    }
+
+    const sqliteLayer = HubLive.pipe(
+      Layer.provide(Layer.mergeAll(ObjectStoreMemory(), MetadataStoreSqlite(":memory:")))
+    )
+    provide sqliteLayer {
+      const rng = sync((read, mk) => mk(read() ^ 0x4444), readFuzzSeed, makeFuzzRng)
+      const tenants = [
+        { org: "acme_1", name: "core", actor: "alice_1" },
+        { org: "acmeX1", name: "core", actor: "alice_2" },
+        { org: "acme-1", name: "core", actor: "alice_3" },
+        { org: "acme_10", name: "core", actor: "alice_4" },
+        { org: "beta_org", name: "vault", actor: "bob_1" },
+        { org: "betaXorg", name: "vault", actor: "bob_2" }
+      ] as const
+
+      const blobByTenant = sync(() => new Map<string, string>())
+      for (const t of tenants) {
+        Hub.createRepo({ actor: t.actor, org: t.org, name: t.name, visibility: "private" })
+        const repoId = `${t.org}/${t.name}`
+        const data = sync((id) => new TextEncoder().encode(`secret-for-${id}`), repoId)
+        const sha = Hub.putBlob(t.actor, data)
+        Hub.commit({
+          actor: t.actor,
+          repoId,
+          targetRef: "main",
+          message: `init ${repoId}`,
+          delta: [{ path: "secret.txt", op: "put", mode: 0o100644, size: data.byteLength, sha256: sha }]
+        })
+        sync((m, id, h) => m.set(id, h), blobByTenant, repoId, sha)
+      }
+
+      let scopeChecks = 0
+      for (let i = 0; i < 600; i++) {
+        const caller = sync((r, list) => r.pick(list), rng, tenants)
+        const target = sync((r, list) => r.pick(list), rng, tenants)
+        const callerRepo = `${caller.org}/${caller.name}`
+        const targetRepo = `${target.org}/${target.name}`
+        const targetSha = sync((m, id) => m.get(id)!, blobByTenant, targetRepo)
+
+        const visible = Hub.listRepos(caller.actor, [callerRepo])
+        expect(visible.map((r) => r.id)).toEqual([callerRepo])
+
+        const blobExit = exit(Hub.getBlob(caller.actor, targetSha, [callerRepo]))
+        expect(Exit.isSuccess(blobExit)).toBe(callerRepo === targetRepo)
+
+        const rawExit = exit(Hub.getBlob(caller.actor, targetSha))
+        expect(Exit.isSuccess(rawExit)).toBe(callerRepo === targetRepo)
+        scopeChecks += 1
+      }
+      expect(scopeChecks).toBe(600)
+    }
+  })
+
+  it.live("fuzzes 300 concurrent interleaved changeset CAS races (1,200+ ops) with exactly 1 winner and zero leaks", () => {
+    const rng = sync((read, mk) => mk(read() ^ 0x5555), readFuzzSeed, makeFuzzRng)
+    const kv = sync(() => new Map<string, string>())
+    const asyncSql: SqlExecutor = sync(
+      (m, r) => {
+        const jitter = async () => {
+          const ticks = 1 + r.int(3)
+          for (let t = 0; t < ticks; t++) await Promise.resolve()
+        }
+        return {
+          async get(ns: string, k: string) {
+            await jitter()
+            return m.get(`${ns}:${k}`)
+          },
+          async put(ns: string, k: string, v: string) {
+            await jitter()
+            m.set(`${ns}:${k}`, v)
+          },
+          async createIfAbsent(ns: string, k: string, v: string) {
+            await jitter()
+            const key = `${ns}:${k}`
+            if (m.has(key)) return false
+            m.set(key, v)
+            return true
+          },
+          async compareAndSwap(ns: string, k: string, exp: string | undefined, next: string) {
+            await jitter()
+            const key = `${ns}:${k}`
+            if (m.get(key) !== exp) return false
+            m.set(key, next)
+            return true
+          },
+          async del(ns: string, k: string) {
+            await jitter()
+            m.delete(`${ns}:${k}`)
+          },
+          async list(ns: string, p?: string) {
+            await jitter()
+            const pref = `${ns}:${p ?? ""}`
+            return Array.from(m.entries())
+              .filter(([k]) => k.startsWith(pref))
+              .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+              .map(([, v]) => v)
+          }
+        }
+      },
+      kv,
+      rng
+    )
+
+    const asyncLayer = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreMemory(), MetadataStoreSql(asyncSql))))
+
+    provide asyncLayer {
+      Hub.createRepo({ actor: "m1", org: "race", name: "shared", visibility: "private" })
+      Hub.grantRole({ actor: "m1", repoId: "race/shared", targetActor: "m2", role: "maintainer" })
+      Hub.grantRole({ actor: "m1", repoId: "race/shared", targetActor: "m3", role: "maintainer" })
+      Hub.createRepo({ actor: "outsider", org: "race", name: "public", visibility: "public" })
+
+      const sbx = Hub.createSandbox({
+        actor: "m1",
+        mounts: [{ repoId: "race/shared", ref: "main" }],
+        allowedActors: ["m2", "m3"]
+      })
+
+      let commitRaces = 0
+      let overlayRaces = 0
+      let exfilAttemptsBlocked = 0
+      let expectedOverlayGen = sbx.generation
+
+      for (let round = 0; round < 300; round++) {
+        const head = Hub.resolveRef("m1", "race/shared", "main")
+        const b1 = sync((n) => new TextEncoder().encode(`w1-${n}`), round)
+        const b2 = sync((n) => new TextEncoder().encode(`w2-${n}`), round)
+        const b3 = sync((n) => new TextEncoder().encode(`w3-${n}`), round)
+        const s1 = Hub.putBlob("m1", b1)
+        const s2 = Hub.putBlob("m2", b2)
+        const s3 = Hub.putBlob("m3", b3)
+
+        const [r1, r2, r3, exfil] = await.all([
+          do {
+            const c = Hub.commit({
+              actor: "m1",
+              repoId: "race/shared",
+              targetRef: "main",
+              expectedHeadCommitId: head.commitId,
+              message: `race ${round} m1`,
+              delta: [{ path: `r${round % 10}.txt`, op: "put", mode: 0o100644, size: b1.byteLength, sha256: s1 }]
+            })
+            const out: { ok: true; commitId: string; sha: string } | { ok: false; tag: string } = {
+              ok: true,
+              commitId: c.commitId,
+              sha: s1
+            }
+            out
+          } catch (e) => ({ ok: false as const, tag: e._tag }),
+          do {
+            const c = Hub.commit({
+              actor: "m2",
+              repoId: "race/shared",
+              targetRef: "main",
+              expectedHeadCommitId: head.commitId,
+              message: `race ${round} m2`,
+              delta: [{ path: `r${round % 10}.txt`, op: "put", mode: 0o100644, size: b2.byteLength, sha256: s2 }]
+            })
+            const out: { ok: true; commitId: string; sha: string } | { ok: false; tag: string } = {
+              ok: true,
+              commitId: c.commitId,
+              sha: s2
+            }
+            out
+          } catch (e) => ({ ok: false as const, tag: e._tag }),
+          do {
+            const c = Hub.commit({
+              actor: "m3",
+              repoId: "race/shared",
+              targetRef: "main",
+              expectedHeadCommitId: head.commitId,
+              message: `race ${round} m3`,
+              delta: [{ path: `r${round % 10}.txt`, op: "put", mode: 0o100644, size: b3.byteLength, sha256: s3 }]
+            })
+            const out: { ok: true; commitId: string; sha: string } | { ok: false; tag: string } = {
+              ok: true,
+              commitId: c.commitId,
+              sha: s3
+            }
+            out
+          } catch (e) => ({ ok: false as const, tag: e._tag }),
+          do {
+            Hub.commit({
+              actor: "outsider",
+              repoId: "race/public",
+              targetRef: "main",
+              message: `exfil ${round}`,
+              delta: [{ path: "stolen.txt", op: "put", mode: 0o100644, size: b1.byteLength, sha256: s1 }]
+            })
+            "LEAKED"
+          } catch (e) => e._tag
+        ])
+
+        const writers = [r1, r2, r3]
+        const winners = writers.filter((w) => w.ok)
+        const losers = writers.filter((w) => !w.ok)
+        expect(winners.length).toBe(1)
+        expect(losers.length).toBe(2)
+        for (const l of losers) {
+          if (!l.ok) expect(l.tag).toBe("HubConflictError")
+        }
+        expect(exfil).toBe("HubPermissionError")
+        exfilAttemptsBlocked += 1
+
+        const afterHead = Hub.resolveRef("m1", "race/shared", "main")
+        const winner = winners[0]!
+        if (winner.ok) {
+          expect(afterHead.commitId).toBe(winner.commitId)
+          expect(Exit.isFailure(exit(Hub.getBlob("outsider", winner.sha)))).toBe(true)
+        }
+        commitRaces += 1
+
+        if (round % 3 === 0) {
+          const [o1, o2] = await.all([
+            do {
+              const s = Hub.saveOverlay({
+                actor: "m1",
+                sandboxId: sbx.sandboxId,
+                expectedGeneration: expectedOverlayGen,
+                overlay: [{ repoId: "race/shared", path: "ov.txt", op: "put", mode: 0o100644, size: b1.byteLength, sha256: s1 }]
+              })
+              const out: { ok: true; gen: number } | { ok: false; tag: string } = { ok: true, gen: s.generation }
+              out
+            } catch (e) => ({ ok: false as const, tag: e._tag }),
+            do {
+              const s = Hub.saveOverlay({
+                actor: "m2",
+                sandboxId: sbx.sandboxId,
+                expectedGeneration: expectedOverlayGen,
+                overlay: [{ repoId: "race/shared", path: "ov.txt", op: "put", mode: 0o100644, size: b2.byteLength, sha256: s2 }]
+              })
+              const out: { ok: true; gen: number } | { ok: false; tag: string } = { ok: true, gen: s.generation }
+              out
+            } catch (e) => ({ ok: false as const, tag: e._tag })
+          ])
+          const ovWinners = [o1, o2].filter((x) => x.ok)
+          expect(ovWinners.length).toBe(1)
+          expectedOverlayGen += 1
+          if (ovWinners[0]!.ok) expect(ovWinners[0]!.gen).toBe(expectedOverlayGen)
+          overlayRaces += 1
+        }
+      }
+
+      expect(commitRaces).toBe(300)
+      expect(overlayRaces).toBe(100)
+      expect(exfilAttemptsBlocked).toBe(300)
+    }
+  })
+})
