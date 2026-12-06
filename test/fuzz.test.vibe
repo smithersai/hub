@@ -72,7 +72,7 @@ describe("@smithers/hub property & fuzz invariants", () => {
             Hub.commit({
               actor,
               repoId,
-              targetRef: "main",
+              targetRef: step % 2 === 0 ? "main" : "refs/heads/main",
               message: `step ${step}`,
               delta: [{ path: `f${step % 5}.txt`, op: "put", mode: 0o100644, size: bytes.byteLength, sha256: sha }]
             })

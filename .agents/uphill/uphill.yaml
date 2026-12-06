@@ -1,0 +1,8 @@
+verification:
+  title: Safety review coverage
+  description: Track changed or unreviewed production modules.
+  run: python3 scripts/check-safety-audit.py
+  audit-drift:
+    description: Require a current safety review for every production module.
+    better: lower
+    poor: 1

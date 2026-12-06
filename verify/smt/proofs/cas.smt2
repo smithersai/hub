@@ -1,0 +1,11 @@
+(set-logic QF_LIA)
+; One existing (namespace,key) row. Values abstract JSON text by equality.
+(declare-const current Int)
+(declare-const expected Int)
+(declare-const replacement Int)
+(define-fun won () Bool (= current expected))
+(define-fun after () Int (ite won replacement current))
+(assert (and won (distinct expected replacement)))
+(check-sat)
+(assert (= after expected))
+(check-sat)

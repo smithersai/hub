@@ -1,0 +1,13 @@
+name: Uphill
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+jobs:
+  metrics:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: wevm/uphill@v0.0.14
+        with:
+          comment: false
+          args: --require-targets

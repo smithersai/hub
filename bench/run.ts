@@ -9,6 +9,7 @@
  *   pnpm run bench -- --smoke
  *   pnpm run bench -- --json
  */
+import assert from "node:assert/strict"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import {
@@ -33,6 +34,7 @@ interface BenchResult {
   readonly p50Us: number
   readonly p95Us: number
   readonly p99Us: number
+  readonly iqrUs: number
   readonly meanUs: number
   readonly opsPerSec: number
 }
@@ -57,14 +59,18 @@ async function measure(
     await fn(i)
   }
   const timesNs: Array<number> = new Array(samples)
-  let totalNs = 0
   for (let i = 0; i < samples; i++) {
     const start = process.hrtime.bigint()
     await fn(i)
     const elapsed = Number(process.hrtime.bigint() - start)
     timesNs[i] = elapsed
-    totalNs += elapsed
   }
+  return summarize(name, warmup, timesNs)
+}
+
+function summarize(name: string, warmup: number, timesNs: number[]): BenchResult {
+  const samples = timesNs.length
+  const totalNs = timesNs.reduce((a, b) => a + b, 0)
   timesNs.sort((a, b) => a - b)
   const toUs = (ns: number) => ns / 1_000
   const meanNs = totalNs / samples
@@ -77,6 +83,7 @@ async function measure(
     p50Us: toUs(percentile(timesNs, 50)),
     p95Us: toUs(percentile(timesNs, 95)),
     p99Us: toUs(percentile(timesNs, 99)),
+    iqrUs: toUs(percentile(timesNs, 75) - percentile(timesNs, 25)),
     meanUs: toUs(meanNs),
     opsPerSec
   }
@@ -159,12 +166,25 @@ async function main(): Promise<void> {
   const runtime = await Effect.runPromise(Effect.provide(hubBench, layer))
   const { hub, payloads, preloadedShas } = runtime
 
-  results.push(
-    await measure("blob_put_and_scope_record_2KiB", n(100, 15), n(1_000, 80), async (i) => {
-      const payload = makePayload(2048, 50_000 + i)
-      sink = await Effect.runPromise(hub.putBlob("will", payload))
-    })
-  )
+  const putWarmup = n(100, 15)
+  const putSamples = n(1_000, 80)
+  const firstWrite: number[] = []
+  const repeatWrite: number[] = []
+  for (let i = 0; i < putWarmup + putSamples; i++) {
+    const fresh = makePayload(2048, 50_000 + i)
+    const stored = payloads[i % payloads.length]!
+    for (const isFresh of i % 2 === 0 ? [true, false] : [false, true]) {
+      const payload = isFresh ? fresh : stored
+      const expected = sha256Hex(payload)
+      const start = process.hrtime.bigint()
+      const actual = await Effect.runPromise(hub.putBlob("will", payload))
+      const elapsed = Number(process.hrtime.bigint() - start)
+      assert.equal(actual, expected)
+      if (i >= putWarmup) (isFresh ? firstWrite : repeatWrite).push(elapsed)
+    }
+  }
+  results.push(summarize("blob_first_put_2KiB", putWarmup, firstWrite))
+  results.push(summarize("blob_repeat_put_2KiB", putWarmup, repeatWrite))
 
   results.push(
     await measure("blob_scoped_authorized_get_2KiB", n(150, 20), n(1_500, 100), async (i) => {
@@ -222,6 +242,13 @@ async function main(): Promise<void> {
   const encodedTree = encodeSfs1Manifest(baseEntries)
   const oursEntries = baseEntries.map((e, i) => (i === 3 ? { ...e, sha256: preloadedShas[55]! } : e))
   const theirsEntries = baseEntries.map((e, i) => (i === 42 ? { ...e, sha256: preloadedShas[56]! } : e))
+
+  assert.deepEqual(encodeSfs1Manifest(decodeSfs1Manifest(encodedTree)), encodedTree)
+  const expectedMerge = baseEntries.map((entry, i) => i === 3 ? oursEntries[i]! : i === 42 ? theirsEntries[i]! : entry)
+  const parity = threeWayMergeTrees(baseEntries, oursEntries, theirsEntries)
+  assert.deepEqual(parity.conflicts, [])
+  assert.equal(parity.ok, true)
+  assert.deepEqual(encodeSfs1Manifest(parity.merged), encodeSfs1Manifest(expectedMerge))
 
   results.push(
     await measure("sfs1_manifest_encode_decode_50", n(100, 15), n(1_000, 80), () => {
@@ -301,12 +328,12 @@ async function main(): Promise<void> {
   )
   process.stdout.write(`${"-".repeat(102)}\n`)
   process.stdout.write(
-    `${"Benchmark".padEnd(36)} ${"Samples".padStart(7)} ${"p50 (us)".padStart(11)} ${"p95 (us)".padStart(11)} ${"p99 (us)".padStart(11)} ${"ops/sec".padStart(14)}\n`
+    `${"Benchmark".padEnd(36)} ${"Samples".padStart(7)} ${"p50 (us)".padStart(11)} ${"p95 (us)".padStart(11)} ${"p99 (us)".padStart(11)} ${"IQR (us)".padStart(11)} ${"ops/sec".padStart(14)}\n`
   )
   process.stdout.write(`${"-".repeat(102)}\n`)
   for (const r of results) {
     process.stdout.write(
-      `${r.name.padEnd(36)} ${String(r.samples).padStart(7)} ${r.p50Us.toFixed(1).padStart(11)} ${r.p95Us.toFixed(1).padStart(11)} ${r.p99Us.toFixed(1).padStart(11)} ${Math.round(r.opsPerSec).toLocaleString("en-US").padStart(14)}\n`
+      `${r.name.padEnd(36)} ${String(r.samples).padStart(7)} ${r.p50Us.toFixed(1).padStart(11)} ${r.p95Us.toFixed(1).padStart(11)} ${r.p99Us.toFixed(1).padStart(11)} ${r.iqrUs.toFixed(1).padStart(11)} ${Math.round(r.opsPerSec).toLocaleString("en-US").padStart(14)}\n`
     )
   }
   process.stdout.write(`${"-".repeat(102)}\n`)

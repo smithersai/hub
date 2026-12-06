@@ -47,7 +47,7 @@ describe("@smithers/hub adversarial fuzz suite", () => {
     provide MemLayer {
       const rng = sync((read, mk) => mk(read() ^ 0x1111), readFuzzSeed, makeFuzzRng)
       const secret = "adversarial-fuzz-hmac-secret-2026-0123456789"
-      const now = 1_760_000_000_000
+      const now = Clock.currentTimeMillis()
 
       Hub.createRepo({ actor: "owner", org: "tenant-a", name: "secret", visibility: "private" })
       const secretBytes = sync(() => new TextEncoder().encode("tenant-a-confidential-payload"))
@@ -119,6 +119,13 @@ describe("@smithers/hub adversarial fuzz suite", () => {
           expect(verified.ok).toBe(true)
 
           const tampered = sync((tamp, t, r) => tamp(t, r), tamperAuthToken, tok, rng)
+          const signedRequest = sync((token) => new Request("http://hub.local/v1/repos", {
+            method: "POST",
+            headers: { authorization: "Bearer " + token, "x-smithers-actor": "owner" },
+            body: JSON.stringify({ org: "tenant-a", name: "unsigned" })
+          }), tampered)
+          const denied = handleHubRequest(signedRequest, { authSecret: secret })
+          expect(denied.status).toBe(401)
           const forged = sync((verFn, sec, t, n) => verFn(sec, t, n + 500), verifyAuthToken, secret, tampered, now)
           expect(forged.ok).toBe(false)
           forgedTokensRejected += 1

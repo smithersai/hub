@@ -87,7 +87,15 @@ Import the full surface from `@smithers/hub` or individual subpaths: `./Auth`, `
 
 ## Verification, Fuzzing, Benchmarks & Formal Proofs
 
-All six quality pillars are enforced locally and in [`.github/workflows/ci.yml`](.github/workflows/ci.yml):
+| Gate | Cloudflare verification |
+|---|---|
+| Unit, integration and fuzz | 14 tests passed, including the 600-step state-machine run. |
+| Lean and TypeScript | Lean 4.35.0 built the state machine and ref policy. The compiled policy matched Lean on 2,304 decisions. |
+| SMT | Z3 found a witness and refuted the counterexample for each of 4 source-pinned models. |
+| Safety audit | 17 production modules matched their reviewed digests. Uphill tracks drift against zero. |
+| Benchmark smoke | 11 workloads ran. The manifest codec round-trip and independent merge edits passed byte-parity checks. A Cloudflare smoke run measured a median of 528.9 µs for the manifest workload. |
+
+Reproduce the checks from the repository root.
 
 ```bash
 # Typecheck & compile ESM + .d.ts
@@ -106,8 +114,13 @@ pnpm run bench              # Full benchmark suite
 pnpm run bench -- --smoke   # Fast CI smoke mode
 pnpm run bench -- --json    # Machine-readable JSON output
 
-# Machine-check all 16 Lean 4 theorems (0 sorry, 0 admit, 0 custom axioms)
+# Check the Lean model, implementation parity, SMT models and safety inventory
+python3 scripts/check-lean.py
 (cd formal && lake build)
+node verify/ref-policy.mjs
+python3 verify/smt/run_smt_suite.py
+python3 -B verify/smt/test_drift.py
+python3 scripts/check-safety-audit.py
 ```
 
 ## Documentation

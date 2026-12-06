@@ -1,0 +1,2 @@
+verification:
+  audit-drift: { baseline: 0, target: 0 }

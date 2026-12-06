@@ -1,3 +1,5 @@
+import HubFormal.RefPolicy
+
 /-
   HubFormal.StateMachine — Machine-checked Lean 4 reference model for Layer 1 (`@smithers/hub`).
 
@@ -18,12 +20,6 @@ abbrev RefName := String
 abbrev CommitId := String
 abbrev BlobHash := String
 abbrev SandboxId := String
-
-inductive Role where
-  | maintainer
-  | contributor
-  | viewer
-  deriving DecidableEq, Repr
 
 inductive Visibility where
   | pub
@@ -72,12 +68,6 @@ def resolveRole (st : HubState) (repo : Repo) (actor : Actor) : Option Role :=
     | Visibility.pub => some Role.viewer
     | Visibility.priv => none
 
-def canWriteRef (role : Role) (defaultBranch : RefName) (ref : RefName) : Bool :=
-  match role with
-  | Role.maintainer => true
-  | Role.contributor => ref != defaultBranch
-  | Role.viewer => false
-
 def canReadRepo (st : HubState) (repoId : RepoId) (actor : Actor) : Bool :=
   match st.repos repoId with
   | none => false
@@ -96,7 +86,7 @@ def commit (st : HubState) (actor : Actor) (repoId : RepoId) (targetRef : RefNam
     match resolveRole st repo actor with
     | none => none
     | some role =>
-      if !canWriteRef role repo.defaultBranch targetRef then none
+      if !canWriteRef actor role repo.defaultBranch targetRef then none
       else
         match expectedHead with
         | some exp =>
@@ -125,7 +115,7 @@ def forkMount (st : HubState) (actor : Actor) (newId : SandboxId) (m : SandboxMo
     match resolveRole st repo actor with
     | none => none
     | some role =>
-      if canWriteRef role repo.defaultBranch m.ref then
+      if canWriteRef actor role repo.defaultBranch m.ref then
         some { m with writable := true }
       else
         some { m with ref := s!"stacks/{actor}/{newId}", writable := true }
@@ -151,8 +141,8 @@ def forkSandbox (st : HubState) (actor : Actor) (srcId newId : SandboxId) : Opti
 /-! ## Machine-Checked Security & Consistency Theorems -/
 
 /-- Theorem 1: Writing directly to `defaultBranch` (`main`) is permitted iff role is `maintainer`. -/
-theorem main_write_iff_maintainer (role : Role) (defaultBranch : RefName) :
-    canWriteRef role defaultBranch defaultBranch = true ↔ role = Role.maintainer := by
+theorem main_write_iff_maintainer (actor : Actor) (role : Role) (defaultBranch : RefName) :
+    canWriteRef actor role defaultBranch defaultBranch = true ↔ role = Role.maintainer := by
   cases role <;> simp [canWriteRef]
 
 /-- Theorem 2: No non-maintainer can ever commit directly to `repo.defaultBranch`. -/
@@ -228,7 +218,7 @@ theorem cas_prevents_lost_update (st : HubState) (actor : Actor) (repoId : RepoI
     | none => rfl
     | some role =>
       dsimp only
-      by_cases hw : canWriteRef role repo.defaultBranch ref = true
+      by_cases hw : canWriteRef actor role repo.defaultBranch ref = true
       · simp [hw, href, hne]
       · simp [hw]
 

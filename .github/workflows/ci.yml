@@ -59,25 +59,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Forbid sorry, admit, and custom axioms
-        run: |
-          node -e '
-            const fs = require("node:fs");
-            const files = ["formal/HubFormal.lean", "formal/HubFormal/StateMachine.lean"];
-            for (const f of files) {
-              const src = fs.readFileSync(f, "utf8")
-                .replace(/\/-[\s\S]*?-\//g, "")
-                .replace(/--.*$/gm, "");
-              if (/\b(sorry|admit)\b/.test(src)) {
-                console.error("Found sorry/admit in", f);
-                process.exit(1);
-              }
-              if (/^\s*axiom\b/m.test(src)) {
-                console.error("Found custom axiom in", f);
-                process.exit(1);
-              }
-            }
-            console.log("Lean 0-sorry / 0-axiom check passed");
-          '
+        run: python3 scripts/check-lean.py
 
       - name: Setup Lean 4 (elan)
         uses: leanprover/lean-action@v1

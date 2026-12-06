@@ -113,7 +113,7 @@ Crucially, `publishCommitAtomic` verifies provenance and authoritative blob byte
 
 ## 7. Formal Specification (`formal/HubFormal/StateMachine.lean`)
 
-The core state machine is mechanized in Lean 4 (`formal/lean-toolchain`: `leanprover/lean4:v4.32.0`) with **16 zero-`sorry`, zero-custom-axiom theorems** verified by `(cd formal && lake build)`:
+The core state machine is mechanized in Lean 4 (`formal/lean-toolchain`: `leanprover/lean4:v4.35.0`) with **16 zero-`sorry`, zero-custom-axiom theorems** verified by `(cd formal && lake build)`:
 
 | # | Theorem | Enforced Invariant |
 | --- | --- | --- |

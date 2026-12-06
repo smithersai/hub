@@ -1,0 +1,24 @@
+name: Verification
+on: [push, pull_request]
+jobs:
+  models:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y z3
+      - run: python3 scripts/check-safety-audit.py
+      - run: python3 verify/smt/run_smt_suite.py
+      - run: python3 -B verify/smt/test_drift.py
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - run: pnpm install --frozen-lockfile && pnpm run build
+      - uses: leanprover/lean-action@v1
+        with:
+          lake-package-directory: formal
+          auto-config: false
+          build: true
+      - run: node verify/ref-policy.mjs

@@ -7,7 +7,7 @@ const leanVerify = CiJob.make("lean-zero-sorry", {
   steps: [
     {
       name: "forbid-sorry-and-admit",
-      run: "node -e 'const fs = process.getBuiltinModule(\"node:fs\"); const files = [\"formal/HubFormal.lean\", \"formal/HubFormal/StateMachine.lean\"]; for (const f of files) { const src = fs.readFileSync(f, \"utf8\").replace(/\\/-[\\s\\S]*?-\\//g, \"\").replace(/--.*$/gm, \"\"); if (/\\b(sorry|admit)\\b/.test(src)) { console.error(\"Found sorry/admit in\", f); process.exit(1); } } console.log(\"Lean 0-sorry check passed\");'"
+      run: "python3 scripts/check-lean.py"
     },
     {
       name: "lake-build",
