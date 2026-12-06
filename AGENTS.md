@@ -44,4 +44,6 @@ pnpm run bench -- --smoke # Fast latency/throughput smoke benchmark
 - `src/Http.vibe` + `src/CloudflareWorker.vibe` — HTTP gateway, `BCH1` batch endpoint, Worker entrypoint
 - `formal/HubFormal/StateMachine.lean` — Machine-checked Lean 4 specification (16 theorems)
 - `bench/run.ts` — Reproducible warmup + p50/p95/p99/ops/sec benchmark harness
+- `docs/architecture.md` — Technical architecture, blob scoping, durability, and formal proof mapping
+- `.smithers/factory.json` — Durable `gardening` and `formal-verify` Smithers factory flows
 - `test/` — Behavioral unit/integration (`unit.test.vibe`) and fuzz (`fuzz.test.vibe`, `adversarial.fuzz.test.vibe`) suites

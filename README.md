@@ -7,6 +7,14 @@ Platform-agnostic Layer 1 CitC VCS Hub written in **Effect v4 + VibeLang**, comb
 
 See [`docs/architecture.md`](docs/architecture.md) for the full technical design and [`AGENTS.md`](AGENTS.md) for engineering conventions.
 
+## How Hub fits in the Smithers ecosystem
+
+`@smithers/hub` (`smithersai/hub`) is the **Layer 1 CitC VCS and sandbox storage substrate** of the [Smithers ecosystem](https://smithers.sh):
+
+- **Built with [VibeLang](https://vibelang.sh) (`smithersai/vibelang`) + Effect v4:** Core services (`Hub`, `ObjectStore`, `MetadataStore`, `Http`, `PackageStore`, `CloudflareWorker`) are written in `.vibe` alongside pure TypeScript binary/crypto codecs.
+- **Backs [Smithers](https://smithers.sh) (`smithersai/smithers`) sandboxes and workflows:** Supplies immutable SHA-256 content-addressed blobs, byte-for-byte `SFS1` binary tree manifests, `BCH1` sibling prefetch batches for `sfsd`, O(1) sandbox forks, generation-guarded overlays, and shared `pnpm`/`bun` package stores across local `smithers-hub` daemons and Cloudflare Workers (R2 + SQL).
+- **Pairs with [Smithers CI](https://ci.smithers.sh) (`smithersai/smithers-ci`) & [Smithers Action](https://github.com/smithersai/action):** Supports isolated stacked-changeset and sandbox workflows across Smithers Cloud factories, while this repository runs its own durable `gardening` and `formal-verify` flows declared in [`.smithers/factory.json`](.smithers/factory.json).
+
 ## Features
 
 - **Injected `ObjectStore`**: Immutable SHA-256 content-addressed blobs & `SFS1` binary tree manifests with integrity verification on every `put`/`get` (`ObjectStoreDisk` with atomic temp+fsync+dir-fsync-chain, `ObjectStoreR2`, `ObjectStoreMemory`).
@@ -60,6 +68,22 @@ Run `node ./bin/hub-server.mjs --help` for all CLI flags (`--dir`, `--port`, `--
 | `GET /v1/sandboxes/:id` | Fetch sandbox state (mounts, generation, overlay) |
 | `POST /v1/sandboxes/:id/fork` | O(1) sandbox fork with automatic writable stack refs |
 | `PUT /v1/sandboxes/:id/overlay` | CAS-guarded durable overlay checkpoint |
+
+#### HTTP Error Responses
+
+Every failing authenticated or malformed request returns JSON `{ "error": "<message>", "tag": "<HubError._tag>" }` with status codes mapped from [`src/Http.vibe`](src/Http.vibe):
+
+- `400` — `HubInvalidInputError` or non-size `HubStorageError`
+- `401` — `HubAuthError` (missing, expired, invalid signature, or out-of-scope `sh1.` bearer token)
+- `403` — `HubPermissionError` (unauthorized repo, ref, or blob scope)
+- `404` — `HubNotFoundError` or unknown route
+- `409` — `HubConflictError` (stale CAS `expectedHeadCommitId`, `expectedGeneration`, or duplicate resource)
+- `413` — Payload exceeds `maxBodyBytes` (default `128 MiB`)
+- `500` — `HubCorruptionError` (blob or manifest SHA-256 digest mismatch)
+
+### Package Exports
+
+Import the full surface from `@smithers/hub` or individual subpaths: `./Auth`, `./CloudflareWorker`, `./Errors`, `./GitFormat`, `./Http`, `./Hub`, `./Manifest`, `./Merge`, `./MetadataStore`, `./ObjectStore`, `./PackageStore`.
 
 ## Verification, Fuzzing, Benchmarks & Formal Proofs
 
