@@ -1,0 +1,63 @@
+{
+  "apiVersion": 1,
+  "id": "repository",
+  "summary": "hub: Layer 1 CitC VCS Hub in Effect v4 & VibeLang with Lean 4 state-machine formal proofs.",
+  "contributes": {
+    "triggers": [
+      {
+        "on": "cron",
+        "flow": "gardening",
+        "cron": "50 8 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none",
+        "title": "Daily repository gardening"
+      },
+      {
+        "on": "manual",
+        "flow": "gardening",
+        "title": "Run daily repository gardening"
+      },
+      {
+        "on": "cron",
+        "flow": "formal-verify",
+        "cron": "45 4 * * *",
+        "timezone": "America/Los_Angeles",
+        "overlap": "skip",
+        "catchUp": "none",
+        "title": "Daily Lean 4 formal proof and durability/security verification"
+      },
+      {
+        "on": "manual",
+        "flow": "formal-verify",
+        "title": "Run Lean 4 formal proof and durability/security verification"
+      }
+    ]
+  },
+  "flows": [
+    {
+      "id": "gardening",
+      "summary": "Daily hub gardening checks across Lean 4, VibeLang typecheck, build, and tests.",
+      "description": "Daily hub gardening: verify prompt, Lean 4 0-sorry proofs, typecheck, build, durability/security/fuzz tests, and CLI smoke.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/gardening.ts",
+      "capabilities": ["sandbox:job"],
+      "model": null,
+      "modelInvocable": true,
+      "flows": []
+    },
+    {
+      "id": "formal-verify",
+      "summary": "Lean 4 0-sorry state-machine proofs plus durability, security, and stateful fuzz tests.",
+      "description": "Formal verification for hub: Lean 4 0-sorry state-machine proof build plus durability, ACL security, and stateful fuzz tests.",
+      "featured": true,
+      "kind": "ts",
+      "path": ".smithers/workflows/formal-verify.ts",
+      "capabilities": ["sandbox:job"],
+      "model": null,
+      "modelInvocable": true,
+      "flows": []
+    }
+  ]
+}
