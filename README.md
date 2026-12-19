@@ -1,9 +1,31 @@
 # `@smithers/hub` — Layer 1 CitC VCS Hub
 
+<pre align="center">
+███████╗███╗   ███╗██╗████████╗██╗  ██╗███████╗██████╗ ███████╗
+██╔════╝████╗ ████║██║╚══██╔══╝██║  ██║██╔════╝██╔══██╗██╔════╝
+███████╗██╔████╔██║██║   ██║   ███████║█████╗  ██████╔╝███████╗
+╚════██║██║╚██╔╝██║██║   ██║   ██╔══██║██╔══╝  ██╔══██╗╚════██║
+███████║██║ ╚═╝ ██║██║   ██║   ██║  ██║███████╗██║  ██║███████║
+╚══════╝╚═╝     ╚═╝╚═╝   ╚═╝   ╚═╝  ╚═╝╚══════╝╚═╝  ╚═╝╚══════╝
+</pre>
+
+<p align="center"><strong>Fork a sandbox without copying the whole repository.</strong></p>
+
+<p align="center">
+  <a href="#requirements">Requirements</a> ·
+  <a href="#quickstart">Quickstart</a> ·
+  <a href="docs/architecture.md">Architecture</a> ·
+  <a href="#documentation">Documentation</a>
+</p>
+
 [![CI](https://github.com/smithersai/hub/actions/workflows/ci.yml/badge.svg)](https://github.com/smithersai/hub/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-Platform-agnostic Layer 1 CitC VCS Hub written in **Effect v4 + VibeLang**, combining content-addressed SHA-256 blob storage, compare-and-swap (CAS) metadata durability, signed principal auth, scoped tenant blob isolation, stacked changesets with 3-way rebasing, O(1) sandbox forks, and machine-checked Lean 4 proofs.
+## Overview
+
+Hub stores file contents by hash so sandbox forks can share unchanged files. Each sandbox records its own edits in an overlay.
+
+This platform-agnostic Layer 1 CitC VCS service uses **Effect v4 + VibeLang**. It combines content-addressed SHA-256 blob storage, compare-and-swap (CAS) metadata durability, signed principal auth, scoped tenant blob isolation, stacked changesets with 3-way rebasing, O(1) sandbox forks, and machine-checked Lean 4 proofs.
 
 See [`docs/architecture.md`](docs/architecture.md) for the full technical design and [`AGENTS.md`](AGENTS.md) for engineering conventions.
 
