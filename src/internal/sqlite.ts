@@ -1,6 +1,8 @@
 import * as nodeFs from "node:fs"
 import * as nodePath from "node:path"
 import { DatabaseSync } from "node:sqlite"
+import { scanEnd } from "./scanEnd.ts"
+import type { MetadataRow, MetadataScan, MetadataTransaction } from "../MetadataStore.vibe"
 
 export interface SqliteHandle {
   readonly db: DatabaseSync
@@ -97,4 +99,45 @@ export function kvList(handle: SqliteHandle, namespace: string, prefix?: string)
     .prepare("SELECT value_json FROM kv WHERE namespace = ? ORDER BY key ASC")
     .all(namespace) as Array<{ value_json: string }>
   return rows.map((r) => r.value_json)
+}
+
+export function kvGetMany(handle: SqliteHandle, namespace: string, keys: ReadonlyArray<string>): Array<string | undefined> {
+  const read = handle.db.prepare("SELECT value_json FROM kv WHERE namespace = ? AND key = ?")
+  return keys.map((key) => (read.get(namespace, key) as { value_json: string } | undefined)?.value_json)
+}
+
+/** Range scan on the primary key. `scanEnd` is the first key after every key with the prefix. */
+export function kvScan(handle: SqliteHandle, namespace: string, range: MetadataScan): Array<MetadataRow> {
+  const inside = range.after !== undefined && range.after >= range.prefix
+  const rows = handle.db
+    .prepare(`SELECT key, value_json FROM kv WHERE namespace = ? AND key ${inside ? ">" : ">="} ? AND key < ? ORDER BY key ASC LIMIT ?`)
+    .all(namespace, inside ? range.after! : range.prefix, scanEnd(range.prefix), range.limit) as Array<{ key: string; value_json: string }>
+  return rows.map((row) => ({ key: row.key, valueJson: row.value_json }))
+}
+
+export function kvAtomic(handle: SqliteHandle, transaction: MetadataTransaction): boolean {
+  const { db } = handle
+  db.exec("BEGIN IMMEDIATE")
+  try {
+    const read = db.prepare("SELECT value_json FROM kv WHERE namespace = ? AND key = ?")
+    for (const check of transaction.checks) {
+      const row = read.get(check.namespace, check.key) as { value_json: string } | undefined
+      if (row?.value_json !== check.expectedJson) {
+        db.exec("ROLLBACK")
+        return false
+      }
+    }
+    const write = db.prepare(
+      "INSERT INTO kv (namespace, key, value_json, updated_at) VALUES (?, ?, ?, ?) ON CONFLICT(namespace, key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at"
+    )
+    const now = Date.now()
+    for (const row of transaction.writes) write.run(row.namespace, row.key, row.valueJson, now)
+    const remove = db.prepare("DELETE FROM kv WHERE namespace = ? AND key = ?")
+    for (const row of transaction.deletes ?? []) remove.run(row.namespace, row.key)
+    db.exec("COMMIT")
+    return true
+  } catch (cause) {
+    if (db.isTransaction) db.exec("ROLLBACK")
+    throw cause
+  }
 }

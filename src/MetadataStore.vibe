@@ -13,8 +13,11 @@ import {
   kvCreateIfAbsent,
   kvDelete,
   kvGet,
+  kvAtomic,
+  kvGetMany,
   kvList,
   kvPut,
+  kvScan,
   openHubSqlite
 } from "./internal/sqlite.ts"
 
@@ -27,6 +30,8 @@ export interface RepoRecord {
   defaultBranch: string
   visibility: "public" | "private"
   createdAt: number
+  /** Absent means the original snapshot storage; `git` is served only by `HubFs`. */
+  format?: "git"
 }
 
 export interface CommitRecord {
@@ -102,7 +107,36 @@ export interface PackageStoreRecord {
   createdAt: number
 }
 
+/**
+ * One all-or-nothing change across keys. Nothing is written unless every check holds;
+ * `expectedJson: undefined` requires the key to be absent.
+ */
+export interface MetadataTransaction {
+  checks: ReadonlyArray<{ namespace: string; key: string; expectedJson: string | undefined }>
+  writes: ReadonlyArray<{ namespace: string; key: string; valueJson: string }>
+  deletes?: ReadonlyArray<{ namespace: string; key: string }>
+}
+
+export interface MetadataRow {
+  key: string
+  valueJson: string
+}
+
+/** Rows whose key starts with `prefix` and sorts after `after`, in byte order. Keys must be ASCII. */
+export interface MetadataScan {
+  prefix: string
+  after?: string | undefined
+  limit: number
+}
+
+/**
+ * `atomic`, `getMany` and `scan` serve `HubFs`. An executor without them still backs `Hub`,
+ * and every `HubFs` call on it fails with `HubStorageError`. `makeDurableSqlExecutor` has them.
+ */
 export interface SqlExecutor {
+  atomic?(transaction: MetadataTransaction): Promise<boolean>
+  getMany?(namespace: string, keys: ReadonlyArray<string>): Promise<ReadonlyArray<string | undefined>>
+  scan?(namespace: string, range: MetadataScan): Promise<ReadonlyArray<MetadataRow>>
   get(namespace: string, key: string): Promise<string | undefined>
   put(namespace: string, key: string, valueJson: string): Promise<void>
   createIfAbsent(namespace: string, key: string, valueJson: string): Promise<boolean>
@@ -117,6 +151,9 @@ export interface SqlExecutor {
 }
 
 export service MetadataStore {
+  atomic(transaction: MetadataTransaction): boolean!HubStorageError
+  getMany(namespace: string, keys: ReadonlyArray<string>): ReadonlyArray<string | undefined>!HubStorageError
+  scan(namespace: string, range: MetadataScan): ReadonlyArray<MetadataRow>!HubStorageError
   get(namespace: string, key: string): string | undefined!HubStorageError
   put(namespace: string, key: string, valueJson: string): void!HubStorageError
   createIfAbsent(namespace: string, key: string, valueJson: string): boolean!HubStorageError
@@ -133,6 +170,44 @@ export service MetadataStore {
 export const MetadataStoreMemory = Layer.effect(MetadataStore) {
   const store = sync(() => new Map<string, Map<string, string>>())
   return {
+    atomic(transaction) {
+      return sync(
+        (s, tx) => {
+          if (tx.checks.some((c) => s.get(c.namespace)?.get(c.key) !== c.expectedJson)) return false
+          for (const w of tx.writes) {
+            let m = s.get(w.namespace)
+            if (!m) {
+              m = new Map<string, string>()
+              s.set(w.namespace, m)
+            }
+            m.set(w.key, w.valueJson)
+          }
+          for (const d of tx.deletes ?? []) s.get(d.namespace)?.delete(d.key)
+          return true
+        },
+        store,
+        transaction
+      )
+    },
+    getMany(namespace, keys) {
+      return sync((s, ns, ks) => {
+        const m = s.get(ns)
+        return ks.map((k) => m?.get(k))
+      }, store, namespace, keys)
+    },
+    scan(namespace, range) {
+      return sync(
+        (s, ns, r) =>
+          Array.from(s.get(ns)?.entries() ?? [])
+            .filter(([k]) => k.startsWith(r.prefix) && (r.after === undefined || k > r.after))
+            .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+            .slice(0, r.limit)
+            .map(([key, valueJson]) => ({ key, valueJson })),
+        store,
+        namespace,
+        range
+      )
+    },
     get(namespace, key) {
       return sync((s, ns, k) => s.get(ns)?.get(k), store, namespace, key)
     },
@@ -224,6 +299,32 @@ export function MetadataStoreSqlite(filePath: string): Layer.Layer<MetadataStore
       (h) => sync((db) => db.close(), h)
     )
     return {
+      atomic(transaction) {
+        return try(
+          (x, a0) => kvAtomic(x, a0),
+          (cause) => new HubStorageError({ operation: "metadata.sqlite.atomic", message: String(cause), cause }),
+          handle,
+          transaction
+        )
+      },
+      getMany(namespace, keys) {
+        return try(
+          (x, a0, a1) => kvGetMany(x, a0, a1),
+          (cause) => new HubStorageError({ operation: "metadata.sqlite.getMany", message: String(cause), cause }),
+          handle,
+          namespace,
+          keys
+        )
+      },
+      scan(namespace, range) {
+        return try(
+          (x, a0, a1) => kvScan(x, a0, a1),
+          (cause) => new HubStorageError({ operation: "metadata.sqlite.scan", message: String(cause), cause }),
+          handle,
+          namespace,
+          range
+        )
+      },
       get(namespace, key) {
         return try(
           (h, ns, k) => kvGet(h, ns, k),
@@ -288,6 +389,41 @@ export function MetadataStoreSqlite(filePath: string): Layer.Layer<MetadataStore
 
 export function MetadataStoreSql(executor: SqlExecutor): Layer.Layer<MetadataStore> {
   return Layer.succeed(MetadataStore, {
+    atomic(transaction) {
+      return try(
+        async (x, a0) => {
+        if (x.atomic === undefined) throw new Error("SqlExecutor has no atomic")
+        return x.atomic(a0)
+      },
+        (cause) => new HubStorageError({ operation: "metadata.sql.atomic", message: String(cause), cause }),
+        executor,
+        transaction
+      )
+    },
+    getMany(namespace, keys) {
+      return try(
+        async (x, a0, a1) => {
+        if (x.getMany === undefined) throw new Error("SqlExecutor has no getMany")
+        return x.getMany(a0, a1)
+      },
+        (cause) => new HubStorageError({ operation: "metadata.sql.getMany", message: String(cause), cause }),
+        executor,
+        namespace,
+        keys
+      )
+    },
+    scan(namespace, range) {
+      return try(
+        async (x, a0, a1) => {
+        if (x.scan === undefined) throw new Error("SqlExecutor has no scan")
+        return x.scan(a0, a1)
+      },
+        (cause) => new HubStorageError({ operation: "metadata.sql.scan", message: String(cause), cause }),
+        executor,
+        namespace,
+        range
+      )
+    },
     get(namespace, key) {
       return try(
         async (ex, ns, k) => ex.get(ns, k),

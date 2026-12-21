@@ -1,0 +1,80 @@
+/**
+ * `SqlExecutor` over Cloudflare Durable Object SQLite.
+ *
+ * Pass `ctx.storage` itself: `transactionSync` is what makes a multi-key change
+ * all-or-nothing when a statement throws.
+ */
+import type { SqlExecutor } from "../MetadataStore.vibe"
+import { scanEnd } from "./scanEnd.ts"
+
+export interface DurableSqlStorage {
+  readonly sql: {
+    exec(query: string, ...bindings: Array<unknown>): { toArray(): Array<Record<string, unknown>> }
+  }
+  transactionSync<A>(body: () => A): A
+}
+
+const PUT = "INSERT INTO hub_kv (ns, k, v) VALUES (?, ?, ?) ON CONFLICT(ns, k) DO UPDATE SET v = excluded.v"
+
+export function makeDurableSqlExecutor(storage: DurableSqlStorage): SqlExecutor {
+  const { sql } = storage
+  // WITHOUT ROWID: a new key bills one row written, not a table row plus an index row.
+  sql.exec("CREATE TABLE IF NOT EXISTS hub_kv (ns TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, PRIMARY KEY (ns, k)) WITHOUT ROWID")
+  const read = (ns: string, key: string): string | undefined => {
+    const row = sql.exec("SELECT v FROM hub_kv WHERE ns = ? AND k = ?", ns, key).toArray()[0]
+    return row === undefined ? undefined : String(row["v"])
+  }
+  const swap = (ns: string, key: string, expected: string | undefined, next: string): boolean =>
+    storage.transactionSync(() => {
+      if (read(ns, key) !== expected) return false
+      sql.exec(PUT, ns, key, next)
+      return true
+    })
+  return {
+    async get(ns, key) {
+      return read(ns, key)
+    },
+    async getMany(ns, keys) {
+      return keys.map((key) => read(ns, key))
+    },
+    async put(ns, key, value) {
+      sql.exec(PUT, ns, key, value)
+    },
+    async createIfAbsent(ns, key, value) {
+      return swap(ns, key, undefined, value)
+    },
+    async compareAndSwap(ns, key, expected, next) {
+      return swap(ns, key, expected, next)
+    },
+    async del(ns, key) {
+      sql.exec("DELETE FROM hub_kv WHERE ns = ? AND k = ?", ns, key)
+    },
+    async list(ns, prefix = "") {
+      return sql
+        .exec("SELECT v FROM hub_kv WHERE ns = ? AND substr(k, 1, length(?)) = ? ORDER BY k", ns, prefix, prefix)
+        .toArray()
+        .map((row) => String(row["v"]))
+    },
+    async scan(ns, range) {
+      const inside = range.after !== undefined && range.after >= range.prefix
+      return sql
+        .exec(
+          `SELECT k, v FROM hub_kv WHERE ns = ? AND k ${inside ? ">" : ">="} ? AND k < ? ORDER BY k LIMIT ?`,
+          ns,
+          inside ? range.after : range.prefix,
+          scanEnd(range.prefix),
+          range.limit
+        )
+        .toArray()
+        .map((row) => ({ key: String(row["k"]), valueJson: String(row["v"]) }))
+    },
+    async atomic(transaction) {
+      return storage.transactionSync(() => {
+        for (const check of transaction.checks) if (read(check.namespace, check.key) !== check.expectedJson) return false
+        for (const row of transaction.writes) sql.exec(PUT, row.namespace, row.key, row.valueJson)
+        for (const row of transaction.deletes ?? []) sql.exec("DELETE FROM hub_kv WHERE ns = ? AND k = ?", row.namespace, row.key)
+        return true
+      })
+    }
+  }
+}
