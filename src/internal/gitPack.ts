@@ -1,0 +1,266 @@
+/**
+ * Pure Git packfile (version 2) reader and writer.
+ *
+ * The Hub stores only packs whose entries are whole zlib streams, so a stored
+ * object is one byte range and an export copies that range without inflating it.
+ * Deltas are accepted on upload and resolved here.
+ */
+import * as nodeCrypto from "node:crypto"
+import * as nodeZlib from "node:zlib"
+import { sha256Hex } from "../GitFormat.ts"
+import { GitDataError, type GitKind, hashObject, hexOf } from "./gitObject.ts"
+
+export interface PackLimits {
+  readonly packObjects: number
+  readonly objectBytes: number
+  readonly deltaPackInflatedBytes: number
+}
+
+/** One verified whole object and where its zlib stream sits in the pack. */
+export interface PackedObject {
+  readonly oid: string
+  readonly kind: GitKind
+  readonly size: number
+  readonly sha256?: string
+  readonly offset: number
+  readonly length: number
+  /** Kept for trees and commits, whose contents the Hub reads often. */
+  readonly bytes?: Uint8Array
+}
+
+export interface RawObject {
+  readonly kind: GitKind
+  readonly bytes: Uint8Array
+}
+
+interface DeltaEntry {
+  readonly at: number
+  readonly delta: Uint8Array
+  readonly baseAt?: number
+  readonly baseOid?: string
+}
+
+export interface ScannedPack {
+  readonly objects: ReadonlyArray<PackedObject>
+  readonly deltas: ReadonlyArray<DeltaEntry>
+  /** Present only while the pack is small enough to resolve deltas in memory. */
+  readonly whole: ReadonlyMap<number, RawObject> | undefined
+}
+
+const TYPE_OF: Readonly<Record<GitKind, number>> = { commit: 1, tree: 2, blob: 3, tag: 4 }
+const KIND_OF: Readonly<Record<number, GitKind>> = { 1: "commit", 2: "tree", 3: "blob", 4: "tag" }
+const HEADER = 12
+const TRAILER = 20
+
+const invalid = (message: string): GitDataError => new GitDataError("invalid_pack", message)
+
+export function inflateExact(bytes: Uint8Array, size: number): { readonly data: Uint8Array; readonly consumed: number } {
+  try {
+    const result = nodeZlib.inflateSync(bytes, {
+      info: true,
+      maxOutputLength: Math.max(1, size),
+      chunkSize: Math.min(Math.max(size + 1, 64), 1 << 20)
+    } as nodeZlib.ZlibOptions) as unknown as { readonly buffer: Uint8Array; readonly engine: { readonly bytesWritten: number } }
+    if (result.buffer.byteLength !== size) throw invalid("object size does not match its header")
+    return { data: result.buffer, consumed: result.engine.bytesWritten }
+  } catch (cause) {
+    if (cause instanceof GitDataError) throw cause
+    throw invalid("object data is not a valid zlib stream of its declared size")
+  }
+}
+
+export function scanPack(pack: Uint8Array, limits: PackLimits): ScannedPack {
+  if (pack.byteLength < HEADER + TRAILER || Buffer.from(pack.subarray(0, 4)).toString("latin1") !== "PACK") {
+    throw invalid("body is not a Git packfile")
+  }
+  const view = new DataView(pack.buffer, pack.byteOffset, pack.byteLength)
+  if (view.getUint32(4) !== 2) throw invalid(`pack version ${view.getUint32(4)} is not supported`)
+  const count = view.getUint32(8)
+  if (count > limits.packObjects) {
+    throw new GitDataError("pack_too_large", `A pack can hold at most ${limits.packObjects} objects.`, { limit: limits.packObjects, actual: count })
+  }
+  const end = pack.byteLength - TRAILER
+  const trailer = nodeCrypto.createHash("sha1").update(pack.subarray(0, end)).digest("hex")
+  if (trailer !== hexOf(pack.subarray(end))) throw invalid("pack checksum does not match")
+
+  const objects: Array<PackedObject> = []
+  const deltas: Array<DeltaEntry> = []
+  let whole: Map<number, RawObject> | undefined = new Map()
+  let held = 0
+  let at = HEADER
+  for (let i = 0; i < count; i++) {
+    const start = at
+    if (at >= end) throw invalid("pack is truncated")
+    let byte = pack[at++]!
+    const type = (byte >> 4) & 7
+    let size = byte & 15
+    let scale = 16
+    while (byte & 0x80) {
+      if (at >= end || scale > 2 ** 46) throw invalid("object header is malformed")
+      byte = pack[at++]!
+      size += (byte & 0x7f) * scale
+      scale *= 128
+    }
+    if (size > limits.objectBytes) {
+      throw new GitDataError("object_too_large", `A file can be at most ${limits.objectBytes} bytes; one here is ${size}.`, {
+        limit: limits.objectBytes,
+        actual: size
+      })
+    }
+    let baseAt: number | undefined
+    let baseOid: string | undefined
+    if (type === 6) {
+      byte = pack[at++]!
+      let back = byte & 0x7f
+      while (byte & 0x80) {
+        if (at >= end || back > 2 ** 40) throw invalid("delta offset is malformed")
+        byte = pack[at++]!
+        back = (back + 1) * 128 + (byte & 0x7f)
+      }
+      baseAt = start - back
+      if (back <= 0 || baseAt < HEADER) throw invalid("delta offset is out of range")
+    } else if (type === 7) {
+      if (at + 20 > end) throw invalid("pack is truncated")
+      baseOid = hexOf(pack.subarray(at, at + 20))
+      at += 20
+    } else if (KIND_OF[type] === undefined) {
+      throw invalid(`object type ${type} is unknown`)
+    }
+    const { data, consumed } = inflateExact(pack.subarray(at, end), size)
+    held += size
+    if (held > limits.deltaPackInflatedBytes) whole = undefined
+    if (type === 6 || type === 7) {
+      deltas.push({ at: start, delta: data, ...(baseAt !== undefined ? { baseAt } : {}), ...(baseOid !== undefined ? { baseOid } : {}) })
+    } else {
+      const kind = KIND_OF[type]!
+      objects.push({
+        oid: hashObject(kind, data),
+        kind,
+        size,
+        ...(kind === "blob" ? { sha256: sha256Hex(data) } : { bytes: data }),
+        offset: at,
+        length: consumed
+      })
+      whole?.set(start, { kind, bytes: data })
+    }
+    if (deltas.length > 0 && whole === undefined) {
+      throw new GitDataError("pack_too_large", `A pack with deltas can inflate to at most ${limits.deltaPackInflatedBytes} bytes. Send smaller packs, or packs without deltas.`, {
+        limit: limits.deltaPackInflatedBytes
+      })
+    }
+    at += consumed
+  }
+  if (at !== end) throw invalid("pack has bytes after its last object")
+  return { objects, deltas, whole }
+}
+
+export function applyDelta(base: Uint8Array, delta: Uint8Array, limit: number): Uint8Array {
+  let at = 0
+  const varint = (): number => {
+    let value = 0
+    let scale = 1
+    for (;;) {
+      if (at >= delta.byteLength || scale > 2 ** 42) throw invalid("delta header is malformed")
+      const byte = delta[at++]!
+      value += (byte & 0x7f) * scale
+      if (!(byte & 0x80)) return value
+      scale *= 128
+    }
+  }
+  if (varint() !== base.byteLength) throw invalid("delta does not match its base")
+  const size = varint()
+  if (size > limit) throw new GitDataError("object_too_large", `A file can be at most ${limit} bytes; one here is ${size}.`, { limit, actual: size })
+  const out = new Uint8Array(size)
+  let written = 0
+  while (at < delta.byteLength) {
+    const op = delta[at++]!
+    if (op & 0x80) {
+      let offset = 0
+      let length = 0
+      for (let i = 0; i < 4; i++) if (op & (1 << i)) offset += (delta[at++] ?? 0) * 2 ** (8 * i)
+      for (let i = 0; i < 3; i++) if (op & (0x10 << i)) length += (delta[at++] ?? 0) * 2 ** (8 * i)
+      if (length === 0) length = 0x10000
+      if (offset + length > base.byteLength || written + length > size) throw invalid("delta copies outside its base")
+      out.set(base.subarray(offset, offset + length), written)
+      written += length
+    } else {
+      if (op === 0 || at + op > delta.byteLength || written + op > size) throw invalid("delta instruction is malformed")
+      out.set(delta.subarray(at, at + op), written)
+      at += op
+      written += op
+    }
+  }
+  if (written !== size) throw invalid("delta result has the wrong size")
+  return out
+}
+
+/** Object IDs a thin pack needs from the store before its deltas can resolve. */
+export function externalBases(scan: ScannedPack): ReadonlyArray<string> {
+  const inside = new Set(scan.objects.map((o) => o.oid))
+  return [...new Set(scan.deltas.flatMap((d) => (d.baseOid !== undefined && !inside.has(d.baseOid) ? [d.baseOid] : [])))]
+}
+
+/** Resolve every delta. `external` may lack IDs that turn out to be deltas inside this pack. */
+export function resolveDeltas(scan: ScannedPack, external: ReadonlyMap<string, RawObject>, limits: PackLimits): ReadonlyArray<RawObject> {
+  const byAt = new Map(scan.whole ?? [])
+  const byOid = new Map(external)
+  for (const object of byAt.values()) byOid.set(hashObject(object.kind, object.bytes), object)
+  let total = 0
+  for (const object of byAt.values()) total += object.bytes.byteLength
+  let waiting = [...scan.deltas]
+  while (waiting.length > 0) {
+    const blocked: Array<DeltaEntry> = []
+    for (const entry of waiting) {
+      const base = entry.baseAt !== undefined ? byAt.get(entry.baseAt) : byOid.get(entry.baseOid!)
+      if (base === undefined) {
+        blocked.push(entry)
+        continue
+      }
+      const bytes = applyDelta(base.bytes, entry.delta, limits.objectBytes)
+      total += bytes.byteLength
+      if (total > limits.deltaPackInflatedBytes) {
+        throw new GitDataError("pack_too_large", `A pack with deltas can inflate to at most ${limits.deltaPackInflatedBytes} bytes. Send smaller packs, or packs without deltas.`, {
+          limit: limits.deltaPackInflatedBytes
+        })
+      }
+      const object = { kind: base.kind, bytes }
+      byAt.set(entry.at, object)
+      byOid.set(hashObject(base.kind, bytes), object)
+    }
+    if (blocked.length === waiting.length) {
+      const oid = blocked.find((d) => d.baseOid !== undefined)?.baseOid
+      throw new GitDataError("invalid_pack", "A delta's base object is in neither the pack nor this project.", oid !== undefined ? { oid } : {})
+    }
+    waiting = blocked
+  }
+  return [...byAt.values()]
+}
+
+export function packHeader(count: number): Uint8Array {
+  const out = Buffer.alloc(HEADER)
+  out.write("PACK", 0, "latin1")
+  out.writeUInt32BE(2, 4)
+  out.writeUInt32BE(count, 8)
+  return out
+}
+
+export function entryHeader(kind: GitKind, size: number): Uint8Array {
+  const out: Array<number> = []
+  let rest = Math.floor(size / 16)
+  let byte = (TYPE_OF[kind] << 4) | (size % 16)
+  while (rest > 0) {
+    out.push(byte | 0x80)
+    byte = rest % 128
+    rest = Math.floor(rest / 128)
+  }
+  out.push(byte)
+  return Uint8Array.from(out)
+}
+
+export function writePack(objects: ReadonlyArray<RawObject>): Uint8Array {
+  const parts: Array<Uint8Array> = [packHeader(objects.length)]
+  for (const object of objects) parts.push(entryHeader(object.kind, object.bytes.byteLength), nodeZlib.deflateSync(object.bytes))
+  const hash = nodeCrypto.createHash("sha1")
+  for (const part of parts) hash.update(part)
+  return Buffer.concat([...parts, hash.digest()])
+}
