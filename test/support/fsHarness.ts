@@ -43,11 +43,13 @@ export interface TestHub {
   readonly url: string
   readonly fs: Effect.Success<typeof HubFs>
   grant(actor: string, project: string, targetActor: string, role: "maintainer" | "contributor" | "viewer"): Promise<void>
+  /** A project in the snapshot format, as the old routes make it. */
+  legacy(actor: string, org: string, name: string): Promise<void>
   run<A, E>(effect: Effect.Effect<A, E>): Promise<A>
   close(): Promise<void>
 }
 
-export async function startHub(options: { readonly dir?: string; readonly limits?: Partial<FsLimits> } = {}): Promise<TestHub> {
+export async function startHub(options: { readonly dir?: string; readonly limits?: Partial<FsLimits>; readonly withoutFs?: boolean } = {}): Promise<TestHub> {
   const stores =
     options.dir === undefined
       ? Layer.mergeAll(MetadataStoreMemory, PackStoreMemory)
@@ -55,13 +57,15 @@ export async function startHub(options: { readonly dir?: string; readonly limits
   const runtime = ManagedRuntime.make(
     Layer.mergeAll(HubLive, HubFsLive(options.limits)).pipe(Layer.provide(Layer.mergeAll(stores, ObjectStoreMemory())))
   )
-  const server = await runtime.runPromise(startNodeHubServer(0, "127.0.0.1", { authSecret: SECRET }))
   const fs = await runtime.runPromise(HubFs)
   const vcs = await runtime.runPromise(Hub)
+  const start = startNodeHubServer(0, "127.0.0.1", { authSecret: SECRET })
+  const server = await (options.withoutFs === true ? Effect.runPromise(Effect.provideService(start, Hub, vcs)) : runtime.runPromise(start))
   return {
     url: server.url,
     fs,
     grant: (actor, project, targetActor, role) => runtime.runPromise(vcs.grantRole({ actor, repoId: project, targetActor, role })),
+    legacy: async (actor, org, name) => void (await runtime.runPromise(vcs.createRepo({ actor, org, name, visibility: "private" }))),
     run: (effect) => runtime.runPromise(effect),
     close: async () => {
       await server.close()
