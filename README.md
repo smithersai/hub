@@ -43,7 +43,8 @@ See [`docs/architecture.md`](docs/architecture.md) for the full technical design
 - **Injected `MetadataStore`**: Atomic `createIfAbsent` and `compareAndSwap` across repos, refs, commits, stacked changesets, 3-way stack rebasing, per-repo ACLs, scoped blob authorization (zero cross-tenant hash probing), durable sandbox overlays, and shared `pnpm`/`bun` package store trees (`MetadataStoreSqlite` in WAL+FULL mode, `MetadataStoreSql`, `MetadataStoreMemory`).
 - **Signed Principal Security**: Fail-closed HMAC-SHA256 bearer tokens (`sh1.<payload>.<hmac>`) with constant-time `timingSafeEqual` verification, expiry checks, and repository scoping.
 - **Hub-to-Hub Sync**: Any local Hub (`smithers-hub`) syncs commits and deduplicated blobs with any peer Hub (local or Cloudflare Workers) over HTTP, verifying manifest hashes and authoritative blob byte sizes.
-- **Formally Verified**: 16 zero-`sorry`, zero-custom-axiom Lean 4 theorems in [`formal/HubFormal/StateMachine.lean`](formal/HubFormal/StateMachine.lean) covering main-branch write protection, private repo/blob isolation, ACL revocation, atomic sandbox forks, CAS concurrency on commits & stack landing, and private-by-default peer sync.
+- **Branches as folders (`HubFs`)**: real Git objects stored byte for byte, so a local `git commit` keeps its ID; creating a branch writes two rows at any repository size; `git clone`, `fetch` and `push` work. See [`docs/fs-protocol.md`](docs/fs-protocol.md) and the measured [`docs/fs-limits.md`](docs/fs-limits.md).
+- **Formally Verified**: 26 zero-`sorry`, zero-custom-axiom Lean 4 theorems: 10 in [`formal/HubFormal/Fs.lean`](formal/HubFormal/Fs.lean) covering what `HubFs` saves, charges and collects, and 16 in [`formal/HubFormal/StateMachine.lean`](formal/HubFormal/StateMachine.lean) covering main-branch write protection, private repo/blob isolation, ACL revocation, atomic sandbox forks, CAS concurrency on commits & stack landing, and private-by-default peer sync.
 
 ## Requirements
 
@@ -90,10 +91,12 @@ Run `node ./bin/hub-server.mjs --help` for all CLI flags (`--dir`, `--port`, `--
 | `GET /v1/sandboxes/:id` | Fetch sandbox state (mounts, generation, overlay) |
 | `POST /v1/sandboxes/:id/fork` | O(1) sandbox fork with automatic writable stack refs |
 | `PUT /v1/sandboxes/:id/overlay` | CAS-guarded durable overlay checkpoint |
+| `/v1/fs/...` | Projects, branches, commits, trash and usage: [`docs/fs-protocol.md`](docs/fs-protocol.md) |
+| `/v1/git/:account/:name.git` | Git smart HTTP. Any user name, token as password |
 
 #### HTTP Error Responses
 
-Every failing authenticated or malformed request returns JSON `{ "error": "<message>", "tag": "<HubError._tag>" }` with status codes mapped from [`src/Http.vibe`](src/Http.vibe):
+`/v1/fs` has its own error table in the protocol. On the other routes, every failing authenticated or malformed request returns JSON `{ "error": "<message>", "tag": "<HubError._tag>" }` with status codes mapped from [`src/Http.vibe`](src/Http.vibe):
 
 - `400` — `HubInvalidInputError` or non-size `HubStorageError`
 - `401` — `HubAuthError` (missing, expired, invalid signature, or out-of-scope `sh1.` bearer token)
@@ -105,7 +108,7 @@ Every failing authenticated or malformed request returns JSON `{ "error": "<mess
 
 ### Package Exports
 
-Import the full surface from `@smithers/hub` or individual subpaths: `./Auth`, `./CloudflareWorker`, `./Errors`, `./GitFormat`, `./Http`, `./Hub`, `./Manifest`, `./Merge`, `./MetadataStore`, `./ObjectStore`, `./PackageStore`.
+Import the full surface from `@smithers/hub` or individual subpaths: `./Auth`, `./CloudflareWorker`, `./Errors`, `./Fs`, `./FsHttp`, `./GitFormat`, `./Http`, `./Hub`, `./Manifest`, `./Merge`, `./MetadataStore`, `./ObjectStore`, `./PackStore`, `./PackageStore`.
 
 ## Verification, Fuzzing, Benchmarks & Formal Proofs
 
@@ -116,6 +119,8 @@ Import the full surface from `@smithers/hub` or individual subpaths: `./Auth`, `
 | SMT | Z3 found a witness and refuted the counterexample for each of 4 source-pinned models. |
 | Safety audit | 17 production modules matched their reviewed digests. Uphill tracks drift against zero. |
 | Benchmark smoke | 11 workloads ran. The manifest codec round-trip and independent merge edits passed byte-parity checks. A Cloudflare smoke run measured a median of 528.9 µs for the manifest workload. |
+
+That run predates `HubFs`. Locally, on Node 26.10.0, 90 tests, 36 Lean theorems and helpers, 2,304 policy decisions, 4 SMT models and 29 audited modules pass.
 
 Reproduce the checks from the repository root.
 
@@ -130,6 +135,12 @@ pnpm run test
 # Dedicated stateful (600-step) + adversarial (1,200+ randomized actor/blob/scope/CAS race) fuzzing
 pnpm run test:fuzz
 HUB_FUZZ_SEED=42 pnpm run test:fuzz
+
+# More random histories, crashes and races against HubFs (default 60 seeds each)
+FS_FUZZ_SEEDS=1500 pnpm exec vitest run test/fsState.test.ts
+
+# HubFs cost and limits: before | after | branches | commits | pack | workerd
+node bench/fs.ts after --files 10000
 
 # Reproducible latency/throughput benchmarks (warmup + p50/p95/p99/ops/sec)
 pnpm run bench              # Full benchmark suite
@@ -147,6 +158,8 @@ python3 scripts/check-safety-audit.py
 
 ## Documentation
 
+- [`docs/fs-protocol.md`](docs/fs-protocol.md) — The contract between a Smithers FS daemon and the Hub
+- [`docs/fs-limits.md`](docs/fs-limits.md) — Measured limits and costs, with how to repeat them
 - [`docs/architecture.md`](docs/architecture.md) — Blob scoping, changesets, principal security, durability, and formal proof mapping
 - [`AGENTS.md`](AGENTS.md) — Coding conventions, security invariants, and `jj` workflow
 - [`formal/HubFormal/StateMachine.lean`](formal/HubFormal/StateMachine.lean) — Lean 4 formal specification

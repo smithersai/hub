@@ -23,6 +23,10 @@ Engineering rules and verification commands for contributors and coding agents w
 5. **Literal prefix matching**: Never use SQL `LIKE` in `kvList` (avoids `%`/`_` wildcard injection and ASCII case-folding).
 6. **Lean 4 zero-`sorry` policy**: Every theorem in `formal/HubFormal/` must compile under `lake build` with **0 `sorry`**, **0 `admit`**, and **0 custom axioms**.
 
+7. **HubFs saves before it says so**: a branch or trash entry may name only a commit with a commit row, and a commit row is written only after everything the commit reaches was found. Branch, trash and commit rows change only in a transaction that checks and rewrites the project's state row.
+8. **Charge once**: `fs_usage` changes only in the transaction that inserts or deletes the object row it counts.
+9. **Pack names are never reused**, so removing an old pack cannot destroy a new one.
+
 ## Required Verification Before Landing
 
 ```bash
@@ -31,7 +35,7 @@ pnpm run build            # Emit ESM + .d.ts to dist/esm/
 pnpm run test             # Full unit, security, durability, and fuzz suites
 pnpm run test:fuzz        # 600-step stateful + 1,200+ adversarial fuzz suites
 pnpm run bench -- --smoke # Fast latency/throughput smoke benchmark
-(cd formal && lake build) # Machine-check all 16 Lean 4 theorems (0 sorry)
+(cd formal && lake build) # Machine-check all 26 Lean 4 theorems (0 sorry)
 ```
 
 ## Key Paths
@@ -43,6 +47,11 @@ pnpm run bench -- --smoke # Fast latency/throughput smoke benchmark
 - `src/Manifest.ts` + `src/GitFormat.ts` + `src/Merge.ts` — `SFS1` binary tree codec, Git OIDs, 3-way merge
 - `src/Http.vibe` + `src/CloudflareWorker.vibe` — HTTP gateway, `BCH1` batch endpoint, Worker entrypoint
 - `formal/HubFormal/StateMachine.lean` — Machine-checked Lean 4 specification (16 theorems)
+- `formal/HubFormal/Fs.lean` — Model of `HubFs` storage, pushes and collection (10 theorems)
+- `src/Fs.vibe` + `src/internal/fs*` + `src/internal/git*` — Branches as folders over real Git objects
+- `src/FsHttp.vibe` + `src/GitHttp.vibe` — `/v1/fs` protocol and Git smart HTTP
+- `src/PackStore.vibe` — Git packs per account (Memory, Disk, R2)
+- `docs/fs-protocol.md` — The daemon's contract. Change it only with the code, and version what an old daemon can't ignore
 - `bench/run.ts` — Reproducible warmup + p50/p95/p99/ops/sec benchmark harness
 - `docs/architecture.md` — Technical architecture, blob scoping, durability, and formal proof mapping
 - `.smithers/factory.json` — Durable `gardening` and `formal-verify` Smithers factory flows

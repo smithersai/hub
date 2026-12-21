@@ -111,9 +111,29 @@ Crucially, `publishCommitAtomic` verifies provenance and authoritative blob byte
   - Prevents lost updates across concurrent `commit`, `landStack`, `saveOverlay` (`expectedGeneration`), `recordBlobScope`, and duplicate `createRepo`/`createSandbox`/`forkSandbox`/`createStack`.
 - **O(1) Sandbox Forks**: `forkSandbox` validates read access to every mounted repository atomically (rejecting the entire fork if any mount is unreadable), clones the parent overlay metadata without mutating the parent, and promotes read-only mounts to writable `stacks/<actor>/<newSandboxId>` refs.
 
-## 7. Formal Specification (`formal/HubFormal/StateMachine.lean`)
+## 7. Branches as folders (`HubFs`)
 
-The core state machine is mechanized in Lean 4 (`formal/lean-toolchain`: `leanprover/lean4:v4.35.0`) with **16 zero-`sorry`, zero-custom-axiom theorems** verified by `(cd formal && lake build)`:
+`HubFs` stores Git repositories for the Smithers FS daemon. [`fs-protocol.md`](fs-protocol.md) is its contract. It shares accounts, roles and tokens with `Hub`, and no storage: a project is either `git` or the older `snapshot` format.
+
+```text
+fs_state   <project>            revision, branch count, collection epoch
+fs_branch  <project>:<name>     head, tree, base
+fs_trash   <project>:<id>       a deleted or force-replaced head, for 30 days
+fs_commit  <project>:<oid>      proof that everything the commit reaches is stored
+fs_object  <account>/<oid>      one row per object: size, pack range, projects holding it
+fs_pack    <account>/<id>       pending | stored | removing, live object count
+fs_usage   <account>            what to charge
+PackStore  <account>/<id>       Git packs of whole zlib entries
+```
+
+- **Upload** verifies every object in a pack, resolves deltas, stores the new ones as one pack, then inserts their rows and the charge in one transaction.
+- **Push** walks new commits, compares each tree with its first parent's, and commits against `fs_state`. If collection ran meanwhile (`epoch`), it walks again.
+- **Collection** marks from branches and trash, deletes commit rows first, then objects unreferenced for 24 hours, then empty packs. A pack keeps its dead bytes until its last object dies: there is no compaction.
+- **Small files are packed.** An import of 10,000 files is 2 R2 writes, not 10,001. Trees and commits up to 1 MiB also sit in their row, so listing a folder reads no R2 object.
+
+## 8. Formal Specification (`formal/HubFormal/`)
+
+The state machines are mechanized in Lean 4 (`formal/lean-toolchain`: `leanprover/lean4:v4.35.0`) with **26 zero-`sorry`, zero-custom-axiom theorems** verified by `(cd formal && lake build)`:
 
 | # | Theorem | Enforced Invariant |
 | --- | --- | --- |
@@ -133,3 +153,20 @@ The core state machine is mechanized in Lean 4 (`formal/lean-toolchain`: `leanpr
 | 14 | `forkSandbox_rejects_unauthorized_mount` | `forkSandbox` atomically rejects the entire fork if any mount is unreadable. |
 | 15 | `landStack_cas_prevents_concurrent_double_land` | Two serialized `landStack` calls on the same base commit cannot both succeed. |
 | 16 | `commitWithBlobs_commit_failure_returns_none` | Underlying commit failure yields `none` and grants zero destination blob scopes. |
+
+`Fs.lean` models one `HubFs` project. Its theorems hold after any interleaving of upload, verify, push, create, delete, restore, purge and collection:
+
+| # | Theorem | Enforced Invariant |
+| --- | --- | --- |
+| F1 | `saved_heads_are_complete` | Every branch and trash entry can be served in full. |
+| F2 | `usage_counts_each_object_once` | The charge is each stored object's size, once. |
+| F3 | `upload_idempotent` | A repeated upload changes nothing. |
+| F4 | `stale_push_rejected` | A push that expects an old head is refused. |
+| F5 | `second_push_from_same_head_rejected` | Two pushes from one head cannot both land. |
+| F6 | `push_after_sweep_must_verify_again` | A check made before collection cannot move a branch. |
+| F7 | `create_is_free` | Creating a branch stores and charges nothing. |
+| F8 | `restore_undoes_delete` | Restoring brings back the deleted head. |
+| F9 | `acknowledged_commit_stays_recoverable` | A saved commit is lost only by purge or expiry. |
+| F10 | `recoverable_commit_is_complete` | Recoverable means every byte is there. |
+
+The model assumes transactions are atomic. It leaves out packs, clocks, roles and objects shared between projects; `test/fsState.test.ts` covers those against the real code.

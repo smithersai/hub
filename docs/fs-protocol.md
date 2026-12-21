@@ -7,8 +7,8 @@ A Hub that speaks this protocol stores **real Git objects, byte for byte**. A
 commit made by `git commit` keeps its object ID in the Hub, and any Git client
 can fetch it back.
 
-Status words: **built** is implemented and tested in this repository. **not
-built** is stated where it applies. Production Smithers Cloud runs a different
+Everything here is implemented and tested in this repository, except where it
+says **not built**. Production Smithers Cloud runs a different
 copy of the Hub and serves none of this yet.
 
 ## 1. Model
@@ -66,7 +66,9 @@ No authentication. No project data.
     "pushCommits": 5000, "pushObjects": 1000000, "trashDays": 30 } }
 ```
 
-Read limits from here. Do not compile them in.
+Read limits from here. Do not compile them in. These are the Node defaults. The
+Cloudflare adapter defaults to 16 MiB packs and objects, 10,000 objects per
+pack, 24 MiB inflated and 8 MiB batches.
 
 ### Errors
 
@@ -158,7 +160,8 @@ caller has no role in is not listed (that would list the whole site) but opens b
   A change made while you page is then reported again, never missed.
 - `base` is `null` for the default branch and for a branch with no shared
   history. `base.commit` is the newest commit of the base branch already in this
-  branch. `behind` is `base.commit != base.head`. A base branch moving changes
+  branch. `base.head` is `null`, and `behind` is `false`, when the base branch was
+  deleted. Otherwise `behind` is `base.commit != base.head`. A base branch moving changes
   `behind` on its children without raising their own `revision`; when the base
   branch appears in a `since` response, recompute children from its new `head`.
 
@@ -172,7 +175,9 @@ resolves that: names without `/` keep their folder, and the other gets a suffix.
 `{ "project": "acme/app", "visibility": "private", "defaultBranch": "main", "requestId": "<uuid>" }`
 → `201` with a project object, or `200` for a repeat of the same `requestId` by
 the same caller. `visibility` defaults to `private`. The first person to create
-a project in an account owns the account; later projects there need the owner.
+a project in an account owns the account; later projects there need the owner. In an
+account that already has `snapshot` projects, that first person must be a
+maintainer of the first of them.
 The project has no branches until the first push.
 
 ## 4. Reading
@@ -258,7 +263,8 @@ replaced by a directory is a delete plus adds. Renames are not detected.
 Two calls. The daemon sends Git's own objects; it never re-describes a commit.
 
 **1. `POST …/packs`** — body: a Git packfile (version 2), `content-type:
-application/x-git-packed-objects`. Reply `200 { "pack": "<sha256>", "objects": 12 }`.
+application/x-git-packed-objects`. Reply `200 { "pack": "<sha256>", "objects": 12 }`; `pack` is
+the hash of the body you sent, and `objects` counts what is now stored from it.
 
 ```sh
 printf '%s\n' "$new" "^$old" | git pack-objects --revs --stdout -q --thin
@@ -266,7 +272,8 @@ printf '%s\n' "$new" "^$old" | git pack-objects --revs --stdout -q --thin
 
 - Deltas and thin packs are accepted; the Hub resolves them and stores whole
   objects. A pack with deltas may inflate to at most `deltaPackInflatedBytes`.
-  For an import, `--window=0` avoids that limit, and costs the Hub less.
+  For an import, `--window=0 --no-reuse-delta` avoids that limit and costs the
+  Hub less. `--window=0` alone still copies deltas already in the local store.
 - The Hub inflates and hashes every object before storing any.
 - Split large uploads into packs of about 8 MiB. Order does not matter.
 - Uploading stores objects. It saves nothing yet: an object no branch reaches is
@@ -291,7 +298,10 @@ in this project only. It never says whether another project has an object.
 - `"allowShallow": true` accepts commits whose parents were not uploaded (an
   import of only the tip). They are recorded as shallow. Without it, missing
   parents are `objects_missing`.
-- `push_too_large`: push an earlier commit first, then this one.
+- `push_too_large`: push an earlier commit first, then this one. One commit whose
+  own tree holds more than `pushObjects` files and folders cannot be saved.
+- A branch imported shallow stays shallow. Uploading its older history later does
+  not extend it.
 
 **What identity is preserved.** The commit, tree and blob bytes exactly: object
 IDs, message, author, committer, time zones, parents, signatures, unusual
@@ -324,7 +334,8 @@ branch with `from: {"commit": head}`.
 `git clone`, `fetch` and `push` work against
 `<hub>/v1/git/:account/:name.git`, with any user name and the token as password.
 Protocol version 2 is required to fetch (Git's default since 2.26). Pushing obeys
-the same rules and limits as above. A forced push or `--delete` goes to trash.
+the same rules and limits as above, and one `git push` is one pack: past
+`packBytes` Git reports only `HTTP 413` or a failed unpack. Upload in parts instead. A forced push or `--delete` goes to trash.
 Tags are refused, one line each, and branches in the same push still land.
 
 `POST …/pack` with `{ "want": [oid], "have": [oid] }` answers a self-contained
@@ -382,7 +393,7 @@ The Hub cannot see uncommitted edits, so the daemon protects them:
 | --- | --- |
 | `DELETE …/branches/:branch?expectedHead=<oid>` | `200 { "id", "name", "head", "reason", "deletedAt", "recoverableUntil" }`. Repeating it answers the same entry |
 | `GET …/trash?after=&limit=` | `{ "entries": [ … ], "next" }`. `reason` is `deleted` or `replaced` (a forced push) |
-| `POST …/trash/:id/restore`, body `{ "as": "name" }` optional | `200` branch object. `409 branch_exists` if the name is taken |
+| `POST …/trash/:id/restore`, body `{ "as": "name" }` optional | `200` branch object. `409 branch_exists` if the name is taken. Repeating it answers the restored branch |
 | `DELETE …/trash/:id` | `200 { "id" }`. Gives up recovery now. Repeating it is `200` |
 
 `expectedHead` is required, so a branch someone else just pushed to is not
