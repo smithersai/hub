@@ -1,7 +1,7 @@
 /**
  * Cost and limits of Hub storage: the snapshot engine (`Hub`) against `HubFs`.
  *
- *   pnpm run build && node bench/fs.ts <section> [--files N] [--json out.json]
+ *   pnpm run build && node bench/fs.ts <section> [--files N] [--bytes N] [--json out.json]
  *
  * Sections: before | after | branches | commits | pack | workerd
  *
@@ -26,6 +26,8 @@ const option = (name: string, fallback: string): string => {
 }
 const section = argv[0] ?? ""
 const FILES = Number(option("files", "10000"))
+/** 0 means source-like sizes; anything else is every file's size, for runs about counts. */
+const BYTES = Number(option("bytes", "0"))
 const run = Effect.runPromise
 const actor = "ada"
 const caller = { actor }
@@ -35,7 +37,7 @@ function fileText(seed: number): Buffer {
   let state = (seed * 2654435761) >>> 0 || 1
   const next = (): number => (state = (Math.imul(state, 1664525) + 1013904223) >>> 0)
   const words = ["const", "return", "value", "import", "function", "state", "=>", "{", "}", "string", "number", "await", "path", "if", "null"]
-  const size = 200 + Math.floor(((next() / 2 ** 32) * (next() / 2 ** 32)) * 15_800)
+  const size = BYTES > 0 ? BYTES : 200 + Math.floor(((next() / 2 ** 32) * (next() / 2 ** 32)) * 15_800)
   let text = `// file ${seed}\n`
   while (text.length < size) text += `${words[next() % words.length]}${next() % 7 === 0 ? `_${(next() % 100_000).toString(36)}` : ""}${next() % 9 === 0 ? "\n  " : " "}`
   return Buffer.from(text)
@@ -170,7 +172,7 @@ const dollars = (c: Counts) => ({
   operations: c.r2Writes * R2_WRITE + c.r2Reads * R2_READ + c.rowsWritten * ROW_WRITE + c.rowsRead * ROW_READ,
   storagePerMonth: (c.r2BytesWritten / 1e9) * R2_GB + (c.rowBytes / 1e9) * ROW_GB
 })
-const report: Record<string, unknown> = { section, files: FILES, machine: cpus()[0]?.model, node: process.version, at: new Date().toISOString() }
+const report: Record<string, unknown> = { section, files: FILES, bytes: BYTES, machine: cpus()[0]?.model, node: process.version, at: new Date().toISOString() }
 const note = (name: string, r: { ms: number; counts: Counts }, extra: object = {}) => {
   report[name] = { ms: r.ms, ...r.counts, ...dollars(r.counts), ...extra }
   process.stdout.write(`${name.padEnd(28)} ${JSON.stringify(report[name])}\n`)
@@ -228,7 +230,7 @@ try {
       note("list the root folder", await timed(() => run(fs.readTree(caller, "ada/r", second, { depth: "1" }))))
       note("list 10,000 entries deep", await timed(() => run(fs.readTree(caller, "ada/r", second, { depth: "all" }))))
       note("compare two commits", await timed(() => run(fs.compare(caller, "ada/r", first, second, {}))))
-      note("repeat every upload", await timed(async () => { for (const pack of importPacks(repo, first)) await run(fs.uploadPack(caller, "ada/r", pack)) }))
+      if (option("repeat", "yes") === "yes") note("repeat every upload", await timed(async () => { for (const pack of importPacks(repo, first)) await run(fs.uploadPack(caller, "ada/r", pack)) }))
       report["usageAfterRepeat"] = await run(fs.usage(caller, "ada"))
       const { runForEach } = await import("effect/Stream")
       note("export a full clone", await timed(async () => {

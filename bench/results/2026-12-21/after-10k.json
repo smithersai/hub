@@ -1,0 +1,133 @@
+{
+  "section": "after",
+  "files": 10000,
+  "machine": "Apple M3 Max",
+  "node": "v26.10.0",
+  "at": "2026-12-21T22:21:08.223Z",
+  "stores": "sqlite and disk, fsync on",
+  "upload packs": {
+    "ms": 986,
+    "r2Writes": 2,
+    "r2Reads": 0,
+    "r2BytesWritten": 12669080,
+    "r2BytesRead": 0,
+    "rowsWritten": 13210,
+    "rowsRead": 26418,
+    "rowBytes": 4144684,
+    "operations": 0.013245418,
+    "storagePerMonth": 0.00106331478,
+    "packs": 2,
+    "slowestPackMs": 685.83
+  },
+  "push (verify and save)": {
+    "ms": 64.16,
+    "r2Writes": 0,
+    "r2Reads": 0,
+    "r2BytesWritten": 0,
+    "r2BytesRead": 0,
+    "rowsWritten": 3,
+    "rowsRead": 13210,
+    "rowBytes": 489,
+    "operations": 0.000016210000000000002,
+    "storagePerMonth": 9.78e-8
+  },
+  "usage": {
+    "account": "ada",
+    "uniqueBytes": 41523306,
+    "files": 10000,
+    "metadataBytes": 484094,
+    "metadataObjects": 3204
+  },
+  "commit one file": {
+    "ms": 148.83,
+    "r2Writes": 1,
+    "r2Reads": 0,
+    "r2BytesWritten": 3488,
+    "r2BytesRead": 0,
+    "rowsWritten": 13,
+    "rowsRead": 42,
+    "rowBytes": 8019,
+    "operations": 0.000017542,
+    "storagePerMonth": 0.0000016683280000000001,
+    "packBytes": 450
+  },
+  "create a branch": {
+    "ms": 0.67,
+    "r2Writes": 0,
+    "r2Reads": 0,
+    "r2BytesWritten": 0,
+    "r2BytesRead": 0,
+    "rowsWritten": 2,
+    "rowsRead": 7,
+    "rowBytes": 381,
+    "operations": 0.000002007,
+    "storagePerMonth": 7.620000000000001e-8
+  },
+  "list the root folder": {
+    "ms": 0.73,
+    "r2Writes": 0,
+    "r2Reads": 0,
+    "r2BytesWritten": 0,
+    "r2BytesRead": 0,
+    "rowsWritten": 0,
+    "rowsRead": 4,
+    "rowBytes": 0,
+    "operations": 4e-9,
+    "storagePerMonth": 0
+  },
+  "list 10,000 entries deep": {
+    "ms": 110.65,
+    "r2Writes": 0,
+    "r2Reads": 0,
+    "r2BytesWritten": 0,
+    "r2BytesRead": 0,
+    "rowsWritten": 0,
+    "rowsRead": 10006,
+    "rowBytes": 0,
+    "operations": 0.000010006,
+    "storagePerMonth": 0
+  },
+  "compare two commits": {
+    "ms": 1.02,
+    "r2Writes": 0,
+    "r2Reads": 0,
+    "r2BytesWritten": 0,
+    "r2BytesRead": 0,
+    "rowsWritten": 0,
+    "rowsRead": 16,
+    "rowBytes": 0,
+    "operations": 1.6e-8,
+    "storagePerMonth": 0
+  },
+  "repeat every upload": {
+    "ms": 1214.45,
+    "r2Writes": 0,
+    "r2Reads": 0,
+    "r2BytesWritten": 0,
+    "r2BytesRead": 0,
+    "rowsWritten": 0,
+    "rowsRead": 13208,
+    "rowBytes": 0,
+    "operations": 0.000013208000000000001,
+    "storagePerMonth": 0
+  },
+  "usageAfterRepeat": {
+    "account": "ada",
+    "uniqueBytes": 41523312,
+    "files": 10001,
+    "metadataBytes": 488299,
+    "metadataObjects": 3210
+  },
+  "export a full clone": {
+    "ms": 95.66,
+    "r2Writes": 0,
+    "r2Reads": 3,
+    "r2BytesWritten": 0,
+    "r2BytesRead": 12672465,
+    "rowsWritten": 0,
+    "rowsRead": 16426,
+    "rowBytes": 0,
+    "operations": 0.000017506,
+    "storagePerMonth": 0
+  }
+}

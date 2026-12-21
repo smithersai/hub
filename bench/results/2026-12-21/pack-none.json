@@ -1,0 +1,10 @@
+{
+  "section": "pack",
+  "files": 10000,
+  "bytes": 0,
+  "machine": "Apple M3 Max",
+  "node": "v26.10.0",
+  "at": "2026-12-21T22:29:01.411Z",
+  "stores": "memory",
+  "peakRssBytes": 141852672
+}

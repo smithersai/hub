@@ -1,0 +1,44 @@
+{
+  "section": "before",
+  "files": 200000,
+  "machine": "Apple M3 Max",
+  "node": "v26.10.0",
+  "at": "2026-12-21T22:24:05.512Z",
+  "stores": "sqlite and disk, fsync on",
+  "upload every file": {
+    "ms": 60996.41,
+    "r2Writes": 200000,
+    "r2Reads": 0,
+    "r2BytesWritten": 830599158,
+    "r2BytesRead": 0,
+    "rowsWritten": 400000,
+    "rowsRead": 800000,
+    "rowBytes": 47400000,
+    "operations": 1.3008,
+    "storagePerMonth": 0.024846084423
+  },
+  "import commit": {
+    "ms": 30432.23,
+    "r2Writes": 1,
+    "r2Reads": 200001,
+    "r2BytesWritten": 16621758,
+    "r2BytesRead": 830599174,
+    "rowsWritten": 200003,
+    "rowsRead": 600009,
+    "rowBytes": 27600688,
+    "operations": 0.272607869,
+    "storagePerMonth": 0.005827640123000001
+  },
+  "commit one file": {
+    "ms": 10181.36,
+    "r2Writes": 1,
+    "r2Reads": 200001,
+    "r2BytesWritten": 16621758,
+    "r2BytesRead": 847216296,
+    "rowsWritten": 4,
+    "rowsRead": 400010,
+    "rowBytes": 824,
+    "operations": 0.07240887000000001,
+    "storagePerMonth": 0.000307667323
+  }
+}

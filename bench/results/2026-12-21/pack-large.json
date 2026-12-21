@@ -1,0 +1,23 @@
+{
+  "section": "pack",
+  "files": 10000,
+  "bytes": 0,
+  "machine": "Apple M3 Max",
+  "node": "v26.10.0",
+  "at": "2026-12-21T22:29:03.152Z",
+  "stores": "memory",
+  "upload one large pack": {
+    "ms": 106.73,
+    "r2Writes": 1,
+    "r2Reads": 0,
+    "r2BytesWritten": 33544709,
+    "r2BytesRead": 0,
+    "rowsWritten": 4,
+    "rowsRead": 7,
+    "rowBytes": 623,
+    "operations": 0.000008507,
+    "storagePerMonth": 0.0006207017164999999,
+    "packBytes": 33544709
+  },
+  "peakRssBytes": 321863680
+}

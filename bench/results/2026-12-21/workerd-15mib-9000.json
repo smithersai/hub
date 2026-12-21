@@ -1,0 +1,21 @@
+{
+  "section": "workerd",
+  "files": 10000,
+  "machine": "Apple M3 Max",
+  "node": "v26.10.0",
+  "at": "2026-12-21T22:25:55.297Z",
+  "workerd": {
+    "packMiB": 15,
+    "objects": 9000,
+    "uploads": 5,
+    "idleRss": 88375296,
+    "peakRss": 325107712,
+    "ms": {
+      "n": 5,
+      "p50": 619.377,
+      "p95": 790.864,
+      "p99": 790.864,
+      "max": 790.864
+    }
+  }
+}

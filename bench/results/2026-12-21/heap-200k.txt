@@ -1,0 +1,7 @@
+node --max-old-space-size=N bench/fs.ts after --files 200000 --bytes 120 --repeat no
+The benchmark's own object lists share the heap. 48 and 64 died before the first upload.
+
+N=48: out of heap
+N=64: out of heap
+N=96: completed upload, push, commit, branch, list, compare, export
+N=160: completed upload, push, commit, branch, list, compare, export
