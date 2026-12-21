@@ -10,9 +10,11 @@ import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import {
   assertValidAuthSecret,
+  HubFsLive,
   HubLive,
   MetadataStoreSqlite,
   ObjectStoreDisk,
+  PackStoreDisk,
   startNodeHubServer
 } from "../dist/esm/index.js"
 
@@ -29,7 +31,7 @@ function printUsage() {
       "Usage: smithers-hub [options]",
       "",
       "Options:",
-      "  --dir <path>      State directory for objects/ and meta.db (default: ./.hub-data)",
+      "  --dir <path>      State directory for objects/, packs/ and meta.db (default: ./.hub-data)",
       "  --port <number>   TCP port to bind, 0 for ephemeral (default: 7780)",
       "  --host <addr>     Bind address (default: 127.0.0.1)",
       "  --secret <value>  HMAC-SHA256 signing secret, min 16 bytes (or SMITHERS_HUB_AUTH_SECRET)",
@@ -78,11 +80,13 @@ if (authSecret !== undefined) {
   throw new Error("Refusing to start smithers-hub without --secret (min 16 bytes) or explicit --dev-unsigned")
 }
 
-const layer = HubLive.pipe(
+const metadata = MetadataStoreSqlite(nodePath.join(dataDir, "meta.db"))
+const layer = Layer.mergeAll(HubLive, HubFsLive()).pipe(
   Layer.provide(
     Layer.mergeAll(
       ObjectStoreDisk(nodePath.join(dataDir, "objects")),
-      MetadataStoreSqlite(nodePath.join(dataDir, "meta.db"))
+      PackStoreDisk(nodePath.join(dataDir, "packs")),
+      metadata
     )
   )
 )

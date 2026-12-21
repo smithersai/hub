@@ -1,0 +1,286 @@
+/** HTTP routes of `docs/fs-protocol.md`: `/v1/fs/...` here, `/v1/git/...` in `GitHttp.vibe`. */
+import { FsError, HubAuthError, HubCorruptionError, type FsErrorCode } from "./Errors.vibe"
+import { type FsCaller, type FsFailure, type FsPage, HubFs } from "./Fs.vibe"
+import { handleGitRequest } from "./GitHttp.vibe"
+import { authenticateRequest, encodeBatchResponse, type HubHttpOptions, readBoundedBodyBytes, readBoundedJsonBody } from "./HttpRequest.vibe"
+
+export const FS_PROTOCOL = 1
+const MAX_JSON_BYTES = 1024 * 1024
+const PRIVATE = "private, no-store"
+
+const STATUS: Readonly<Record<FsErrorCode, number>> = {
+  invalid_request: 400,
+  invalid_pack: 400,
+  invalid_object: 400,
+  unsupported_path: 400,
+  read_only: 403,
+  account_forbidden: 403,
+  project_not_found: 404,
+  branch_not_found: 404,
+  object_not_found: 404,
+  trash_not_found: 404,
+  project_exists: 409,
+  branch_exists: 409,
+  head_moved: 409,
+  not_fast_forward: 409,
+  objects_missing: 409,
+  merge_conflict: 409,
+  default_branch: 409,
+  snapshot_project: 409,
+  object_collision: 409,
+  pack_too_large: 413,
+  object_too_large: 413,
+  push_too_large: 413,
+  batch_too_large: 413,
+  range_not_satisfiable: 416,
+  corrupt_object: 500,
+  busy: 503
+}
+
+export function isFsPath(url: string): boolean {
+  return /^\/v1\/(fs|git)(\/|$)/.test(new URL(url).pathname)
+}
+
+function failure(status: number, code: string, message: string, details: Readonly<Record<string, unknown>> = {}): Response {
+  return Response.json(
+    { error: message, tag: "FsError", code, retryable: status === 503, details },
+    { status, headers: { "cache-control": PRIVATE } }
+  )
+}
+
+/** Storage causes stay out of the reply: they can name paths and keys. */
+export function fsFailureResponse(error: FsFailure | HubAuthError): Response {
+  return match (error) {
+    when FsError: failure(STATUS[error.code], error.code, error.message, error.details)
+    when HubAuthError: failure(401, "unauthenticated", "Sign in again.")
+    when HubCorruptionError: failure(500, "corrupt_object", "A stored file is damaged and was not served.")
+    default: failure(503, "storage_unavailable", "Storage did not answer. Try again.")
+  }
+}
+
+export function handleFsRequest(request: Request, options: HubHttpOptions): Response!!HubFs {
+  const response = route(request, options) catch (e) => fsFailureResponse(e)
+  sync((r, v) => { r.headers.set("x-sfs-protocol", v) }, response, String(FS_PROTOCOL))
+  return response
+}
+
+interface Call {
+  method: string
+  parts: ReadonlyArray<string>
+  query: URLSearchParams
+  protocol: string | null
+  ifNoneMatch: string | null
+  range: string | null
+}
+
+function route(request: Request, options: HubHttpOptions): Response!(FsFailure | HubAuthError)!HubFs {
+  const call: Call = try(
+    (req) => {
+      const url = new URL(req.url)
+      return {
+        method: req.method.toUpperCase(),
+        parts: url.pathname.split("/").filter((s) => s !== "").slice(1).map(decodeURIComponent),
+        query: url.searchParams,
+        protocol: req.headers.get("x-sfs-protocol"),
+        ifNoneMatch: req.headers.get("if-none-match"),
+        range: req.headers.get("range")
+      }
+    },
+    () => new FsError({ code: "invalid_request", message: "The request path is not valid.", details: { field: "path" } }),
+    request
+  )
+  if (call.parts[0] === "git") return handleGitRequest(request, call.method, call.parts.slice(1), call.query, options)
+  if (call.protocol !== null && call.protocol !== String(FS_PROTOCOL)) {
+    return failure(426, "protocol_unsupported", "This Hub speaks another version of the Smithers FS protocol.", { min: FS_PROTOCOL, max: FS_PROTOCOL })
+  }
+  const parts = call.parts.slice(1)
+  if (call.method === "GET" && parts.length === 0) {
+    return sync((limits, v) => Response.json({ protocol: v, minProtocol: v, limits }), HubFs().limits, FS_PROTOCOL)
+  }
+  const caller = authenticateRequest(request, options, Clock.currentTimeMillis())
+  if (parts[0] === "accounts" && parts.length === 3 && parts[2] === "usage" && call.method === "GET") return json(HubFs.usage(caller, parts[1]!))
+  if (parts[0] !== "projects") return unknownRoute()
+  if (parts.length === 1) {
+    if (call.method === "GET") {
+      const page = HubFs.listProjects(caller, pageOf(call.query))
+      return tagged(call, page.version, page)
+    }
+    if (call.method === "POST") {
+      const body = readJson(request)
+      const made = HubFs.createProject(caller, {
+        project: text(body, "project"),
+        requestId: text(body, "requestId"),
+        visibility: choice(body, "visibility", ["public", "private"] as const),
+        defaultBranch: optionalText(body, "defaultBranch")
+      })
+      return json(made.project, made.created ? 201 : 200)
+    }
+    return unknownRoute()
+  }
+  if (parts.length < 3) return unknownRoute()
+  const project = `${parts[1]}/${parts[2]}`
+  if (parts.length === 3 && call.method === "GET") return json(HubFs.getProject(caller, project))
+  return projectRoute(request, call, caller, project, parts.slice(3))
+}
+
+function projectRoute(request: Request, call: Call, caller: FsCaller, project: string, parts: ReadonlyArray<string>): Response!FsFailure!HubFs {
+  const [area, id, action] = parts
+  const key = `${call.method} ${area}${parts.length > 1 ? "/:id" : ""}${parts.length > 2 ? `/${action}` : ""}`
+  if (parts.length > 3) return unknownRoute()
+  switch (key) {
+    case "GET branches": {
+      const page = HubFs.listBranches(caller, project, { ...pageOf(call.query), since: wholeNumber(call.query, "since") })
+      return tagged(call, String(page.revision), page)
+    }
+    case "GET branches/:id": return json(HubFs.getBranch(caller, project, id!))
+    case "PUT branches/:id": {
+      const body = readJson(request)
+      const made = HubFs.createBranch(caller, project, id!, { requestId: text(body, "requestId"), from: startOf(body) })
+      return json(made.branch, made.created ? 201 : 200)
+    }
+    case "DELETE branches/:id": return json(HubFs.deleteBranch(caller, project, id!, call.query.get("expectedHead") ?? ""))
+    case "POST branches/:id/push": {
+      const body = readJson(request)
+      return json(HubFs.push(caller, project, id!, {
+        expectedHead: body["expectedHead"] === null ? null : text(body, "expectedHead"),
+        head: text(body, "head"),
+        force: flag(body, "force"),
+        allowShallow: flag(body, "allowShallow")
+      }))
+    }
+    case "POST branches/:id/update": {
+      const body = readJson(request)
+      return json(HubFs.update(caller, project, id!, { expectedHead: text(body, "expectedHead"), dryRun: flag(body, "dryRun") }))
+    }
+    case "POST packs": return json(HubFs.uploadPack(caller, project, readBody(request, HubFs().limits.packBytes, "pack_too_large")))
+    case "POST pack": {
+      const body = readJson(request)
+      const pack = HubFs.exportPack(caller, project, { want: list(body, "want"), have: list(body, "have") })
+      const stream = Stream.toReadableStream(pack.bytes)
+      return new Response(stream, { headers: { "content-type": "application/x-git-packed-objects", "cache-control": PRIVATE } })
+    }
+    case "POST objects/:id": {
+      if (id !== "missing") return unknownRoute()
+      return json({ missing: HubFs.missingObjects(caller, project, list(readJson(request), "oids")) })
+    }
+    case "POST blobs/:id": {
+      if (id !== "batch") return unknownRoute()
+      const blobs = HubFs.readBlobs(caller, project, list(readJson(request), "oids"))
+      return binary(sync(encodeBatchResponse, blobs))
+    }
+    case "GET blobs/:id": {
+      const blob = HubFs.readBlob(caller, project, id!)
+      return ranged(blob.bytes, call.range, { etag: `"${id}"`, "x-sfs-sha256": blob.sha256 })
+    }
+    case "GET trees/:id": {
+      const depth = call.query.get("depth") ?? "1"
+      if (depth !== "1" && depth !== "all") throw invalid("depth", "depth is 1 or all.")
+      return binary(HubFs.readTree(caller, project, id!, { ...pageOf(call.query), depth }))
+    }
+    case "GET commits/:id": return json(HubFs.getCommit(caller, project, id!))
+    case "GET compare": return json(HubFs.compare(caller, project, call.query.get("from") ?? "", call.query.get("to") ?? "", pageOf(call.query)))
+    case "GET trash": return json(HubFs.listTrash(caller, project, pageOf(call.query)))
+    case "POST trash/:id/restore": return json(HubFs.restoreBranch(caller, project, id!, optionalText(readJson(request), "as")))
+    case "DELETE trash/:id": {
+      HubFs.purgeTrash(caller, project, id!)
+      return json({ id })
+    }
+    default: return unknownRoute()
+  }
+}
+
+function unknownRoute(): Response {
+  return failure(404, "route_not_found", "There is no such route.")
+}
+
+function invalid(field: string, message: string): FsError {
+  return new FsError({ code: "invalid_request", message, details: { field } })
+}
+
+function json(value: unknown, status = 200): Response {
+  return Response.json(value, { status, headers: { "cache-control": PRIVATE } })
+}
+
+function binary(bytes: Uint8Array): Response {
+  return new Response(bytes as Uint8Array<ArrayBuffer>, { headers: { "content-type": "application/octet-stream", "cache-control": PRIVATE } })
+}
+
+function tagged(call: Call, version: string, body: unknown): Response {
+  const etag = `"${version}"`
+  const headers = { etag, "cache-control": "private, no-cache" }
+  if (call.ifNoneMatch === etag || call.query.get("known") === version) return new Response(null, { status: 304, headers })
+  return Response.json(body, { headers })
+}
+
+function ranged(bytes: Uint8Array, range: string | null, headers: Readonly<Record<string, string>>): Response!FsError! {
+  const size = bytes.byteLength
+  const all = { ...headers, "content-type": "application/octet-stream", "accept-ranges": "bytes", "cache-control": PRIVATE }
+  const asked = range === null ? null : /^bytes=(\d*)-(\d*)$/.exec(range)
+  // Anything but one plain range is ignored, as HTTP allows.
+  if (asked === null || (asked[1] === "" && asked[2] === "")) return sync((b, h) => new Response(b as Uint8Array<ArrayBuffer>, { headers: h }), bytes, all)
+  const start = asked[1] === "" ? Math.max(0, size - Number(asked[2])) : Number(asked[1])
+  const end = asked[1] === "" || asked[2] === "" ? size - 1 : Math.min(size - 1, Number(asked[2]))
+  if (start > end) throw new FsError({ code: "range_not_satisfiable", message: "That range is outside the file.", details: { size } })
+  return sync((b, h, from, to, n) => new Response(b.slice(from, to + 1), { status: 206, headers: { ...h, "content-range": `bytes ${from}-${to}/${n}` } }), bytes, all, start, end, size)
+}
+
+export function readBody(request: Request, limit: number, code: FsErrorCode): Uint8Array!FsError! {
+  return readBoundedBodyBytes(request, limit, "body") catch (e) => throw (e.message.includes("PAYLOAD_TOO_LARGE:")
+    ? new FsError({ code, message: `The request body can be at most ${limit} bytes.`, details: { limit } })
+    : invalid("body", "The request body could not be read."))
+}
+
+function readJson(request: Request): Record<string, unknown>!FsError! {
+  return readBoundedJsonBody(request, MAX_JSON_BYTES, "body", true) catch (e) => throw (e.message.includes("PAYLOAD_TOO_LARGE:")
+    ? new FsError({ code: "batch_too_large", message: `The request body can be at most ${MAX_JSON_BYTES} bytes.`, details: { limit: MAX_JSON_BYTES } })
+    : invalid("body", "The request body is not a JSON object."))
+}
+
+function text(body: Record<string, unknown>, field: string): string!FsError! {
+  const value = body[field]
+  if (typeof value !== "string" || value === "" || value.length > 1024) throw invalid(field, `${field} must be a short, non-empty string.`)
+  return value
+}
+
+function optionalText(body: Record<string, unknown>, field: string): string | undefined!FsError! {
+  return body[field] === undefined ? undefined : text(body, field)
+}
+
+function flag(body: Record<string, unknown>, field: string): boolean!FsError! {
+  const value = body[field] ?? false
+  if (typeof value !== "boolean") throw invalid(field, `${field} must be true or false.`)
+  return value
+}
+
+function choice<A extends string>(body: Record<string, unknown>, field: string, allowed: ReadonlyArray<A>): A | undefined!FsError! {
+  const value = body[field]
+  if (value === undefined) return undefined
+  return allowed.find((a) => a === value) ?? throw invalid(field, `${field} must be one of: ${allowed.join(", ")}.`)
+}
+
+function list(body: Record<string, unknown>, field: string): ReadonlyArray<string>!FsError! {
+  const value = body[field]
+  if (!Array.isArray(value) || !value.every((item) => typeof item === "string")) throw invalid(field, `${field} must be a list of object IDs.`)
+  return value as ReadonlyArray<string>
+}
+
+function startOf(body: Record<string, unknown>): { branch: string } | { commit: string } | undefined!FsError! {
+  const from = body["from"]
+  if (from === undefined) return undefined
+  if (typeof from !== "object" || from === null) throw invalid("from", "from names a branch or a commit.")
+  const fields = from as Record<string, unknown>
+  if (fields["branch"] !== undefined && fields["commit"] === undefined) return { branch: text(fields, "branch") }
+  if (fields["commit"] !== undefined && fields["branch"] === undefined) return { commit: text(fields, "commit") }
+  throw invalid("from", "from names a branch or a commit.")
+}
+
+function wholeNumber(query: URLSearchParams, field: string): number | undefined!FsError! {
+  const raw = query.get(field)
+  if (raw === null) return undefined
+  if (!/^\d{1,15}$/.test(raw)) throw invalid(field, `${field} must be a whole number.`)
+  return Number(raw)
+}
+
+function pageOf(query: URLSearchParams): FsPage!FsError! {
+  return { after: query.get("after") ?? undefined, limit: wholeNumber(query, "limit") }
+}

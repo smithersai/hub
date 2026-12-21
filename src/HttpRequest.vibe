@@ -1,0 +1,153 @@
+/** What every HTTP route shares: bounded bodies, principals and the `BCH1` batch format. */
+import { verifyAuthToken } from "./Auth.ts"
+import { HubAuthError, type HubError, HubInvalidInputError, HubStorageError } from "./Errors.vibe"
+
+export interface HubHttpOptions {
+  authSecret?: string
+  allowUnsignedDevActor?: boolean
+  maxBodyBytes?: number
+}
+
+export const DEFAULT_MAX_HTTP_BODY_BYTES = 128 * 1024 * 1024
+
+export function readBoundedBodyBytes(request: Request, maxBytes: number, operation: string): Uint8Array!HubStorageError {
+  return try(
+    async (req, max) => {
+      const cl = req.headers.get("content-length")
+      if (cl !== null) {
+        const parsed = Number.parseInt(cl, 10)
+        if (Number.isFinite(parsed) && parsed > max) {
+          throw new Error(`PAYLOAD_TOO_LARGE:${parsed}:${max}`)
+        }
+      }
+      if (!req.body) {
+        const buf = new Uint8Array(await req.arrayBuffer())
+        if (buf.byteLength > max) {
+          throw new Error(`PAYLOAD_TOO_LARGE:${buf.byteLength}:${max}`)
+        }
+        return buf
+      }
+      const reader = req.body.getReader()
+      const chunks: Array<Uint8Array> = []
+      let total = 0
+      try {
+        for (;;) {
+          const { done, value } = await reader.read()
+          if (done) break
+          if (value) {
+            total += value.byteLength
+            if (total > max) {
+              await reader.cancel()
+              throw new Error(`PAYLOAD_TOO_LARGE:${total}:${max}`)
+            }
+            chunks.push(value)
+          }
+        }
+      } finally {
+        reader.releaseLock()
+      }
+      const out = new Uint8Array(total)
+      let off = 0
+      for (const chunk of chunks) {
+        out.set(chunk, off)
+        off += chunk.byteLength
+      }
+      return out
+    },
+    (cause) => new HubStorageError({ operation, message: String(cause), cause }),
+    request,
+    maxBytes
+  )
+}
+
+export function readBoundedJsonBody(
+  request: Request,
+  maxBytes: number,
+  operation: string,
+  allowEmpty = false
+): Record<string, unknown>!HubError {
+  const bytes = readBoundedBodyBytes(request, maxBytes, operation)
+  if (allowEmpty && bytes.byteLength === 0) {
+    return sync(() => ({}) as Record<string, unknown>)
+  }
+  return try(
+    (b) => {
+      const text = new TextDecoder("utf-8", { fatal: true }).decode(b)
+      const parsed = JSON.parse(text) as unknown
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        throw new Error("expected JSON object body")
+      }
+      return parsed as Record<string, unknown>
+    },
+    (cause) => new HubInvalidInputError({ field: operation, message: String(cause) }),
+    bytes
+  )
+}
+
+export interface AuthenticatedPrincipal {
+  actor: string
+  allowedRepos?: ReadonlyArray<string>
+}
+
+export function encodeBatchResponse(items: ReadonlyArray<{ sha256: string; bytes: Uint8Array }>): Uint8Array {
+  // Binary batch wire format: "BCH1" + u32 count + repeated (64-byte hex + u32 len + raw bytes)
+  let total = 8
+  for (const item of items) {
+    total += 64 + 4 + item.bytes.byteLength
+  }
+  const out = new Uint8Array(total)
+  const view = new DataView(out.buffer)
+  out[0] = 0x42 // B
+  out[1] = 0x43 // C
+  out[2] = 0x48 // H
+  out[3] = 0x31 // 1
+  view.setUint32(4, items.length, true)
+  const enc = new TextEncoder()
+  let off = 8
+  for (const item of items) {
+    out.set(enc.encode(item.sha256.toLowerCase()), off)
+    off += 64
+    view.setUint32(off, item.bytes.byteLength, true)
+    off += 4
+    out.set(item.bytes, off)
+    off += item.bytes.byteLength
+  }
+  return out
+}
+
+export function authenticateRequest(
+  request: Request,
+  options: HubHttpOptions,
+  nowMs: number,
+  targetRepo?: string
+): AuthenticatedPrincipal!HubAuthError {
+  const authHeader = sync((req) => req.headers.get("authorization"), request)
+  if (options.authSecret !== undefined) {
+    if (authHeader === null || !sync((h) => h.startsWith("Bearer "), authHeader)) {
+      throw new HubAuthError({ reason: "missing", message: "missing Bearer authorization token" })
+    }
+    const token = sync((h) => h.slice("Bearer ".length).trim(), authHeader)
+    const verified = sync((sec, tok, now) => verifyAuthToken(sec, tok, now), options.authSecret, token, nowMs)
+    if (!verified.ok) {
+      throw new HubAuthError({ reason: verified.reason, message: `authentication failed: ${verified.reason}` })
+    }
+    if (
+      targetRepo !== undefined &&
+      verified.payload.repos !== undefined &&
+      !sync((repos, target) => repos.includes(target), verified.payload.repos, targetRepo)
+    ) {
+      throw new HubAuthError({ reason: "scope_denied", message: `token not scoped for ${targetRepo}` })
+    }
+    return {
+      actor: verified.payload.actor,
+      ...(verified.payload.repos !== undefined ? { allowedRepos: verified.payload.repos } : {})
+    }
+  }
+
+  if (options.allowUnsignedDevActor === true) {
+    const actor = sync((req) => req.headers.get("x-smithers-actor") ?? "anonymous", request)
+    return { actor }
+  }
+
+  throw new HubAuthError({ reason: "missing", message: "hub auth not configured (fail-closed)" })
+}

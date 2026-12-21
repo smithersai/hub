@@ -7,7 +7,9 @@
  * - Optional `allowUnsignedDevActor: true` permits `x-smithers-actor` ONLY for local dev/tests.
  */
 import * as nodeHttp from "node:http"
-import { assertValidAuthSecret, verifyAuthToken } from "./Auth.ts"
+import { Readable } from "node:stream"
+import { pipeline } from "node:stream/promises"
+import { assertValidAuthSecret } from "./Auth.ts"
 import { sha256Hex } from "./GitFormat.ts"
 import {
   HubAuthError,
@@ -19,97 +21,15 @@ import {
   HubPermissionError,
   HubStorageError
 } from "./Errors.vibe"
+import { HubFs } from "./Fs.vibe"
+import { handleFsRequest, isFsPath } from "./FsHttp.vibe"
+import { authenticateRequest, DEFAULT_MAX_HTTP_BODY_BYTES, encodeBatchResponse, type HubHttpOptions, readBoundedBodyBytes, readBoundedJsonBody } from "./HttpRequest.vibe"
 import { type DeltaEntry, Hub, type PeerHubClient, type ResolvedRef } from "./Hub.vibe"
 import type { CommitRecord, OverlayEntryRecord, SandboxMountRecord } from "./MetadataStore.vibe"
 
-export interface HubHttpOptions {
-  authSecret?: string
-  allowUnsignedDevActor?: boolean
-  maxBodyBytes?: number
-}
-
-const DEFAULT_MAX_HTTP_BODY_BYTES = 128 * 1024 * 1024
-
-function readBoundedBodyBytes(request: Request, maxBytes: number, operation: string): Uint8Array!HubStorageError {
-  return try(
-    async (req, max) => {
-      const cl = req.headers.get("content-length")
-      if (cl !== null) {
-        const parsed = Number.parseInt(cl, 10)
-        if (Number.isFinite(parsed) && parsed > max) {
-          throw new Error(`PAYLOAD_TOO_LARGE:${parsed}:${max}`)
-        }
-      }
-      if (!req.body) {
-        const buf = new Uint8Array(await req.arrayBuffer())
-        if (buf.byteLength > max) {
-          throw new Error(`PAYLOAD_TOO_LARGE:${buf.byteLength}:${max}`)
-        }
-        return buf
-      }
-      const reader = req.body.getReader()
-      const chunks: Array<Uint8Array> = []
-      let total = 0
-      try {
-        for (;;) {
-          const { done, value } = await reader.read()
-          if (done) break
-          if (value) {
-            total += value.byteLength
-            if (total > max) {
-              await reader.cancel()
-              throw new Error(`PAYLOAD_TOO_LARGE:${total}:${max}`)
-            }
-            chunks.push(value)
-          }
-        }
-      } finally {
-        reader.releaseLock()
-      }
-      const out = new Uint8Array(total)
-      let off = 0
-      for (const chunk of chunks) {
-        out.set(chunk, off)
-        off += chunk.byteLength
-      }
-      return out
-    },
-    (cause) => new HubStorageError({ operation, message: String(cause), cause }),
-    request,
-    maxBytes
-  )
-}
-
-function readBoundedJsonBody(
-  request: Request,
-  maxBytes: number,
-  operation: string,
-  allowEmpty = false
-): Record<string, unknown>!HubError {
-  const bytes = readBoundedBodyBytes(request, maxBytes, operation)
-  if (allowEmpty && bytes.byteLength === 0) {
-    return sync(() => ({}) as Record<string, unknown>)
-  }
-  return try(
-    (b) => {
-      const text = new TextDecoder("utf-8", { fatal: true }).decode(b)
-      const parsed = JSON.parse(text) as unknown
-      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-        throw new Error("expected JSON object body")
-      }
-      return parsed as Record<string, unknown>
-    },
-    (cause) => new HubInvalidInputError({ field: operation, message: String(cause) }),
-    bytes
-  )
-}
+export type { HubHttpOptions } from "./HttpRequest.vibe"
 
 const PRIVATE_NO_STORE_HEADERS = { "cache-control": "private, no-store" } as const
-
-interface AuthenticatedPrincipal {
-  actor: string
-  allowedRepos?: ReadonlyArray<string>
-}
 
 function errorToStatus(e: HubError): number {
   return match (e) {
@@ -123,70 +43,14 @@ function errorToStatus(e: HubError): number {
   }
 }
 
-function encodeBatchResponse(items: ReadonlyArray<{ sha256: string; bytes: Uint8Array }>): Uint8Array {
-  // Binary batch wire format: "BCH1" + u32 count + repeated (64-byte hex + u32 len + raw bytes)
-  let total = 8
-  for (const item of items) {
-    total += 64 + 4 + item.bytes.byteLength
-  }
-  const out = new Uint8Array(total)
-  const view = new DataView(out.buffer)
-  out[0] = 0x42 // B
-  out[1] = 0x43 // C
-  out[2] = 0x48 // H
-  out[3] = 0x31 // 1
-  view.setUint32(4, items.length, true)
-  const enc = new TextEncoder()
-  let off = 8
-  for (const item of items) {
-    out.set(enc.encode(item.sha256.toLowerCase()), off)
-    off += 64
-    view.setUint32(off, item.bytes.byteLength, true)
-    off += 4
-    out.set(item.bytes, off)
-    off += item.bytes.byteLength
-  }
-  return out
-}
-
-function authenticateRequest(
-  request: Request,
-  options: HubHttpOptions,
-  nowMs: number,
-  targetRepo?: string
-): AuthenticatedPrincipal!HubAuthError {
-  const authHeader = sync((req) => req.headers.get("authorization"), request)
-  if (options.authSecret !== undefined) {
-    if (authHeader === null || !sync((h) => h.startsWith("Bearer "), authHeader)) {
-      throw new HubAuthError({ reason: "missing", message: "missing Bearer authorization token" })
-    }
-    const token = sync((h) => h.slice("Bearer ".length).trim(), authHeader)
-    const verified = sync((sec, tok, now) => verifyAuthToken(sec, tok, now), options.authSecret, token, nowMs)
-    if (!verified.ok) {
-      throw new HubAuthError({ reason: verified.reason, message: `authentication failed: ${verified.reason}` })
-    }
-    if (
-      targetRepo !== undefined &&
-      verified.payload.repos !== undefined &&
-      !sync((repos, target) => repos.includes(target), verified.payload.repos, targetRepo)
-    ) {
-      throw new HubAuthError({ reason: "scope_denied", message: `token not scoped for ${targetRepo}` })
-    }
-    return {
-      actor: verified.payload.actor,
-      ...(verified.payload.repos !== undefined ? { allowedRepos: verified.payload.repos } : {})
-    }
-  }
-
-  if (options.allowUnsignedDevActor === true) {
-    const actor = sync((req) => req.headers.get("x-smithers-actor") ?? "anonymous", request)
-    return { actor }
-  }
-
-  throw new HubAuthError({ reason: "missing", message: "hub auth not configured (fail-closed)" })
-}
-
+/** `/v1/fs` and `/v1/git` answer when a `HubFs` is in context, and are unknown routes otherwise. */
 export function handleHubRequest(request: Request, options: HubHttpOptions = {}): Response!!Hub {
+  if (sync(isFsPath, request.url)) {
+    const fs = Effect.serviceOption(HubFs)
+    if (fs is Option.Some(let service)) {
+      provide HubFs = service { return handleFsRequest(request, options) }
+    }
+  }
   const parsed = sync((req) => {
     try {
       const url = new URL(req.url)
@@ -639,9 +503,9 @@ export function startNodeHubServer(
   host = "127.0.0.1",
   options: HubHttpOptions = {}
 ): NodeHubServerHandle!HubStorageError!Hub {
-  const hubService = Hub()
+  const services = Effect.context<Hub>()
   return try(
-    async (handler, svc, p, h, opts, defaultMaxBody) => {
+    async (handler, context, p, h, opts, defaultMaxBody) => {
       if (opts.authSecret !== undefined) {
         assertValidAuthSecret(opts.authSecret)
       }
@@ -687,13 +551,21 @@ export function startNodeHubServer(
             ...(method !== "GET" && method !== "HEAD" ? { body: bodyBytes } : {})
           })
           const webRes = await Effect.runPromise(
-            Effect.provideService(handler(webReq, opts), Hub, svc)
+            Effect.provideContext(handler(webReq, opts), context)
           )
           res.statusCode = webRes.status
           webRes.headers.forEach((val, key) => res.setHeader(key, val))
-          const out = Buffer.from(await webRes.arrayBuffer())
-          res.end(out)
+          if (webRes.body === null) {
+            res.end()
+            return
+          }
+          await pipeline(Readable.fromWeb(webRes.body as import("node:stream/web").ReadableStream), res)
         } catch (err) {
+          // Too late for a status: cutting the connection is the only honest signal.
+          if (res.headersSent) {
+            res.destroy()
+            return
+          }
           res.statusCode = 500
           res.setHeader("content-type", "application/json")
           res.end(JSON.stringify({ error: String(err) }))
@@ -717,7 +589,7 @@ export function startNodeHubServer(
     },
     (cause) => new HubStorageError({ operation: "http.listen", message: String(cause), cause }),
     handleHubRequest,
-    hubService,
+    services,
     port,
     host,
     options,

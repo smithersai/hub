@@ -1,0 +1,217 @@
+/**
+ * Git's smart HTTP transport over `HubFs`, so `git clone`, `fetch` and `push` work.
+ * Fetching speaks protocol version 2 only; pushing has no version 2 in Git.
+ */
+import { gunzipSync } from "node:zlib"
+import { FsError, HubAuthError, type FsErrorCode } from "./Errors.vibe"
+import { type FsBranch, type FsCaller, type FsFailure, HubFs } from "./Fs.vibe"
+import { authenticateRequest, type HubHttpOptions, readBoundedBodyBytes } from "./HttpRequest.vibe"
+import { isOid } from "./internal/gitObject.ts"
+import { concat, DELIM, FLUSH, packet, readUntilFlush, sideband, withBearer } from "./internal/gitWire.ts"
+
+const ZERO = "0".repeat(40)
+const AGENT = "agent=smithers-hub"
+/** Ref commands and negotiation lines beside a pack. */
+const COMMAND_BYTES = 4 * 1024 * 1024
+const HEADS = "refs/heads/"
+
+export function handleGitRequest(
+  request: Request,
+  method: string,
+  parts: ReadonlyArray<string>,
+  query: URLSearchParams,
+  options: HubHttpOptions
+): Response!FsFailure!HubFs {
+  const project = parts.length >= 2 && parts[1]!.endsWith(".git") ? `${parts[0]}/${parts[1]!.slice(0, -4)}` : undefined
+  const action = parts.slice(2).join("/")
+  if (project === undefined) return plain(404, "not found\n")
+  const signed = sync(withBearer, request)
+  let caller: FsCaller
+  try {
+    caller = authenticateRequest(signed, options, Clock.currentTimeMillis())
+  } catch (e) {
+    return sync(() => new Response("Sign in with your Smithers token as the password.\n", { status: 401, headers: { "www-authenticate": 'Basic realm="Smithers"' } }))
+  }
+  return match (`${method} ${action}`) {
+    when "GET info/refs": advertise(request, caller, project, query.get("service"))
+    when "POST git-upload-pack": uploadPack(request, caller, project)
+    when "POST git-receive-pack": receivePack(request, caller, project)
+    default: plain(404, "not found\n")
+  }
+}
+
+function plain(status: number, body: string): Response {
+  return new Response(body, { status, headers: { "content-type": "text/plain; charset=utf-8", "cache-control": "no-store" } })
+}
+
+function gitBody(type: string, parts: ReadonlyArray<Uint8Array>): Response {
+  return new Response(concat(parts), { headers: { "content-type": `application/x-${type}`, "cache-control": "no-store" } })
+}
+
+function allBranches(caller: FsCaller, project: string): ReadonlyArray<FsBranch>!FsFailure!HubFs {
+  const all: Array<FsBranch> = []
+  let after: string | undefined
+  do {
+    const page = HubFs.listBranches(caller, project, { after })
+    all.push(...page.branches)
+    after = page.next ?? undefined
+  } while (after !== undefined)
+  return sync((list) => list.sort((a, b) => (a.name < b.name ? -1 : 1)), all)
+}
+
+function isVersion2(request: Request): boolean {
+  return (request.headers.get("git-protocol") ?? "").split(":").includes("version=2")
+}
+
+function advertise(request: Request, caller: FsCaller, project: string, service: string | null): Response!FsFailure!HubFs {
+  if (service === "git-upload-pack") {
+    HubFs.getProject(caller, project)
+    if (!isVersion2(request)) {
+      return gitBody("git-upload-pack-advertisement", [packet("# service=git-upload-pack\n"), FLUSH, packet("ERR This server needs Git protocol version 2. Update Git, or unset protocol.version.\n")])
+    }
+    const lines = ["version 2\n", `${AGENT}\n`, "ls-refs=unborn\n", "fetch=shallow\n", "object-format=sha1\n"]
+    return gitBody("git-upload-pack-advertisement", [...lines.map(packet), FLUSH])
+  }
+  if (service === "git-receive-pack") {
+    const branches = allBranches(caller, project)
+    const capabilities = `\0report-status delete-refs ofs-delta object-format=sha1 ${AGENT}\n`
+    const refs = branches.length === 0 ? [`${ZERO} capabilities^{}`] : branches.map((b) => `${b.head} ${HEADS}${b.name}`)
+    return gitBody("git-receive-pack-advertisement", [
+      packet("# service=git-receive-pack\n"),
+      FLUSH,
+      ...refs.map((ref, i) => packet(i === 0 ? `${ref}${capabilities}` : `${ref}\n`)),
+      FLUSH
+    ])
+  }
+  return plain(400, "Only git-upload-pack and git-receive-pack are served.\n")
+}
+
+function readGitBody(request: Request, limit: number): Uint8Array!FsError! {
+  const tooLarge = new FsError({ code: "pack_too_large", message: `A push can carry at most ${limit} bytes. Push an earlier commit first.`, details: { limit } })
+  const raw = readBoundedBodyBytes(request, limit, "git") catch (e) => throw (e.message.includes("PAYLOAD_TOO_LARGE:") ? tooLarge : badRequest())
+  if (request.headers.get("content-encoding") !== "gzip") return raw
+  return try((b, max, gunzip) => new Uint8Array(gunzip(b, { maxOutputLength: max })), () => badRequest(), raw, limit, gunzipSync)
+}
+
+function badRequest(): FsError {
+  return new FsError({ code: "invalid_request", message: "The Git request is malformed." })
+}
+
+function uploadPack(request: Request, caller: FsCaller, project: string): Response!FsFailure!HubFs {
+  const body = readGitBody(request, COMMAND_BYTES)
+  if (!isVersion2(request)) throw badRequest()
+  const { lines } = try((b, read) => read(b), () => badRequest(), body, readUntilFlush)
+  const split = lines.indexOf("\u0001")
+  const args = split < 0 ? [] : lines.slice(split + 1)
+  if (lines[0] === "command=ls-refs") return listRefs(caller, project, args)
+  if (lines[0] === "command=fetch") return fetchPack(caller, project, args)
+  throw badRequest()
+}
+
+function listRefs(caller: FsCaller, project: string, args: ReadonlyArray<string>): Response!FsFailure!HubFs {
+  const { defaultBranch } = HubFs.getProject(caller, project)
+  const branches = allBranches(caller, project)
+  const prefixes = args.filter((a) => a.startsWith("ref-prefix ")).map((a) => a.slice(11))
+  const wanted = (ref: string): boolean => prefixes.length === 0 || prefixes.some((p) => ref.startsWith(p))
+  const out: Array<Uint8Array> = []
+  const main = branches.find((b) => b.name === defaultBranch)
+  if (wanted("HEAD")) {
+    if (main !== undefined) out.push(packet(`${main.head} HEAD symref-target:${HEADS}${defaultBranch}\n`))
+    else if (args.includes("unborn")) out.push(packet(`unborn HEAD symref-target:${HEADS}${defaultBranch}\n`))
+  }
+  for (const branch of branches) if (wanted(`${HEADS}${branch.name}`)) out.push(packet(`${branch.head} ${HEADS}${branch.name}\n`))
+  return gitBody("git-upload-pack-result", [...out, FLUSH])
+}
+
+function fetchPack(caller: FsCaller, project: string, args: ReadonlyArray<string>): Response!FsFailure!HubFs {
+  const named = (word: string): ReadonlyArray<string> => args.filter((a) => a.startsWith(`${word} `)).map((a) => a.slice(word.length + 1))
+  const want = named("want")
+  const have = named("have")
+  const clientShallow = named("shallow")
+  const deepen = named("deepen")[0]
+  const depth = deepen === undefined ? undefined : Number(deepen)
+  if (want.length === 0 || ![...want, ...have, ...clientShallow].every(isOid) || (depth !== undefined && !(Number.isInteger(depth) && depth > 0))) throw badRequest()
+  if (args.some((a) => a.startsWith("deepen-"))) {
+    return gitBody("git-upload-pack-result", [packet("ERR This server supports --depth, but not other ways to shorten history.\n")])
+  }
+  const head: Array<Uint8Array> = []
+  if (!args.includes("done")) {
+    const absent = have.length === 0 ? [] : HubFs.missingObjects(caller, project, have)
+    const common = have.filter((oid) => !absent.includes(oid))
+    head.push(packet("acknowledgments\n"))
+    if (common.length === 0) return gitBody("git-upload-pack-result", [...head, packet("NAK\n"), FLUSH])
+    head.push(...common.map((oid) => packet(`ACK ${oid}\n`)), packet("ready\n"), DELIM)
+  }
+  const pack = HubFs.exportPack(caller, project, { want, have, depth, clientShallow })
+  if (depth !== undefined || pack.shallow.length > 0 || pack.unshallow.length > 0) {
+    head.push(
+      packet("shallow-info\n"),
+      ...pack.shallow.map((oid) => packet(`shallow ${oid}\n`)),
+      ...pack.unshallow.map((oid) => packet(`unshallow ${oid}\n`)),
+      DELIM
+    )
+  }
+  head.push(packet("packfile\n"))
+  const start = sync(concat, head)
+  const stream = Stream.toReadableStream(gitPackets(start, pack.bytes))
+  return sync((s) => new Response(s, { headers: { "content-type": "application/x-git-upload-pack-result", "cache-control": "no-store" } }), stream)
+}
+
+function* gitPackets(start: Uint8Array, pack: Stream.Stream<Uint8Array, FsFailure>) {
+  yield start
+  for (const chunk of pack) yield sideband(chunk)
+  yield FLUSH
+}
+
+interface RefCommand {
+  old: string
+  next: string
+  ref: string
+}
+
+function receivePack(request: Request, caller: FsCaller, project: string): Response!FsFailure!HubFs {
+  const body = readGitBody(request, HubFs().limits.packBytes + COMMAND_BYTES)
+  const { lines, rest } = try((b, read) => read(b), () => badRequest(), body, readUntilFlush)
+  // Before a large push Git sends an empty request to check that it is signed in.
+  if (lines.length === 0) {
+    HubFs.getProject(caller, project)
+    return gitBody("git-receive-pack-result", [])
+  }
+  const allowShallow = lines.some((line) => line.startsWith("shallow "))
+  const commands: Array<RefCommand> = []
+  for (const line of lines) {
+    if (line.startsWith("shallow ")) continue
+    const found = /^([0-9a-f]{40}) ([0-9a-f]{40}) ([^\0]+)/.exec(line) ?? throw badRequest()
+    commands.push({ old: found[1]!, next: found[2]!, ref: found[3]! })
+  }
+  const report: Array<string> = []
+  try {
+    if (rest.byteLength > 0) HubFs.uploadPack(caller, project, rest)
+    report.push("unpack ok\n")
+  } catch (e) {
+    const reason = reasonOf(e)
+    report.push(`unpack ${reason}\n`, ...commands.map((c) => `ng ${c.ref} ${reason}\n`))
+    return gitBody("git-receive-pack-result", [...report.map(packet), FLUSH])
+  }
+  for (const command of commands) {
+    const outcome = applyCommand(caller, project, command, allowShallow) catch (e) => reasonOf(e)
+    report.push(outcome === "ok" ? `ok ${command.ref}\n` : `ng ${command.ref} ${outcome}\n`)
+  }
+  return gitBody("git-receive-pack-result", [...report.map(packet), FLUSH])
+}
+
+/** Git has already asked for `--force` before it sends a push that drops commits; the old head goes to trash. */
+function applyCommand(caller: FsCaller, project: string, command: RefCommand, allowShallow: boolean): string!FsFailure!HubFs {
+  if (!command.ref.startsWith(HEADS)) return "only branches can be pushed"
+  const name = command.ref.slice(HEADS.length)
+  if (command.next === ZERO) HubFs.deleteBranch(caller, project, name, command.old)
+  else HubFs.push(caller, project, name, { expectedHead: command.old === ZERO ? null : command.old, head: command.next, force: true, allowShallow })
+  return "ok"
+}
+
+const RETRY: ReadonlyArray<FsErrorCode> = ["busy"]
+
+function reasonOf(error: FsFailure): string {
+  if (error is FsError) return (RETRY.includes(error.code) ? `try again: ${error.message}` : error.message).replaceAll("\n", " ")
+  return "storage did not answer; try again"
+}

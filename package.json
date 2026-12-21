@@ -61,6 +61,18 @@
       "types": "./dist/esm/Http.d.ts",
       "import": "./dist/esm/Http.js"
     },
+    "./Fs": {
+      "types": "./dist/esm/Fs.d.ts",
+      "import": "./dist/esm/Fs.js"
+    },
+    "./FsHttp": {
+      "types": "./dist/esm/FsHttp.d.ts",
+      "import": "./dist/esm/FsHttp.js"
+    },
+    "./PackStore": {
+      "types": "./dist/esm/PackStore.d.ts",
+      "import": "./dist/esm/PackStore.js"
+    },
     "./PackageStore": {
       "types": "./dist/esm/PackageStore.d.ts",
       "import": "./dist/esm/PackageStore.js"

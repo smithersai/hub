@@ -4,24 +4,31 @@
  * Deployed via Alchemy (zero Wrangler config): R2 bucket, SQL metadata executor,
  * and signing secret are injected as Effect layers at the Worker boundary.
  */
+import { HubFsLive } from "./Fs.vibe"
 import { handleHubRequest } from "./Http.vibe"
 import { HubLive } from "./Hub.vibe"
 import { MetadataStoreSql, type SqlExecutor } from "./MetadataStore.vibe"
 import { ObjectStoreR2, type R2BucketBinding } from "./ObjectStore.vibe"
+import { type PackBucketBinding, PackStoreR2 } from "./PackStore.vibe"
 
 export interface CloudflareHubEnv {
   OBJECT_STORE_BUCKET: R2BucketBinding
   METADATA_SQL: SqlExecutor
   HUB_AUTH_SECRET: string
+  /** Turns on `/v1/fs` and `/v1/git`. Needs a `METADATA_SQL` from `makeDurableSqlExecutor`. */
+  PACK_BUCKET?: PackBucketBinding
 }
 
 export function handleCloudflareHubRequest(env: CloudflareHubEnv, request: Request): Response!! {
-  const layer = HubLive.pipe(
-    Layer.provide(Layer.mergeAll(ObjectStoreR2(env.OBJECT_STORE_BUCKET), MetadataStoreSql(env.METADATA_SQL)))
-  )
+  const metadata = MetadataStoreSql(env.METADATA_SQL)
+  const hub = HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreR2(env.OBJECT_STORE_BUCKET), metadata)))
+  const auth = { authSecret: env.HUB_AUTH_SECRET }
   return do {
-    provide layer {
-      handleHubRequest(request, { authSecret: env.HUB_AUTH_SECRET })
+    if (env.PACK_BUCKET === undefined) {
+      provide hub { handleHubRequest(request, auth) }
+    } else {
+      const fs = HubFsLive().pipe(Layer.provide(Layer.mergeAll(PackStoreR2(env.PACK_BUCKET), metadata)))
+      provide Layer.mergeAll(hub, fs) { handleHubRequest(request, auth) }
     }
   }
 }
