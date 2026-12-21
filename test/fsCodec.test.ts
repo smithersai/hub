@@ -146,16 +146,20 @@ describe("pkt-lines", () => {
 })
 
 describe("merge decisions", () => {
-  it("covers every combination of absent, two files and two directories", () => {
+  it("takes the changed side, and conflicts only when both changed differently", () => {
     const item = (oid: string, mode = 0o100644) => ({ name: "n", mode, oid: oid.repeat(40) })
-    const sides = [undefined, item("1"), item("2"), item("1", 0o100755), item("a", 0o040000), item("b", 0o040000)]
+    const sides = [undefined, item("1"), item("2"), item("1", 0o100755), item("3", 0o120000)]
+    const eq = (a: (typeof sides)[number], b: (typeof sides)[number]) => a?.oid === b?.oid && a?.mode === b?.mode
     for (const base of sides) for (const ours of sides) for (const theirs of sides) {
       const step = mergeStep(base, ours, theirs)
-      const eq = (a: typeof base, b: typeof base) => a?.oid === b?.oid && a?.mode === b?.mode
-      if (eq(ours, theirs) || eq(base, theirs)) expect(step).toEqual({ step: "take", item: ours })
-      else if (eq(base, ours)) expect(step).toEqual({ step: "take", item: theirs })
-      else expect(step.step).not.toBe("take")
+      const changed = [ours, theirs].filter((side) => !eq(side, base))
+      if (changed.length === 2 && !eq(ours, theirs)) expect("conflict" in step).toBe(true)
+      else expect(step).toEqual({ item: changed.length === 0 ? base : changed[0] })
     }
+    expect(mergeStep(item("1"), undefined, item("2"))).toEqual({ conflict: "deleted_by_us" })
+    expect(mergeStep(item("1"), item("2"), undefined)).toEqual({ conflict: "deleted_by_them" })
+    expect(mergeStep(undefined, item("1"), item("2"))).toEqual({ conflict: "both_added" })
+    expect(mergeStep(item("1"), item("2"), item("3", 0o120000))).toEqual({ conflict: "type_changed" })
   })
   it("coalesces ranges without losing or reordering any", () => {
     const random = rng(3)
@@ -267,13 +271,13 @@ describe.each([
       Effect.gen(function* () {
         const store = yield* PackStore
         const bytes = randomBytes(1_000)
-        const id = yield* store.put("a", bytes)
-        expect(yield* store.put("a", bytes)).toBe(id)
+        const id = "0f".repeat(32)
+        yield* store.put("a", id, bytes)
         expect(Buffer.from(yield* store.read("a", id, 10, 20))).toEqual(bytes.subarray(10, 30))
         for (const [account, offset, length] of [["b", 0, 1], ["a", 990, 20]] as const) {
           expect((yield* Effect.flip(store.read(account, id, offset, length)))._tag).toBe("HubStorageError")
         }
-        yield* store.put("b", bytes)
+        yield* store.put("b", id, bytes)
         yield* store.remove("a", id)
         yield* store.remove("a", id)
         yield* Effect.flip(store.read("a", id, 0, 1))

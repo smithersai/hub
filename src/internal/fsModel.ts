@@ -73,6 +73,8 @@ export interface BranchRow {
   readonly updatedAt: number
   readonly revision: number
   readonly requestId: string | null
+  /** The trash entry this branch came back from, so a repeated restore finds it. */
+  readonly restoredFrom?: string
 }
 
 export interface TrashRow {
@@ -106,7 +108,7 @@ export interface ObjectRow {
 }
 
 export interface PackRow {
-  /** `pending`: bytes may exist, no object row names them. `removing`: bytes are going; do not reuse the name yet. */
+  /** `pending`: bytes may exist, no object row names them. `removing`: no object row will name it again. */
   readonly state: "pending" | "stored" | "removing"
   readonly bytes: number
   readonly live: number
@@ -208,24 +210,21 @@ export type ConflictReason = "both_modified" | "both_added" | "deleted_by_us" | 
 const same = (a: TreeItem | undefined, b: TreeItem | undefined): boolean => a?.oid === b?.oid && a?.mode === b?.mode
 const isDir = (item: TreeItem | undefined): boolean => item !== undefined && isTreeMode(item.mode)
 
-export type MergeStep =
-  | { readonly step: "take"; readonly item: TreeItem | undefined }
-  | { readonly step: "descend" }
-  | { readonly step: "conflict"; readonly reason: ConflictReason }
+export type MergeStep = { readonly item: TreeItem | undefined } | { readonly conflict: ConflictReason }
 
-/** Decide one name of a three-way merge. An absent directory descends as an empty one. */
+/** Decide one side-independent entry of a three-way merge; directories conflict only through their contents. */
 export function mergeStep(base: TreeItem | undefined, ours: TreeItem | undefined, theirs: TreeItem | undefined): MergeStep {
-  if (same(ours, theirs) || same(base, theirs)) return { step: "take", item: ours }
-  if (same(base, ours)) return { step: "take", item: theirs }
-  const present = [base, ours, theirs].filter((item) => item !== undefined)
-  if (present.every(isDir)) return { step: "descend" }
-  if (present.some(isDir) || (ours !== undefined && theirs !== undefined && entryKind(ours.mode) !== entryKind(theirs.mode))) {
-    return { step: "conflict", reason: "type_changed" }
-  }
-  if (ours === undefined) return { step: "conflict", reason: "deleted_by_us" }
-  if (theirs === undefined) return { step: "conflict", reason: "deleted_by_them" }
-  return { step: "conflict", reason: base === undefined ? "both_added" : "both_modified" }
+  if (same(ours, theirs) || same(base, theirs)) return { item: ours }
+  if (same(base, ours)) return { item: theirs }
+  if (ours === undefined) return { conflict: "deleted_by_us" }
+  if (theirs === undefined) return { conflict: "deleted_by_them" }
+  if (entryKind(ours.mode) !== entryKind(theirs.mode)) return { conflict: "type_changed" }
+  return { conflict: base === undefined ? "both_added" : "both_modified" }
 }
+
+/** A file and a folder of one name are separate entries, as in Git's own merge. */
+export const fileOf = (item: TreeItem | undefined): TreeItem | undefined => (isDir(item) ? undefined : item)
+export const folderOf = (item: TreeItem | undefined): TreeItem | undefined => (isDir(item) ? item : undefined)
 
 export interface ByteRange {
   readonly pack: string

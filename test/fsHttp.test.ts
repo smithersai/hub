@@ -331,6 +331,7 @@ describe("branches", () => {
     await call(hub, "ada", "PUT", `${at}/branches/b`, { requestId: "b2" })
     expect((await call(hub, "ada", "POST", `${at}/trash/${gone.json.id}/restore`)).json.code).toBe("branch_exists")
     expect((await call(hub, "ada", "POST", `${at}/trash/${gone.json.id}/restore`, { as: "b-old" })).json).toMatchObject({ name: "b-old", head: mine })
+    expect((await call(hub, "ada", "POST", `${at}/trash/${gone.json.id}/restore`, { as: "b-old" })).json).toMatchObject({ name: "b-old", head: mine })
     expect((await call(hub, "ada", "POST", `${at}/trash/${gone.json.id}/restore`, { as: "b-3" })).json.code).toBe("trash_not_found")
     const again = await call(hub, "ada", "DELETE", `${at}/branches/b-old?expectedHead=${mine}`)
     expect((await call(hub, "ada", "DELETE", `${at}/trash/${again.json.id}`)).json).toEqual({ id: again.json.id })

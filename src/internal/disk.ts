@@ -60,6 +60,12 @@ export function diskPutBlob(
       // Fall through and atomically rewrite/repair
     }
   }
+  writeDurably(rootDir, dest, bytes)
+  return digest
+}
+
+/** Write, fsync and rename, so a crash leaves the whole file or none. */
+function writeDurably(rootDir: string, dest: string, bytes: Uint8Array): void {
   nodeFs.mkdirSync(nodePath.dirname(dest), { recursive: true, mode: 0o700 })
   const tmp = `${dest}.${process.pid}.${nodeCrypto.randomBytes(6).toString("hex")}.tmp`
   try {
@@ -83,7 +89,11 @@ export function diskPutBlob(
     }
     throw err
   }
-  return digest
+}
+
+/** Store bytes under a caller-chosen 64-hex name. */
+export function diskWriteNamed(rootDir: string, name: string, bytes: Uint8Array): void {
+  writeDurably(rootDir, blobPath(rootDir, name), bytes)
 }
 
 export function diskGetBlob(rootDir: string, sha256: string, maxBytes = DEFAULT_MAX_BLOB_BYTES): Uint8Array | undefined {

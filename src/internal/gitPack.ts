@@ -264,3 +264,23 @@ export function writePack(objects: ReadonlyArray<RawObject>): Uint8Array {
   for (const part of parts) hash.update(part)
   return Buffer.concat([...parts, hash.digest()])
 }
+
+/** A pack of some of another's whole entries, copied without inflating. */
+export function copyEntries(
+  source: Uint8Array,
+  objects: ReadonlyArray<Pick<PackedObject, "oid" | "kind" | "size" | "offset" | "length">>
+): { readonly pack: Uint8Array; readonly at: ReadonlyMap<string, { readonly offset: number; readonly length: number }> } {
+  const parts: Array<Uint8Array> = [packHeader(objects.length)]
+  const at = new Map<string, { offset: number; length: number }>()
+  let offset = HEADER
+  for (const object of objects) {
+    const header = entryHeader(object.kind, object.size)
+    parts.push(header, source.subarray(object.offset, object.offset + object.length))
+    offset += header.byteLength
+    at.set(object.oid, { offset, length: object.length })
+    offset += object.length
+  }
+  const hash = nodeCrypto.createHash("sha1")
+  for (const part of parts) hash.update(part)
+  return { pack: Buffer.concat([...parts, hash.digest()]), at }
+}

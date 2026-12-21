@@ -899,19 +899,35 @@ function loadTrash(project: string, id: string, now: number): TrashRow | undefin
   return row !== undefined && row.recoverableUntil > now ? row : undefined
 }
 
+function restoredBranch(project: string, id: string): BranchRow | undefined!FsFailure!MetadataStore {
+  const found: Array<BranchRow> = []
+  scanAll(NS_BRANCH, `${project}:`, (rows) => {
+    sync((list, out, from) => {
+      for (const item of list) {
+        const row = JSON.parse(item.valueJson) as BranchRow
+        if (row.restoredFrom === from) out.push(row)
+      }
+    }, rows, found, id)
+  })
+  return found[0]
+}
+
 function restoreBranch(caller: FsCaller, project: string, id: string, as: string | undefined): FsBranch!FsFailure!MetadataStore {
   const opened = openGit(caller, project)
   requireWrite(caller, opened)
   return change(project, (state, now) => {
     const entry = loadTrash(project, id, now)
-    const name = as ?? entry?.branch.name
-    // Restoring removes the entry, so a repeated request finds the branch it made.
-    const existing = name === undefined ? undefined : loadBranch(project, name)
-    if (entry === undefined || name === undefined) throw notFound("trash_not_found", "That entry is gone. It was restored, or its recovery period ended.")
+    if (entry === undefined) {
+      const restored = restoredBranch(project, id)
+      if (restored !== undefined && (as === undefined || as === restored.name)) return { result: presentBranch(project, restored) }
+      throw notFound("trash_not_found", "That entry is gone. It was purged, or its recovery period ended.")
+    }
+    const name = as ?? entry.branch.name
+    const existing = loadBranch(project, name)
     requireBranchName(name)
     requireWrite(caller, opened, name)
     if (existing !== undefined) throw new FsError({ code: "branch_exists", message: `Branch ${name} already exists. Restore under another name.` })
-    const row: BranchRow = { ...entry.branch, name, updatedAt: now, revision: state.revision + 1 }
+    const row: BranchRow = { ...entry.branch, name, updatedAt: now, revision: state.revision + 1, restoredFrom: id }
     return {
       state: { ...state, revision: row.revision, branches: state.branches + 1, deletionsSince: name === entry.branch.name ? state.deletionsSince : state.revision + 1 },
       writes: [branchWrite(project, row)],
@@ -1229,6 +1245,11 @@ function sweep(place: Place, oids: ReadonlyArray<string>, marked: ReadonlySet<st
     const usageRaw = MetadataStore.get(NS_USAGE, place.account)
     const packIds = sync((list) => [...new Set(list.flatMap((r) => (r === undefined ? [] : [(JSON.parse(r) as ObjectRow).pack])))], raws)
     const packRaws = MetadataStore.getMany(NS_PACK, packIds.map((id) => objectKey(place.account, id)))
+    if (packRaws.includes(undefined)) {
+      // Another collection took these objects after they were read. Look again.
+      yieldNow()
+      continue
+    }
     const plan = sync((ks, rs, uRaw, ids, ps, name, account, before, none, add, ns, keyOf, stateRaw, nextState, project) => {
       const checks: Array<{ namespace: string; key: string; expectedJson: string | undefined }> = [{ namespace: ns.state, key: project, expectedJson: stateRaw }]
       const writes: Array<{ namespace: string; key: string; valueJson: string }> = [{ namespace: ns.state, key: project, valueJson: nextState }]
@@ -1264,7 +1285,11 @@ function sweep(place: Place, oids: ReadonlyArray<string>, marked: ReadonlySet<st
   throw new FsError({ code: "busy", message: "This project is changing too fast to clean up. Try again." })
 }
 
-/** Remove packs with no live object. `removing` holds the name until the bytes are gone. */
+/**
+ * Remove packs with no live object. An upload's transaction checks its pending row,
+ * so claiming the row first stops that upload from naming bytes about to go. The row
+ * outlives the bytes, so a crash between the two is finished by the next run.
+ */
 function removePacks(account: string, now: number): number!FsFailure!FsStores {
   const dead: Array<MetadataRow> = []
   scanAll(NS_PACK, `${account}/`, (rows) => {

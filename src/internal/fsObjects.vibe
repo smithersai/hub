@@ -18,6 +18,8 @@ import {
   type CommitRow,
   type ConflictReason,
   type FsLimits,
+  fileOf,
+  folderOf,
   mergeStep,
   NO_USAGE,
   NS_COMMIT,
@@ -43,7 +45,8 @@ import {
   parseTree,
   type TreeItem
 } from "./gitObject.ts"
-import { externalBases, inflateExact, type PackedObject, type RawObject, resolveDeltas, scanPack, writePack } from "./gitPack.ts"
+import { randomBytes } from "node:crypto"
+import { copyEntries, externalBases, inflateExact, type PackedObject, type RawObject, resolveDeltas, scanPack, writePack } from "./gitPack.ts"
 
 export type FsFailure = FsError | HubStorageError | HubCorruptionError
 export type FsStores = MetadataStore | PackStore
@@ -162,6 +165,27 @@ export function storePack(place: Place, upload: Uint8Array, limits: FsLimits): {
   return storeScanned(place, bytes, scan.objects)
 }
 
+interface StoredPack {
+  id: string
+  row: string
+  bytes: number
+  at: ReadonlyMap<string, { offset: number; length: number }>
+}
+
+/**
+ * Store only the objects that are new. Every pack gets a name never used before,
+ * so a slow removal of an old pack can't reach these bytes. The pending row comes
+ * first: a crash after the bytes leaves a pack that collection can find.
+ */
+function writeStoredPack(account: string, bytes: Uint8Array, wanted: ReadonlyArray<PackedObject>, now: number): StoredPack!HubStorageError!FsStores {
+  const kept = sync(copyEntries, bytes, wanted)
+  const id = sync((random) => Buffer.from(random(32)).toString("hex"), randomBytes)
+  const row = sync((n, at) => JSON.stringify({ state: "pending", bytes: n, live: 0, at } satisfies PackRow), kept.pack.byteLength, now)
+  MetadataStore.put(NS_PACK, objectKey(account, id), row)
+  PackStore.put(account, id, kept.pack)
+  return { id, row, bytes: kept.pack.byteLength, at: kept.at }
+}
+
 function storeScanned(place: Place, bytes: Uint8Array, scanned: ReadonlyArray<PackedObject>): { pack: string; objects: number }!FsFailure!FsStores {
   const objects = sync((list) => [...new Map(list.map((o) => [o.oid, o])).values()], scanned)
   // A malformed tree or commit is refused here, before anything is stored.
@@ -171,7 +195,7 @@ function storeScanned(place: Place, bytes: Uint8Array, scanned: ReadonlyArray<Pa
       if (o.kind === "commit") commit(o.bytes!)
     }
   }, gitData, objects, parseTree, parseCommit)
-  let pack: string | undefined
+  let ours: StoredPack | undefined
   for (let attempt = 0; attempt < TRANSACTION_ATTEMPTS; attempt++) {
     const now = Clock.currentTimeMillis()
     const keys = objects.map((o) => objectKey(place.account, o.oid))
@@ -189,15 +213,16 @@ function storeScanned(place: Place, bytes: Uint8Array, scanned: ReadonlyArray<Pa
         const joins = !row.in.includes(name)
         if (joins || at - row.at > grace / 2) touched.push({ index: i, row: { ...row, at, in: joins ? [...row.in, name] : row.in } })
       })
-      const rowFor = (i: number, id: string): ObjectRow => {
+      const rowFor = (i: number, pack: StoredPack): ObjectRow => {
         const o = list[i]!
+        const range = pack.at.get(o.oid)!
         return {
           kind: o.kind,
           size: o.size,
           ...(o.sha256 !== undefined ? { sha256: o.sha256 } : {}),
-          pack: id,
-          offset: o.offset,
-          length: o.length,
+          pack: pack.id,
+          offset: range.offset,
+          length: range.length,
           in: [name],
           at,
           ...(o.bytes !== undefined && o.size <= inline ? { data: Buffer.from(o.bytes).toString("base64") } : {})
@@ -208,45 +233,33 @@ function storeScanned(place: Place, bytes: Uint8Array, scanned: ReadonlyArray<Pa
     if (plan.collision !== undefined) {
       throw new FsError({ code: "object_collision", message: `Two different files share the Git ID ${plan.collision}. Nothing was stored.`, details: { oid: plan.collision } })
     }
-    if (plan.fresh.length === 0 && plan.touched.length === 0) return { pack: pack ?? hashOf(bytes), objects: objects.length }
-
-    const id = hashOf(bytes)
-    let packRaw = MetadataStore.get(NS_PACK, objectKey(place.account, id))
-    if (plan.fresh.length > 0 && pack === undefined) {
-      // The pending row comes first, so a crash after the write leaves a pack collection can find.
-      const held = packRaw === undefined ? undefined : sync((r) => JSON.parse(r) as PackRow, packRaw)
-      if (held?.state === "removing") throw new FsError({ code: "busy", message: "This data is being cleaned up. Try again." })
-      if (held?.state !== "stored") {
-        packRaw = sync((n, at) => JSON.stringify({ state: "pending", bytes: n, live: 0, at } satisfies PackRow), bytes.byteLength, now)
-        MetadataStore.put(NS_PACK, objectKey(place.account, id), packRaw)
+    if (plan.fresh.length === 0 && plan.touched.length === 0) return { pack: sha256Hex(bytes), objects: objects.length }
+    if (plan.fresh.length > 0) {
+      const wanted = plan.fresh.map((i) => objects[i]!)
+      const row = ours === undefined ? undefined : MetadataStore.get(NS_PACK, objectKey(place.account, ours.id))
+      if (ours === undefined || row !== ours.row || !wanted.every((o) => ours!.at.has(o.oid))) {
+        ours = writeStoredPack(place.account, bytes, wanted, now)
       }
-      PackStore.put(place.account, bytes)
-      pack = id
     }
     const usageRaw = MetadataStore.get(NS_USAGE, place.account)
-    const transaction = sync((p, list, ks, raws, usage, pRaw, account, packId, size, at, ns, add, none, keyFor) => {
+    const transaction = sync((p, list, ks, raws, usage, pack, account, at, ns, add, none, keyFor) => {
       let next: UsageRow = usage === undefined ? none : JSON.parse(usage)
       const checks = [...p.fresh, ...p.touched.map((t) => t.index)].map((i) => ({ namespace: ns.object, key: ks[i]!, expectedJson: raws[i] }))
       const writes = p.touched.map((t) => ({ namespace: ns.object, key: ks[t.index]!, valueJson: JSON.stringify(t.row) }))
-      if (p.fresh.length === 0) return { checks, writes }
+      if (p.fresh.length === 0 || pack === undefined) return { checks, writes }
       for (const i of p.fresh) {
         next = add(next, list[i]!, 1)
-        writes.push({ namespace: ns.object, key: ks[i]!, valueJson: JSON.stringify(p.rowFor(i, packId)) })
+        writes.push({ namespace: ns.object, key: ks[i]!, valueJson: JSON.stringify(p.rowFor(i, pack)) })
       }
-      const held = pRaw === undefined ? undefined : (JSON.parse(pRaw) as PackRow)
-      const packRow: PackRow = { state: "stored", bytes: size, live: (held?.live ?? 0) + p.fresh.length, at }
-      checks.push({ namespace: ns.usage, key: account, expectedJson: usage }, { namespace: ns.pack, key: keyFor(account, packId), expectedJson: pRaw })
-      writes.push({ namespace: ns.usage, key: account, valueJson: JSON.stringify(next) }, { namespace: ns.pack, key: keyFor(account, packId), valueJson: JSON.stringify(packRow) })
+      const packRow: PackRow = { state: "stored", bytes: pack.bytes, live: p.fresh.length, at }
+      checks.push({ namespace: ns.usage, key: account, expectedJson: usage }, { namespace: ns.pack, key: keyFor(account, pack.id), expectedJson: pack.row })
+      writes.push({ namespace: ns.usage, key: account, valueJson: JSON.stringify(next) }, { namespace: ns.pack, key: keyFor(account, pack.id), valueJson: JSON.stringify(packRow) })
       return { checks, writes }
-    }, plan, objects, keys, before, usageRaw, packRaw, place.account, id, bytes.byteLength, now, { object: NS_OBJECT, usage: NS_USAGE, pack: NS_PACK }, addUsage, NO_USAGE, objectKey)
-    if (MetadataStore.atomic(transaction)) return { pack: id, objects: objects.length }
+    }, plan, objects, keys, before, usageRaw, ours, place.account, now, { object: NS_OBJECT, usage: NS_USAGE, pack: NS_PACK }, addUsage, NO_USAGE, objectKey)
+    if (MetadataStore.atomic(transaction)) return { pack: sha256Hex(bytes), objects: objects.length }
     yieldNow()
   }
   throw new FsError({ code: "busy", message: "Too many uploads at once. Try again." })
-}
-
-function hashOf(bytes: Uint8Array): string {
-  return sha256Hex(bytes)
 }
 
 export function storeObjects(place: Place, objects: ReadonlyArray<RawObject>, limits: FsLimits): void!FsFailure!FsStores {
@@ -470,16 +483,21 @@ export function mergeTrees(
   }, trees, [base, ours, theirs])
   const merged: Array<TreeItem> = []
   for (const at of names) {
-    const step = mergeStep(at.base, at.ours, at.theirs)
     const path = `${prefix}${at.name}`
-    if (step.step === "take") {
-      if (step.item !== undefined) merged.push(step.item)
-    } else if (step.step === "conflict") {
-      conflicts.push({ path, reason: step.reason, base: at.base, ours: at.ours, theirs: at.theirs })
-    } else {
-      const child = mergeTrees(place, at.base?.oid, at.ours?.oid, at.theirs?.oid, `${path}/`, made, conflicts)
-      if (child !== undefined) merged.push({ name: at.name, mode: 0o040000, oid: child })
+    const file = mergeStep(fileOf(at.base), fileOf(at.ours), fileOf(at.theirs))
+    const folder = mergeStep(folderOf(at.base), folderOf(at.ours), folderOf(at.theirs))
+    let child = "item" in folder ? folder.item : undefined
+    let filled = child !== undefined
+    if (!("item" in folder)) {
+      const before = conflicts.length
+      const oid = mergeTrees(place, folderOf(at.base)?.oid, folderOf(at.ours)?.oid, folderOf(at.theirs)?.oid, `${path}/`, made, conflicts)
+      if (oid !== undefined) child = { name: at.name, mode: 0o040000, oid }
+      filled = oid !== undefined || conflicts.length > before
     }
+    const reason = "conflict" in file ? file.conflict : file.item !== undefined && filled ? "type_changed" : undefined
+    if (reason !== undefined) conflicts.push({ path, reason, base: at.base, ours: at.ours, theirs: at.theirs })
+    else if ("item" in file && file.item !== undefined) merged.push(file.item)
+    else if (child !== undefined) merged.push(child)
   }
   if (conflicts.length > 0 || (merged.length === 0 && prefix !== "")) return undefined
   const bytes = sync(encodeTree, merged)
