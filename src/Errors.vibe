@@ -55,3 +55,19 @@ export type HubError =
   | HubCorruptionError
   | HubStorageError
   | HubInvalidInputError
+
+/** Failure codes of the Smithers FS protocol (`docs/fs-protocol.md`). Status codes live in `FsHttp.vibe`. */
+export type FsErrorCode =
+  | "invalid_request" | "invalid_pack" | "invalid_object" | "unsupported_path"
+  | "read_only" | "account_forbidden"
+  | "project_not_found" | "branch_not_found" | "object_not_found" | "trash_not_found"
+  | "project_exists" | "branch_exists" | "head_moved" | "not_fast_forward" | "objects_missing"
+  | "merge_conflict" | "default_branch" | "snapshot_project" | "object_collision"
+  | "pack_too_large" | "object_too_large" | "push_too_large" | "batch_too_large"
+  | "range_not_satisfiable" | "corrupt_object" | "busy"
+
+export error FsError {
+  code: FsErrorCode
+  message: string
+  details?: Readonly<Record<string, unknown>>
+}

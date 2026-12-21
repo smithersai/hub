@@ -1,0 +1,277 @@
+/** Records, keys and pure helpers of `HubFs`. Keys are ASCII so every store scans them in one order. */
+import * as nodeCrypto from "node:crypto"
+import type { GitKind, TreeItem } from "./gitObject.ts"
+import { compareBytes, isSubmoduleMode, isTreeMode, MODE_SYMLINK } from "./gitObject.ts"
+
+export const NS_REPO = "repo"
+export const NS_ACL = "acl"
+export const NS_MEMBER = "fs_member"
+export const NS_ACCOUNT = "fs_account"
+export const NS_STATE = "fs_state"
+export const NS_BRANCH = "fs_branch"
+export const NS_TRASH = "fs_trash"
+export const NS_COMMIT = "fs_commit"
+export const NS_OBJECT = "fs_object"
+export const NS_PACK = "fs_pack"
+export const NS_USAGE = "fs_usage"
+
+export interface FsLimits {
+  readonly packBytes: number
+  readonly packObjects: number
+  readonly objectBytes: number
+  readonly deltaPackInflatedBytes: number
+  readonly batchBlobs: number
+  readonly batchBytes: number
+  readonly missingOids: number
+  readonly pageEntries: number
+  readonly pageRows: number
+  readonly pushCommits: number
+  readonly pushObjects: number
+  readonly trashDays: number
+}
+
+export const DEFAULT_FS_LIMITS: FsLimits = {
+  packBytes: 32 * 1024 * 1024,
+  packObjects: 20_000,
+  objectBytes: 32 * 1024 * 1024,
+  deltaPackInflatedBytes: 48 * 1024 * 1024,
+  batchBlobs: 512,
+  batchBytes: 16 * 1024 * 1024,
+  missingOids: 10_000,
+  pageEntries: 10_000,
+  pageRows: 1_000,
+  pushCommits: 5_000,
+  pushObjects: 1_000_000,
+  trashDays: 30
+}
+
+/** Trees and commits up to this size are kept beside their row; larger ones are read from the pack. */
+export const INLINE_BYTES = 1024 * 1024
+export const DAY_MS = 86_400_000
+export const UNSAVED_GRACE_MS = DAY_MS
+
+/** Every branch, trash and commit write of a project checks and rewrites this row, so they serialize. */
+export interface ProjectState {
+  readonly revision: number
+  readonly branches: number
+  /** Raised when collection removes rows; a push that verified before it must verify again. */
+  readonly epoch: number
+  /** Oldest `since` that can still list every deletion. */
+  readonly deletionsSince: number
+  readonly requestId: string
+  readonly owner: string
+}
+
+export interface BranchRow {
+  readonly name: string
+  readonly head: string
+  readonly tree: string
+  readonly baseBranch: string | null
+  readonly baseCommit: string | null
+  readonly owner: string
+  readonly createdAt: number
+  readonly updatedAt: number
+  readonly revision: number
+  readonly requestId: string | null
+}
+
+export interface TrashRow {
+  readonly id: string
+  readonly reason: "deleted" | "replaced"
+  readonly branch: BranchRow
+  readonly revision: number
+  readonly deletedAt: number
+  readonly recoverableUntil: number
+}
+
+/** Present only when every object the commit reaches is stored in the project. */
+export interface CommitRow {
+  readonly tree: string
+  readonly parents: ReadonlyArray<string>
+  readonly generation: number
+  readonly shallow: boolean
+}
+
+export interface ObjectRow {
+  readonly kind: GitKind
+  readonly size: number
+  readonly sha256?: string
+  readonly pack: string
+  readonly offset: number
+  readonly length: number
+  /** Project names of this account that hold the object. */
+  readonly in: ReadonlyArray<string>
+  readonly at: number
+  readonly data?: string
+}
+
+export interface PackRow {
+  /** `pending`: bytes may exist, no object row names them. `removing`: bytes are going; do not reuse the name yet. */
+  readonly state: "pending" | "stored" | "removing"
+  readonly bytes: number
+  readonly live: number
+  readonly at: number
+}
+
+export interface UsageRow {
+  readonly uniqueBytes: number
+  readonly files: number
+  readonly metadataBytes: number
+  readonly metadataObjects: number
+}
+
+export const NO_USAGE: UsageRow = { uniqueBytes: 0, files: 0, metadataBytes: 0, metadataObjects: 0 }
+
+export const memberKey = (actor: string, project: string): string => `${actor}|${project}`
+export const branchKey = (project: string, name: string): string => `${project}:${encodeURIComponent(name)}`
+export const objectKey = (account: string, oid: string): string => `${account}/${oid}`
+export const commitKey = (project: string, oid: string): string => `${project}:${oid}`
+export const trashPrefix = (project: string, name: string): string => `${project}:${shortHash(name)}-`
+export const trashId = (name: string, revision: number): string => `${shortHash(name)}-${revision.toString(36).padStart(9, "0")}`
+
+const shortHash = (value: string): string => nodeCrypto.createHash("sha256").update(value).digest("hex").slice(0, 16)
+export const digestOf = (value: string): string => nodeCrypto.createHash("sha256").update(value).digest("hex").slice(0, 32)
+
+export function addUsage(usage: UsageRow, row: Pick<ObjectRow, "kind" | "size">, sign: 1 | -1): UsageRow {
+  return row.kind === "blob"
+    ? { ...usage, uniqueBytes: usage.uniqueBytes + sign * row.size, files: usage.files + sign }
+    : { ...usage, metadataBytes: usage.metadataBytes + sign * row.size, metadataObjects: usage.metadataObjects + sign }
+}
+
+export type EntryKindName = "file" | "directory" | "symlink" | "submodule"
+export function entryKind(mode: number): EntryKindName {
+  if (isTreeMode(mode)) return "directory"
+  if (isSubmoduleMode(mode)) return "submodule"
+  return (mode & 0o170000) === MODE_SYMLINK ? "symlink" : "file"
+}
+
+export interface ListedEntry {
+  readonly path: string
+  readonly mode: number
+  readonly oid: string
+  readonly size: number
+  readonly sha256: string | undefined
+}
+
+const KIND_BYTE: Readonly<Record<EntryKindName, number>> = { file: 1, directory: 2, symlink: 3, submodule: 4 }
+
+/** `SFS1` version 2, laid out in `docs/fs-protocol.md` section 4. */
+export function encodeListing(entries: ReadonlyArray<ListedEntry>, more: boolean): Uint8Array {
+  const paths = entries.map((entry) => Buffer.from(entry.path))
+  const out = Buffer.alloc(16 + paths.reduce((sum, path) => sum + 67 + path.byteLength, 0))
+  out.write("SFS1", 0, "latin1")
+  out.writeUInt32LE(2, 4)
+  out.writeUInt32LE(entries.length, 8)
+  out.writeUInt32LE(more ? 1 : 0, 12)
+  let at = 16
+  entries.forEach((entry, i) => {
+    const path = paths[i]!
+    out.writeUInt8(KIND_BYTE[entryKind(entry.mode)], at)
+    out.writeUInt32LE(entry.mode, at + 1)
+    out.writeBigUInt64LE(BigInt(entry.size), at + 5)
+    out.write(entry.oid, at + 13, "hex")
+    if (entry.sha256 !== undefined) out.write(entry.sha256, at + 33, "hex")
+    out.writeUInt16LE(path.byteLength, at + 65)
+    path.copy(out, at + 67)
+    at += 67 + path.byteLength
+  })
+  return out
+}
+
+export interface NamePair {
+  readonly key: string
+  readonly name: string
+  readonly from: TreeItem | undefined
+  readonly to: TreeItem | undefined
+}
+
+/** Two trees side by side in Git order. A file and a directory of one name stay separate. */
+export function pairTrees(from: ReadonlyArray<TreeItem>, to: ReadonlyArray<TreeItem>): ReadonlyArray<NamePair> {
+  const keyOf = (item: TreeItem) => (isTreeMode(item.mode) ? `${item.name}/` : item.name)
+  const pairs: Array<NamePair> = []
+  let i = 0
+  let j = 0
+  while (i < from.length || j < to.length) {
+    const a = from[i]
+    const b = to[j]
+    const order = a === undefined ? 1 : b === undefined ? -1 : compareBytes(keyOf(a), keyOf(b))
+    const item = order <= 0 ? a! : b!
+    pairs.push({ key: keyOf(item), name: item.name, from: order <= 0 ? a : undefined, to: order >= 0 ? b : undefined })
+    if (order <= 0) i++
+    if (order >= 0) j++
+  }
+  return pairs
+}
+
+export type ConflictReason = "both_modified" | "both_added" | "deleted_by_us" | "deleted_by_them" | "type_changed"
+
+const same = (a: TreeItem | undefined, b: TreeItem | undefined): boolean => a?.oid === b?.oid && a?.mode === b?.mode
+const isDir = (item: TreeItem | undefined): boolean => item !== undefined && isTreeMode(item.mode)
+
+export type MergeStep =
+  | { readonly step: "take"; readonly item: TreeItem | undefined }
+  | { readonly step: "descend" }
+  | { readonly step: "conflict"; readonly reason: ConflictReason }
+
+/** Decide one name of a three-way merge. An absent directory descends as an empty one. */
+export function mergeStep(base: TreeItem | undefined, ours: TreeItem | undefined, theirs: TreeItem | undefined): MergeStep {
+  if (same(ours, theirs) || same(base, theirs)) return { step: "take", item: ours }
+  if (same(base, ours)) return { step: "take", item: theirs }
+  const present = [base, ours, theirs].filter((item) => item !== undefined)
+  if (present.every(isDir)) return { step: "descend" }
+  if (present.some(isDir) || (ours !== undefined && theirs !== undefined && entryKind(ours.mode) !== entryKind(theirs.mode))) {
+    return { step: "conflict", reason: "type_changed" }
+  }
+  if (ours === undefined) return { step: "conflict", reason: "deleted_by_us" }
+  if (theirs === undefined) return { step: "conflict", reason: "deleted_by_them" }
+  return { step: "conflict", reason: base === undefined ? "both_added" : "both_modified" }
+}
+
+export interface ByteRange {
+  readonly pack: string
+  readonly offset: number
+  readonly length: number
+}
+
+/** Join nearby ranges of one pack so a batch costs few object-store reads. Input must be sorted by pack, offset. */
+export function coalesce<A extends ByteRange>(ranges: ReadonlyArray<A>, gap = 65_536, most = 8 * 1024 * 1024): ReadonlyArray<ByteRange & { readonly items: ReadonlyArray<A> }> {
+  const out: Array<{ pack: string; offset: number; length: number; items: Array<A> }> = []
+  for (const range of ranges) {
+    const last = out[out.length - 1]
+    const end = range.offset + range.length
+    if (last !== undefined && last.pack === range.pack && range.offset - (last.offset + last.length) <= gap && end - last.offset <= most) {
+      last.length = Math.max(last.length, end - last.offset)
+      last.items.push(range)
+    } else {
+      out.push({ pack: range.pack, offset: range.offset, length: range.length, items: [range] })
+    }
+  }
+  return out
+}
+
+export const byPosition = (a: ByteRange, b: ByteRange): number =>
+  a.pack < b.pack ? -1 : a.pack > b.pack ? 1 : a.offset - b.offset
+
+/** Highest generation first. */
+export class CommitQueue {
+  private readonly items: Array<{ readonly oid: string; readonly generation: number }> = []
+  get size(): number {
+    return this.items.length
+  }
+  push(oid: string, generation: number): void {
+    let lo = 0
+    let hi = this.items.length
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1
+      if (this.items[mid]!.generation < generation) lo = mid + 1
+      else hi = mid
+    }
+    this.items.splice(lo, 0, { oid, generation })
+  }
+  every(test: (oid: string) => boolean): boolean {
+    return this.items.every((item) => test(item.oid))
+  }
+  pop(): string | undefined {
+    return this.items.pop()?.oid
+  }
+}

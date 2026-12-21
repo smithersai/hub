@@ -33,6 +33,7 @@ import {
   type ManifestDeltaEntry,
   type TreeEntry
 } from "./Manifest.ts"
+import { memberKey, NS_MEMBER } from "./internal/fsModel.ts"
 import { canWriteRef } from "./internal/refPolicy.ts"
 import { threeWayMergeTrees } from "./Merge.ts"
 import {
@@ -341,7 +342,26 @@ export const HubLive = Layer.effect(Hub) {
     }
   }
 
+  /** Write a role and the index that lists an actor's projects together. */
+  function putRole(repoId: string, actor: string, role: RepoRole): void!HubStorageError {
+    meta.put(NS_MEMBER, memberKey(actor, repoId), "1")
+    meta.put(NS_ACL, aclKey(repoId, actor), sync((r) => JSON.stringify({ role: r }), role))
+  }
+
+  /** Snapshot commits, stacks and sandboxes don't apply to a Git project; `HubFs` serves those. */
+  function requireSnapshot(repo: RepoRecord): void!HubInvalidInputError {
+    if (repo.format === "git") {
+      throw new HubInvalidInputError({ field: "format", message: `${repo.id} is a Git project. Open it through /v1/fs.` })
+    }
+  }
+
   function requireRead(actor: string, repoId: string, allowedRepos?: ReadonlyArray<string>): { repo: RepoRecord; role: RepoRole }!HubError {
+    const found = requireMember(actor, repoId, allowedRepos)
+    requireSnapshot(found.repo)
+    return found
+  }
+
+  function requireMember(actor: string, repoId: string, allowedRepos?: ReadonlyArray<string>): { repo: RepoRecord; role: RepoRole }!HubError {
     assertRepoInTokenScope(actor, repoId, allowedRepos)
     const repo = loadRepo(repoId)
     const role = resolveActorRole(actor, repo)
@@ -729,7 +749,7 @@ export const HubLive = Layer.effect(Hub) {
             message: `repository ${id} already exists`
           })
         }
-        meta.put(NS_ACL, aclKey(id, input.actor), sync(() => JSON.stringify({ role: "maintainer" })))
+        putRole(id, input.actor, "maintainer")
 
         publishCommitAtomic({
           actor: input.actor,
@@ -749,7 +769,7 @@ export const HubLive = Layer.effect(Hub) {
       return withSpan("Hub.grantRole") {
         validateActorName("targetActor", input.targetActor)
         validateRepoRole("role", input.role)
-        const { role } = requireRead(input.actor, input.repoId)
+        const { role } = requireMember(input.actor, input.repoId)
         if (role !== "maintainer") {
           throw new HubPermissionError({
             actor: input.actor,
@@ -758,7 +778,7 @@ export const HubLive = Layer.effect(Hub) {
             message: `only maintainers can grant roles on ${input.repoId}`
           })
         }
-        meta.put(NS_ACL, aclKey(input.repoId, input.targetActor), sync((r) => JSON.stringify({ role: r }), input.role))
+        putRole(input.repoId, input.targetActor, input.role)
       }
     },
 
@@ -775,6 +795,7 @@ export const HubLive = Layer.effect(Hub) {
         const visible: Array<RepoRecord> = []
         for (const raw of allRaw) {
           const repo = sync((r) => JSON.parse(r) as RepoRecord, raw)
+          if (repo.format === "git") continue
           if (allowedRepos !== undefined && !sync((list, id) => list.includes(id), allowedRepos, repo.id)) {
             continue
           }
@@ -1206,6 +1227,7 @@ export const HubLive = Layer.effect(Hub) {
             throw new HubInvalidInputError({ field: "mounts", message: `duplicate mount for repo ${req.repoId}` })
           }
           const repo = loadRepo(req.repoId)
+          requireSnapshot(repo)
           const ref = req.ref ?? repo.defaultBranch
           const resolved = resolveRefInternal(input.actor, req.repoId, ref)
           sync(
@@ -1788,7 +1810,7 @@ export const HubLive = Layer.effect(Hub) {
           }
           const created = meta.createIfAbsent(NS_REPO, input.repoId, sync((r) => JSON.stringify(r), repoRec))
           if (created) {
-            meta.put(NS_ACL, aclKey(input.repoId, input.actor), sync((r) => JSON.stringify({ role: r }), resolved.role))
+            putRole(input.repoId, input.actor, resolved.role)
           } else {
             // Lost concurrent create race: NEVER grant peer role into winner's repo — re-authorize against winner!
             const { repo, role } = requireRead(input.actor, input.repoId)

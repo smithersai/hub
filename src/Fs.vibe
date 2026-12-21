@@ -1,0 +1,1344 @@
+/**
+ * `HubFs`: every project and branch as folders, over real Git objects.
+ * The wire contract is `docs/fs-protocol.md`; the state machine is modeled in
+ * `formal/HubFormal/Fs.lean`.
+ *
+ * Two rules carry the safety argument:
+ * 1. A branch or trash entry only ever names a commit that has a commit row, and
+ *    a commit row is written only after everything the commit reaches was found.
+ * 2. Branch, trash and commit rows of a project change only in a transaction that
+ *    checks and rewrites its state row, so they serialize. Collection raises
+ *    `epoch` there, which makes a push that verified earlier verify again.
+ */
+import { createHash } from "node:crypto"
+import { FsError, HubStorageError } from "./Errors.vibe"
+import { type MetadataRow, MetadataStore, type MetadataTransaction, type RepoRecord, type RepoRole } from "./MetadataStore.vibe"
+import { PackStore } from "./PackStore.vibe"
+import { canWriteRef } from "./internal/refPolicy.ts"
+import {
+  addUsage,
+  branchKey,
+  type BranchRow,
+  byPosition,
+  coalesce,
+  commitKey,
+  type CommitRow,
+  DAY_MS,
+  DEFAULT_FS_LIMITS,
+  digestOf,
+  encodeListing,
+  type EntryKindName,
+  entryKind,
+  type FsLimits,
+  type ListedEntry,
+  memberKey,
+  NO_USAGE,
+  NS_ACCOUNT,
+  NS_ACL,
+  NS_BRANCH,
+  NS_COMMIT,
+  NS_MEMBER,
+  NS_OBJECT,
+  NS_PACK,
+  NS_REPO,
+  NS_STATE,
+  NS_TRASH,
+  NS_USAGE,
+  objectKey,
+  type ObjectRow,
+  type PackRow,
+  pairTrees,
+  type ProjectState,
+  trashId,
+  trashPrefix,
+  type TrashRow,
+  UNSAVED_GRACE_MS,
+  type UsageRow
+} from "./internal/fsModel.ts"
+import {
+  type Conflict,
+  type FsFailure,
+  type FsStores,
+  isAncestor,
+  loadCommits,
+  loadRows,
+  loadTrees,
+  mergeBases,
+  mergeTrees,
+  missing,
+  type Place,
+  placeOf,
+  readObjects,
+  storeObjects,
+  storePack,
+  verifyHead
+} from "./internal/fsObjects.vibe"
+import {
+  compareBytes,
+  encodeCommit,
+  type GitKind,
+  type GitPerson,
+  hashObject,
+  isBranchName,
+  isOid,
+  isSubmoduleMode,
+  isTreeMode,
+  parseCommit,
+  type TreeItem
+} from "./internal/gitObject.ts"
+import { entryHeader, packHeader, type RawObject } from "./internal/gitPack.ts"
+
+export type { FsFailure } from "./internal/fsObjects.vibe"
+export { DEFAULT_FS_LIMITS, type EntryKindName, type FsLimits } from "./internal/fsModel.ts"
+
+/** Who is asking, from a verified token. `allowedRepos` narrows; it never grants. */
+export interface FsCaller {
+  actor: string
+  allowedRepos?: ReadonlyArray<string> | undefined
+}
+
+export interface FsPage {
+  after?: string | undefined
+  limit?: number | undefined
+}
+
+export interface FsProject {
+  project: string
+  account: string
+  name: string
+  format: "git" | "snapshot"
+  visibility: "public" | "private"
+  role: RepoRole
+  defaultBranch: string
+  revision: number | null
+  branches: number | null
+}
+
+export interface FsBranch {
+  name: string
+  head: string
+  tree: string
+  base: { branch: string; commit: string; head: string | null; behind: boolean } | null
+  owner: string
+  createdAt: number
+  updatedAt: number
+  revision: number
+}
+
+export interface FsTrashEntry {
+  id: string
+  name: string
+  head: string
+  reason: "deleted" | "replaced"
+  deletedAt: number
+  recoverableUntil: number
+}
+
+export interface FsCommit {
+  oid: string
+  tree: string
+  parents: ReadonlyArray<string>
+  shallow: boolean
+  author: GitPerson
+  committer: GitPerson
+  message: string
+}
+
+export interface FsSide {
+  kind: EntryKindName
+  mode: number
+  oid: string
+  sha256?: string
+  size?: number
+}
+
+export interface FsChange {
+  path: string
+  status: "added" | "deleted" | "modified"
+  from: FsSide | null
+  to: FsSide | null
+}
+
+export interface FsUpdate {
+  status: "current" | "fast_forward" | "merged"
+  previousHead: string
+  branch: FsBranch
+}
+
+export interface FsUsage {
+  account: string
+  uniqueBytes: number
+  files: number
+  metadataBytes: number
+  metadataObjects: number
+}
+
+export interface FsPackExport {
+  objects: number
+  /** Commits in this pack whose parents the receiver will not get. */
+  shallow: ReadonlyArray<string>
+  unshallow: ReadonlyArray<string>
+  bytes: Stream.Stream<Uint8Array, FsFailure>
+}
+
+export interface FsCollection {
+  objects: number
+  bytes: number
+  packs: number
+  trash: number
+}
+
+export service HubFs {
+  limits: FsLimits
+  listProjects(caller: FsCaller, page: FsPage): { projects: ReadonlyArray<FsProject>; next: string | null; version: string }!FsFailure
+  createProject(caller: FsCaller, input: { project: string; visibility?: "public" | "private" | undefined; defaultBranch?: string | undefined; requestId: string }): { created: boolean; project: FsProject }!FsFailure
+  getProject(caller: FsCaller, project: string): FsProject!FsFailure
+  listBranches(caller: FsCaller, project: string, input: FsPage & { since?: number | undefined }): {
+    project: string; revision: number; reset: boolean; deleted: ReadonlyArray<string>; branches: ReadonlyArray<FsBranch>; next: string | null
+  }!FsFailure
+  getBranch(caller: FsCaller, project: string, name: string): FsBranch!FsFailure
+  createBranch(caller: FsCaller, project: string, name: string, input: { requestId: string; from?: { branch: string } | { commit: string } | undefined }): { created: boolean; branch: FsBranch }!FsFailure
+  uploadPack(caller: FsCaller, project: string, bytes: Uint8Array): { pack: string; objects: number }!FsFailure
+  missingObjects(caller: FsCaller, project: string, oids: ReadonlyArray<string>): ReadonlyArray<string>!FsFailure
+  push(caller: FsCaller, project: string, name: string, input: { expectedHead: string | null; head: string; force?: boolean | undefined; allowShallow?: boolean | undefined }): {
+    applied: boolean; previousHead: string | null; branch: FsBranch
+  }!FsFailure
+  update(caller: FsCaller, project: string, name: string, input: { expectedHead: string; dryRun?: boolean | undefined }): FsUpdate!FsFailure
+  deleteBranch(caller: FsCaller, project: string, name: string, expectedHead: string): FsTrashEntry!FsFailure
+  listTrash(caller: FsCaller, project: string, page: FsPage): { entries: ReadonlyArray<FsTrashEntry>; next: string | null }!FsFailure
+  restoreBranch(caller: FsCaller, project: string, id: string, as?: string): FsBranch!FsFailure
+  purgeTrash(caller: FsCaller, project: string, id: string): void!FsFailure
+  readTree(caller: FsCaller, project: string, oid: string, input: FsPage & { depth: "1" | "all" }): Uint8Array!FsFailure
+  readBlob(caller: FsCaller, project: string, oid: string): { bytes: Uint8Array; sha256: string }!FsFailure
+  readBlobs(caller: FsCaller, project: string, oids: ReadonlyArray<string>): ReadonlyArray<{ sha256: string; bytes: Uint8Array }>!FsFailure
+  getCommit(caller: FsCaller, project: string, oid: string): FsCommit!FsFailure
+  compare(caller: FsCaller, project: string, from: string, to: string, page: FsPage): { from: string; to: string; changes: ReadonlyArray<FsChange>; next: string | null }!FsFailure
+  exportPack(caller: FsCaller, project: string, input: { want: ReadonlyArray<string>; have: ReadonlyArray<string>; depth?: number | undefined; clientShallow?: ReadonlyArray<string> | undefined }): FsPackExport!FsFailure
+  usage(caller: FsCaller, account: string): FsUsage!FsFailure
+  /** Recount an account from its rows. Equal to `usage` unless storage was damaged. */
+  auditUsage(account: string): FsUsage!FsFailure
+  /** Drop expired trash, then objects nothing saved reaches. For a trusted scheduler; not on HTTP. */
+  collect(project: string): FsCollection!FsFailure
+}
+
+const STATE_ATTEMPTS = 1_000
+const NO_COMMITS: ReadonlyMap<string, CommitRow> = new Map()
+
+function notFound(code: "project_not_found" | "branch_not_found" | "object_not_found" | "trash_not_found", message: string): FsError {
+  return new FsError({ code, message })
+}
+
+function invalidRequest(field: string, message: string): FsError {
+  return new FsError({ code: "invalid_request", message, details: { field } })
+}
+
+function requireOid(field: string, value: string): void!FsError {
+  if (!isOid(value)) throw invalidRequest(field, `${field} must be a 40-character Git object ID.`)
+}
+
+function requireBranchName(name: string): void!FsError {
+  if (!isBranchName(name)) throw invalidRequest("branch", "That is not a valid Git branch name.")
+}
+
+interface OpenProject {
+  place: Place
+  repo: RepoRecord
+  role: RepoRole
+}
+
+/** A project the caller cannot see and one that does not exist answer alike. */
+function open(caller: FsCaller, project: string): OpenProject!FsFailure!MetadataStore {
+  const hidden = notFound("project_not_found", `There is no project ${project} here for you.`)
+  if (caller.allowedRepos !== undefined && !caller.allowedRepos.includes(project)) throw hidden
+  const raw = MetadataStore.get(NS_REPO, project)
+  if (raw === undefined) throw hidden
+  const repo = sync((r) => JSON.parse(r) as RepoRecord, raw)
+  const acl = MetadataStore.get(NS_ACL, `${project}:${caller.actor}`)
+  const role = acl !== undefined ? sync((r) => (JSON.parse(r) as { role: RepoRole }).role, acl) : repo.visibility === "public" ? "viewer" : undefined
+  if (role === undefined) throw hidden
+  return { place: placeOf(project), repo, role }
+}
+
+function openGit(caller: FsCaller, project: string): OpenProject!FsFailure!MetadataStore {
+  const opened = open(caller, project)
+  if (opened.repo.format !== "git") {
+    throw new FsError({ code: "snapshot_project", message: `${project} predates branch folders and cannot be opened this way yet.` })
+  }
+  return opened
+}
+
+function requireWrite(caller: FsCaller, opened: OpenProject, branch?: string): void!FsError {
+  const allowed = opened.role !== "viewer" && (branch === undefined || canWriteRef(caller.actor, opened.role, opened.repo.defaultBranch, branch))
+  if (!allowed) throw new FsError({ code: "read_only", message: branch === undefined ? `You can read ${opened.repo.id} but not change it.` : `You cannot change ${branch} in ${opened.repo.id}.` })
+}
+
+function loadState(project: string): { raw: string; state: ProjectState }!FsFailure!MetadataStore {
+  const raw = MetadataStore.get(NS_STATE, project)
+  // The state row is written before the repo row, so a visible project always has one.
+  if (raw === undefined) throw new HubStorageError({ operation: "fs.state", message: `project ${project} has no state row` })
+  return { raw, state: sync((r) => JSON.parse(r) as ProjectState, raw) }
+}
+
+function loadBranch(project: string, name: string): BranchRow | undefined!HubStorageError!MetadataStore {
+  const raw = MetadataStore.get(NS_BRANCH, branchKey(project, name))
+  return raw === undefined ? undefined : sync((r) => JSON.parse(r) as BranchRow, raw)
+}
+
+function noBranch(name: string): FsError {
+  return notFound("branch_not_found", `There is no branch ${name}.`)
+}
+
+function requireBranch(project: string, name: string): BranchRow!FsFailure!MetadataStore {
+  return loadBranch(project, name) ?? throw noBranch(name)
+}
+
+interface Change<A> {
+  /** Absent means nothing to write: answer `result` as is. */
+  state?: ProjectState
+  writes?: MetadataTransaction["writes"]
+  deletes?: MetadataTransaction["deletes"]
+  result: A
+}
+
+/** Decide against one state row and commit only if it is still the same row. */
+function change<A, E, R>(project: string, decide: (state: ProjectState, now: number) => Change<A>!E!R): A!(E | FsFailure)!(R | MetadataStore) {
+  for (let attempt = 0; attempt < STATE_ATTEMPTS; attempt++) {
+    const { raw, state } = loadState(project)
+    const decided = decide(state, Clock.currentTimeMillis())
+    if (decided.state === undefined) return decided.result
+    const committed = MetadataStore.atomic({
+      checks: [{ namespace: NS_STATE, key: project, expectedJson: raw }],
+      writes: [{ namespace: NS_STATE, key: project, valueJson: jsonOf(decided.state) }, ...(decided.writes ?? [])],
+      deletes: decided.deletes ?? []
+    })
+    if (committed) return decided.result
+    yieldNow()
+  }
+  throw new FsError({ code: "busy", message: "This project is changing too fast. Try again." })
+}
+
+function jsonOf(value: unknown): string {
+  return JSON.stringify(value)
+}
+
+function branchWrite(project: string, row: BranchRow): { namespace: string; key: string; valueJson: string } {
+  return { namespace: NS_BRANCH, key: branchKey(project, row.name), valueJson: jsonOf(row) }
+}
+
+function commitWrites(project: string, rows: ReadonlyMap<string, CommitRow>): MetadataTransaction["writes"] {
+  return [...rows].map(([oid, row]) => ({ namespace: NS_COMMIT, key: commitKey(project, oid), valueJson: jsonOf(row) }))
+}
+
+function present(row: BranchRow, baseHead: string | undefined): FsBranch {
+  return {
+    name: row.name,
+    head: row.head,
+    tree: row.tree,
+    base:
+      row.baseBranch === null || row.baseCommit === null
+        ? null
+        : { branch: row.baseBranch, commit: row.baseCommit, head: baseHead ?? null, behind: baseHead !== undefined && baseHead !== row.baseCommit },
+    owner: row.owner,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    revision: row.revision
+  }
+}
+
+function presentBranch(project: string, row: BranchRow): FsBranch!HubStorageError!MetadataStore {
+  const base = row.baseBranch === null ? undefined : loadBranch(project, row.baseBranch)
+  return present(row, base?.head)
+}
+
+function presentTrash(row: TrashRow): FsTrashEntry {
+  return { id: row.id, name: row.branch.name, head: row.branch.head, reason: row.reason, deletedAt: row.deletedAt, recoverableUntil: row.recoverableUntil }
+}
+
+function presentProject(repo: RepoRecord, role: RepoRole, state: ProjectState | undefined): FsProject {
+  return {
+    project: repo.id,
+    account: repo.org,
+    name: repo.name,
+    format: repo.format === "git" ? "git" : "snapshot",
+    visibility: repo.visibility,
+    role,
+    defaultBranch: repo.defaultBranch,
+    revision: state?.revision ?? null,
+    branches: state?.branches ?? null
+  }
+}
+
+function trashRow(branch: BranchRow, reason: "deleted" | "replaced", revision: number, now: number, days: number): TrashRow {
+  return { id: trashId(branch.name, revision), reason, branch, revision, deletedAt: now, recoverableUntil: now + days * DAY_MS }
+}
+
+function trashWrite(project: string, row: TrashRow): { namespace: string; key: string; valueJson: string } {
+  return { namespace: NS_TRASH, key: `${project}:${row.id}`, valueJson: jsonOf(row) }
+}
+
+/** Follow every page of a prefix. For bounded sets and maintenance only. */
+function scanAll<E, R>(namespace: string, prefix: string, visit: (rows: ReadonlyArray<MetadataRow>) => void!E!R): void!(E | HubStorageError)!(R | MetadataStore) {
+  let after: string | undefined
+  for (;;) {
+    const rows = MetadataStore.scan(namespace, { prefix, after, limit: 1_000 })
+    if (rows.length > 0) visit(rows)
+    if (rows.length < 1_000) return
+    after = rows[rows.length - 1]!.key
+  }
+}
+
+/** Projects made before the member index existed are indexed once, on the first catalog read. */
+function indexMembers(): void!HubStorageError!MetadataStore {
+  if (MetadataStore.get(NS_MEMBER, "|indexed") !== undefined) return
+  scanAll(NS_ACL, "", (rows) => {
+    MetadataStore.atomic({
+      checks: [],
+      writes: rows.map((row) => {
+        const colon = row.key.indexOf(":")
+        return { namespace: NS_MEMBER, key: memberKey(row.key.slice(colon + 1), row.key.slice(0, colon)), valueJson: "1" }
+      })
+    })
+  })
+  MetadataStore.put(NS_MEMBER, "|indexed", "1")
+}
+
+function clampLimit(limit: number | undefined, most: number): number {
+  return limit === undefined ? most : Math.max(1, Math.min(most, Math.floor(limit)))
+}
+
+/** The tree a request names, whether by commit or by tree. */
+function treeOf(place: Place, oid: string): string!FsFailure!FsStores {
+  requireOid("oid", oid)
+  const commit = loadCommits(place.project, [oid]).get(oid)
+  if (commit !== undefined) return commit.tree
+  const row = loadRows(place, [oid]).get(oid)
+  if (row === undefined || (row.kind !== "tree" && row.kind !== "commit")) {
+    throw notFound("object_not_found", `${oid} is not a commit or folder in this project.`)
+  }
+  if (row.kind === "tree") return oid
+  const bytes = readObjects(place, [{ oid, row }]).get(oid)!
+  return sync((parse, b) => parse(b).tree, parseCommit, bytes)
+}
+
+function listInto(place: Place, tree: string, prefix: string, after: ReadonlyArray<string>, deep: boolean, most: number, out: Array<ListedEntry>): void!FsFailure!FsStores {
+  const all = loadTrees(place, [tree]).get(tree)!
+  // Names are unique in a tree, so the cursor is found by position, not by comparing.
+  const found = after.length === 0 ? -1 : all.findIndex((item) => item.name === after[0])
+  if (after.length > 0 && found < 0) throw invalidRequest("after", "The page cursor is not a path in this folder.")
+  const items = found < 0 ? all : all.slice(found)
+  const window = items.slice(0, most + 2)
+  const rows = loadRows(place, window.filter((item) => !isTreeMode(item.mode) && !isSubmoduleMode(item.mode)).map((item) => item.oid))
+  for (let i = 0; i < items.length; i++) {
+    if (out.length > most) return
+    const item = items[i]!
+    const path = `${prefix}${item.name}`
+    const onCursor = i === 0 && found >= 0
+    if (!onCursor) {
+      const row = rows.get(item.oid)
+      out.push({ path, mode: item.mode, oid: item.oid, size: row?.size ?? 0, sha256: row?.sha256 })
+    }
+    if (deep && isTreeMode(item.mode)) listInto(place, item.oid, `${path}/`, onCursor ? after.slice(1) : [], deep, most, out)
+  }
+}
+
+function sideOf(item: TreeItem | undefined, rows?: ReadonlyMap<string, ObjectRow>): FsSide | null {
+  if (item === undefined) return null
+  const row = rows?.get(item.oid)
+  return {
+    kind: entryKind(item.mode),
+    mode: item.mode,
+    oid: item.oid,
+    ...(row?.sha256 !== undefined ? { sha256: row.sha256, size: row.size } : {})
+  }
+}
+
+/** Changed files between two trees in Git order, skipping everything up to the cursor. */
+function compareInto(
+  place: Place,
+  from: string | undefined,
+  to: string | undefined,
+  prefix: string,
+  after: ReadonlyArray<string>,
+  most: number,
+  out: Array<{ path: string; from: TreeItem | undefined; to: TreeItem | undefined }>
+): void!FsFailure!FsStores {
+  if (from === to) return
+  const trees = loadTrees(place, [from, to].filter((oid) => oid !== undefined))
+  const pairs = pairTrees(from === undefined ? [] : trees.get(from)!, to === undefined ? [] : trees.get(to)!)
+  for (const pair of pairs) {
+    if (out.length > most) return
+    const folder = pair.key.endsWith("/")
+    let rest: ReadonlyArray<string> = []
+    if (after.length > 0) {
+      const cursor = after.length === 1 ? after[0]! : `${after[0]}/`
+      const order = compareBytes(pair.key, cursor)
+      if (order < 0 || (order === 0 && !folder)) continue
+      if (order === 0) rest = after.slice(1)
+    }
+    if (pair.from?.oid === pair.to?.oid && pair.from?.mode === pair.to?.mode) continue
+    if (folder) compareInto(place, pair.from?.oid, pair.to?.oid, `${prefix}${pair.name}/`, rest, most, out)
+    else out.push({ path: `${prefix}${pair.name}`, from: pair.from, to: pair.to })
+  }
+}
+
+/** Everything reachable from the given commits, added to `marked`. Already marked parts are not walked again. */
+function markFrom(place: Place, heads: ReadonlyArray<string>, marked: Set<string>, commits: Map<string, CommitRow>): void!FsFailure!FsStores {
+  let frontier = heads.filter((oid) => !marked.has(oid))
+  const trees: Array<string> = []
+  while (frontier.length > 0) {
+    const next: Array<string> = []
+    for (let at = 0; at < frontier.length; at += 1_000) {
+      const part = frontier.slice(at, at + 1_000)
+      const rows = loadCommits(place.project, part)
+      const lost = part.find((oid) => !rows.has(oid))
+      if (lost !== undefined) throw new HubStorageError({ operation: "fs.mark", message: `commit ${lost} has no row` })
+      sync((found, set, all, folders, more) => {
+        for (const [oid, row] of found) {
+          if (set.has(oid)) continue
+          set.add(oid)
+          all.set(oid, row)
+          folders.push(row.tree)
+          for (const parent of row.parents) if (!set.has(parent)) more.push(parent)
+        }
+      }, rows, marked, commits, trees, next)
+    }
+    frontier = next
+  }
+  markTrees(place, trees, marked)
+}
+
+function markTrees(place: Place, start: ReadonlyArray<string>, marked: Set<string>): void!FsFailure!FsStores {
+  let folders = start
+  while (folders.length > 0) {
+    const next: Array<string> = []
+    for (let at = 0; at < folders.length; at += 1_000) {
+      const part = sync((list, set) => list.filter((oid) => !set.has(oid) && set.add(oid)), folders.slice(at, at + 1_000), marked)
+      const trees = loadTrees(place, part)
+      sync((found, set, more, dir, submodule) => {
+        for (const items of found.values()) {
+          for (const item of items) {
+            if (submodule(item.mode) || set.has(item.oid)) continue
+            if (dir(item.mode)) more.push(item.oid)
+            else set.add(item.oid)
+          }
+        }
+      }, trees, marked, next, isTreeMode, isSubmoduleMode)
+    }
+    folders = next
+  }
+}
+
+function listProjects(caller: FsCaller, page: FsPage, limits: FsLimits): { projects: ReadonlyArray<FsProject>; next: string | null; version: string }!FsFailure!MetadataStore {
+  indexMembers()
+  const most = clampLimit(page.limit, limits.pageRows)
+  const prefix = memberKey(caller.actor, "")
+  const rows = MetadataStore.scan(NS_MEMBER, { prefix, after: page.after === undefined ? undefined : `${prefix}${page.after}`, limit: most + 1 })
+  const ids = rows.slice(0, most).map((row) => row.key.slice(prefix.length))
+  const visible = ids.filter((id) => caller.allowedRepos === undefined || caller.allowedRepos.includes(id))
+  const repos = MetadataStore.getMany(NS_REPO, visible)
+  const acls = MetadataStore.getMany(NS_ACL, visible.map((id) => `${id}:${caller.actor}`))
+  const states = MetadataStore.getMany(NS_STATE, visible)
+  const projects = sync((count, r, a, s, show) => {
+    const out: Array<FsProject> = []
+    for (let i = 0; i < count; i++) {
+      if (r[i] === undefined || a[i] === undefined) continue
+      out.push(show(JSON.parse(r[i]!), (JSON.parse(a[i]!) as { role: RepoRole }).role, s[i] === undefined ? undefined : JSON.parse(s[i]!)))
+    }
+    return out
+  }, visible.length, repos, acls, states, presentProject)
+  const next = rows.length > most ? ids[ids.length - 1]! : null
+  return { projects, next, version: sync((d, p, n) => d(JSON.stringify([p, n])), digestOf, projects, next) }
+}
+
+function createProject(
+  caller: FsCaller,
+  input: { project: string; visibility?: "public" | "private" | undefined; defaultBranch?: string | undefined; requestId: string }
+): { created: boolean; project: FsProject }!FsFailure!MetadataStore {
+  const parts = input.project.split("/")
+  if (parts.length !== 2 || !parts.every((part) => /^[A-Za-z0-9._-]{1,128}$/.test(part) && part !== "." && part !== "..")) {
+    throw invalidRequest("project", "A project is named account/name, using letters, digits, dots, dashes and underscores.")
+  }
+  if (caller.allowedRepos !== undefined && !caller.allowedRepos.includes(input.project)) {
+    throw new FsError({ code: "account_forbidden", message: "This token cannot create that project." })
+  }
+  const defaultBranch = input.defaultBranch ?? "main"
+  requireBranchName(defaultBranch)
+  const [account, name] = parts
+  for (;;) {
+    const accountRaw = MetadataStore.get(NS_ACCOUNT, account!)
+    const owner = accountRaw === undefined ? undefined : sync((r) => (JSON.parse(r) as { owner: string }).owner, accountRaw)
+    // Projects that predate accounts keep strangers from claiming the name.
+    const older = owner === undefined ? MetadataStore.scan(NS_REPO, { prefix: `${account}/`, limit: 1 })[0]?.key : undefined
+    const elder = older === undefined ? undefined : MetadataStore.get(NS_ACL, `${older}:${caller.actor}`)
+    const stranger = older !== undefined && (elder === undefined || sync((r) => (JSON.parse(r) as { role: RepoRole }).role, elder) !== "maintainer")
+    if (stranger || (owner !== undefined && owner !== caller.actor)) {
+      throw new FsError({ code: "account_forbidden", message: `Only the owner of ${account} can create projects in it.` })
+    }
+    const existing = MetadataStore.get(NS_REPO, input.project)
+    if (existing !== undefined) {
+      const repo = sync((r) => JSON.parse(r) as RepoRecord, existing)
+      if (repo.format === "git") {
+        const { state } = loadState(input.project)
+        if (state.requestId === input.requestId && state.owner === caller.actor) return { created: false, project: presentProject(repo, "maintainer", state) }
+      }
+      throw new FsError({ code: "project_exists", message: `${input.project} already exists.` })
+    }
+    const now = Clock.currentTimeMillis()
+    const repo: RepoRecord = { id: input.project, org: account!, name: name!, defaultBranch, visibility: input.visibility ?? "private", createdAt: now, format: "git" }
+    const state: ProjectState = { revision: 0, branches: 0, epoch: 0, deletionsSince: 0, requestId: input.requestId, owner: caller.actor }
+    const created = MetadataStore.atomic({
+      checks: [
+        { namespace: NS_ACCOUNT, key: account!, expectedJson: accountRaw },
+        { namespace: NS_REPO, key: input.project, expectedJson: undefined }
+      ],
+      writes: [
+        { namespace: NS_ACCOUNT, key: account!, valueJson: accountRaw ?? jsonOf({ owner: caller.actor, createdAt: now }) },
+        { namespace: NS_REPO, key: input.project, valueJson: jsonOf(repo) },
+        { namespace: NS_ACL, key: `${input.project}:${caller.actor}`, valueJson: jsonOf({ role: "maintainer" }) },
+        { namespace: NS_MEMBER, key: memberKey(caller.actor, input.project), valueJson: "1" },
+        { namespace: NS_STATE, key: input.project, valueJson: jsonOf(state) }
+      ]
+    })
+    if (created) return { created: true, project: presentProject(repo, "maintainer", state) }
+  }
+}
+
+function listBranches(caller: FsCaller, project: string, input: FsPage & { since?: number | undefined }, limits: FsLimits): {
+  project: string; revision: number; reset: boolean; deleted: ReadonlyArray<string>; branches: ReadonlyArray<FsBranch>; next: string | null
+}!FsFailure!MetadataStore {
+  openGit(caller, project)
+  const { state } = loadState(project)
+  const reset = input.since !== undefined && (input.since < state.deletionsSince || input.since > state.revision)
+  const since = reset || input.since === undefined ? -1 : input.since
+  const most = clampLimit(input.limit, limits.pageRows)
+  const prefix = `${project}:`
+  const rows: Array<BranchRow> = []
+  let after = input.after === undefined ? undefined : `${prefix}${input.after}`
+  for (;;) {
+    const page = MetadataStore.scan(NS_BRANCH, { prefix, after, limit: 1_000 })
+    sync((list, out, least) => {
+      for (const item of list) {
+        const row = JSON.parse(item.valueJson) as BranchRow
+        if (row.revision > least) out.push(row)
+      }
+    }, page, rows, since)
+    if (page.length < 1_000 || rows.length > most) break
+    after = page[page.length - 1]!.key
+  }
+  const shown = rows.slice(0, most)
+  const bases = sync((list) => [...new Set(list.flatMap((row) => (row.baseBranch === null ? [] : [row.baseBranch])))], shown)
+  const baseRaws = MetadataStore.getMany(NS_BRANCH, bases.map((name) => branchKey(project, name)))
+  const heads = sync((names, raws) => new Map(names.flatMap((name, i) => (raws[i] === undefined ? [] : [[name, (JSON.parse(raws[i]!) as BranchRow).head] as const]))), bases, baseRaws)
+  const gone: Array<string> = []
+  if (since >= 0 && input.after === undefined) {
+    scanAll(NS_TRASH, prefix, (page) => {
+      sync((list, out, least) => {
+        for (const item of list) {
+          const row = JSON.parse(item.valueJson) as TrashRow
+          if (row.reason === "deleted" && row.revision > least && !out.includes(row.branch.name)) out.push(row.branch.name)
+        }
+      }, page, gone, since)
+    })
+  }
+  const back = MetadataStore.getMany(NS_BRANCH, gone.map((name) => branchKey(project, name)))
+  return {
+    project,
+    revision: state.revision,
+    reset,
+    deleted: gone.filter((_, i) => back[i] === undefined),
+    branches: shown.map((row) => present(row, row.baseBranch === null ? undefined : heads.get(row.baseBranch))),
+    next: rows.length > most ? encodeURIComponent(shown[shown.length - 1]!.name) : null
+  }
+}
+
+/** Verify a head outside the project transaction, and again if collection ran meanwhile. */
+function verifier(place: Place, limits: FsLimits): (head: string, allowShallow: boolean, epoch: number) => ReadonlyMap<string, CommitRow>!FsFailure!FsStores {
+  const last: { head?: string; epoch?: number; rows?: ReadonlyMap<string, CommitRow> } = {}
+  return (head: string, allowShallow: boolean, epoch: number): ReadonlyMap<string, CommitRow>!FsFailure!FsStores => {
+    return () => {
+      if (last.rows !== undefined && last.head === head && last.epoch === epoch) return last.rows
+      const rows = verifyHead(place, head, allowShallow, limits)
+      sync((l, h, e, r) => { Object.assign(l, { head: h, epoch: e, rows: r }) }, last, head, epoch, rows)
+      return rows
+    }
+  }
+}
+
+function treeAt(project: string, rows: ReadonlyMap<string, CommitRow>, oid: string): string!FsFailure!MetadataStore {
+  const row = rows.get(oid) ?? loadCommits(project, [oid]).get(oid)
+  return row?.tree ?? throw missing([oid])
+}
+
+function createBranch(
+  caller: FsCaller,
+  project: string,
+  name: string,
+  input: { requestId: string; from?: { branch: string } | { commit: string } | undefined },
+  limits: FsLimits
+): { created: boolean; branch: FsBranch }!FsFailure!FsStores {
+  const opened = openGit(caller, project)
+  requireBranchName(name)
+  requireWrite(caller, opened, name)
+  const main = opened.repo.defaultBranch
+  const from = input.from ?? { branch: main }
+  if ("commit" in from) requireOid("from.commit", from.commit)
+  const verify = verifier(opened.place, limits)
+  return change(project, (state, now) => {
+    const existing = loadBranch(project, name)
+    if (existing !== undefined) {
+      if (existing.requestId === input.requestId && existing.owner === caller.actor) return { result: { created: false, branch: presentBranch(project, existing) } }
+      throw new FsError({ code: "branch_exists", message: `Branch ${name} already exists.` })
+    }
+    let rows = NO_COMMITS
+    let head: string
+    let tree: string
+    let baseBranch: string | null = null
+    let baseCommit: string | null = null
+    if ("branch" in from) {
+      const source = requireBranch(project, from.branch)
+      head = source.head
+      tree = source.tree
+      baseBranch = source.name
+      baseCommit = source.head
+    } else {
+      head = from.commit
+      rows = verify(head, false, state.epoch)
+      tree = treeAt(project, rows, head)
+      const base = name === main ? undefined : loadBranch(project, main)
+      baseCommit = base === undefined ? null : (mergeBases(project, head, base.head, rows)[0] ?? null)
+      baseBranch = baseCommit === null ? null : main
+    }
+    const row: BranchRow = {
+      name, head, tree, baseBranch, baseCommit, owner: caller.actor, createdAt: now, updatedAt: now, revision: state.revision + 1, requestId: input.requestId
+    }
+    return {
+      state: { ...state, revision: row.revision, branches: state.branches + 1 },
+      writes: [branchWrite(project, row), ...commitWrites(project, rows)],
+      result: { created: true, branch: present(row, baseBranch === null ? undefined : (baseBranch === main || "branch" in from) ? (loadBranch(project, baseBranch)?.head) : undefined) }
+    }
+  })
+}
+
+function push(
+  caller: FsCaller,
+  project: string,
+  name: string,
+  input: { expectedHead: string | null; head: string; force?: boolean | undefined; allowShallow?: boolean | undefined },
+  limits: FsLimits
+): { applied: boolean; previousHead: string | null; branch: FsBranch }!FsFailure!FsStores {
+  const opened = openGit(caller, project)
+  requireBranchName(name)
+  requireWrite(caller, opened, name)
+  requireOid("head", input.head)
+  if (input.expectedHead !== null) requireOid("expectedHead", input.expectedHead)
+  const main = opened.repo.defaultBranch
+  const verify = verifier(opened.place, limits)
+  return change(project, (state, now) => {
+    const row = loadBranch(project, name)
+    const current = row?.head ?? null
+    const moved = new FsError({
+      code: "head_moved",
+      message: current === null ? `Branch ${name} no longer exists.` : `${name} is at ${current.slice(0, 12)}, not ${input.expectedHead?.slice(0, 12) ?? "new"}.`,
+      details: { expected: input.expectedHead, current }
+    })
+    if (row !== undefined && (row.head === input.head || current !== input.expectedHead)) {
+      // Already saved, by a push whose reply was lost, or beneath someone's newer commits.
+      if (isAncestor(project, input.head, row.head, NO_COMMITS)) {
+        return { result: { applied: false, previousHead: input.expectedHead, branch: presentBranch(project, row) } }
+      }
+    }
+    if (current !== input.expectedHead) throw moved
+    const rows = verify(input.head, input.allowShallow === true, state.epoch)
+    const forward = row === undefined || isAncestor(project, row.head, input.head, rows)
+    if (!forward && input.force !== true) {
+      throw new FsError({ code: "not_fast_forward", message: `${input.head.slice(0, 12)} does not contain the commits already on ${name}.`, details: { current, head: input.head } })
+    }
+    const base = name === main ? undefined : loadBranch(project, row?.baseBranch ?? main)
+    // A straight line of new commits cannot change where the branch left its base.
+    const straight = forward && row !== undefined && row.baseCommit !== null && sync((r) => [...r.values()].every((c) => c.parents.length <= 1), rows)
+    const baseCommit = straight ? row.baseCommit : base === undefined ? (row?.baseCommit ?? null) : (mergeBases(project, input.head, base.head, rows)[0] ?? null)
+    const next: BranchRow = {
+      name,
+      head: input.head,
+      tree: treeAt(project, rows, input.head),
+      baseBranch: baseCommit === null ? null : (row?.baseBranch ?? base?.name ?? null),
+      baseCommit,
+      owner: row?.owner ?? caller.actor,
+      createdAt: row?.createdAt ?? now,
+      updatedAt: now,
+      revision: state.revision + 1,
+      requestId: row?.requestId ?? null
+    }
+    return {
+      state: { ...state, revision: next.revision, branches: state.branches + (row === undefined ? 1 : 0) },
+      writes: [
+        branchWrite(project, next),
+        ...commitWrites(project, rows),
+        ...(forward || row === undefined ? [] : [trashWrite(project, trashRow(row, "replaced", next.revision, now, limits.trashDays))])
+      ],
+      result: { applied: true, previousHead: current, branch: present(next, base?.head) }
+    }
+  })
+}
+
+function conflictError(name: string, onto: string, base: string | null, conflicts: ReadonlyArray<Conflict>, reason?: string): FsError {
+  const n = conflicts.length
+  return new FsError({
+    code: "merge_conflict",
+    message: reason !== undefined ? `${name} cannot be updated automatically. Merge it with Git.` : `${n} file${n === 1 ? "" : "s"} changed on both sides of ${name}.`,
+    details: {
+      mergeBase: base,
+      onto,
+      total: n,
+      ...(reason !== undefined ? { reason } : {}),
+      conflicts: conflicts.slice(0, 1_000).map((c) => ({ path: c.path, reason: c.reason, base: sideOf(c.base), ours: sideOf(c.ours), theirs: sideOf(c.theirs) }))
+    }
+  })
+}
+
+function update(
+  caller: FsCaller,
+  project: string,
+  name: string,
+  input: { expectedHead: string; dryRun?: boolean | undefined },
+  limits: FsLimits
+): FsUpdate!FsFailure!FsStores {
+  const opened = openGit(caller, project)
+  requireBranchName(name)
+  requireWrite(caller, opened, name)
+  requireOid("expectedHead", input.expectedHead)
+  const { place } = opened
+  const verify = verifier(place, limits)
+  const built = sync(() => new Map<string, string>())
+  return change(project, (state, now): Change<FsUpdate>!FsFailure!FsStores => {
+    const row = requireBranch(project, name)
+    const base = row.baseBranch === null ? undefined : loadBranch(project, row.baseBranch)
+    const onto = base?.head
+    const included = onto === undefined || isAncestor(project, onto, row.head, NO_COMMITS)
+    if (row.head !== input.expectedHead && !(included && isAncestor(project, input.expectedHead, row.head, NO_COMMITS))) {
+      throw new FsError({
+        code: "head_moved",
+        message: `${name} is at ${row.head.slice(0, 12)}, not ${input.expectedHead.slice(0, 12)}.`,
+        details: { expected: input.expectedHead, current: row.head }
+      })
+    }
+    if (included) return { result: { status: "current", previousHead: input.expectedHead, branch: present(row, onto) } }
+    let head = onto
+    let status: "fast_forward" | "merged" = "fast_forward"
+    let rows = NO_COMMITS
+    if (!isAncestor(project, row.head, onto, NO_COMMITS)) {
+      status = "merged"
+      const key = `${row.head} ${onto} ${state.epoch}`
+      const done = built.get(key)
+      if (done !== undefined) {
+        head = done
+      } else {
+        const bases = mergeBases(project, row.head, onto, NO_COMMITS)
+        if (bases.length !== 1) throw conflictError(name, onto, null, [], bases.length === 0 ? "no_shared_history" : "ambiguous_merge_base")
+        const made: Array<RawObject> = []
+        const conflicts: Array<Conflict> = []
+        const root = mergeTrees(place, treeAt(project, NO_COMMITS, bases[0]!), row.tree, treeAt(project, NO_COMMITS, onto), "", made, conflicts)
+        if (conflicts.length > 0 || root === undefined) throw conflictError(name, onto, bases[0]!, conflicts)
+        if (input.dryRun === true) return { result: { status, previousHead: row.head, branch: present(row, onto) } }
+        const bytes = sync(encodeCommit, {
+          tree: root,
+          parents: [row.head, onto],
+          name: caller.actor,
+          email: `${caller.actor}@smithers.sh`,
+          atSec: Math.floor(now / 1000),
+          message: `Merge branch '${row.baseBranch}' into ${name}\n`
+        })
+        storeObjects(place, [...made, { kind: "commit", bytes }], limits)
+        head = sync((hash, b) => hash("commit", b), hashObject, bytes)
+        sync((m, k, v) => { m.set(k, v) }, built, key, head)
+      }
+      rows = verify(head, false, state.epoch)
+    }
+    if (input.dryRun === true) return { result: { status, previousHead: row.head, branch: present(row, onto) } }
+    const next: BranchRow = { ...row, head, tree: treeAt(project, rows, head), baseCommit: onto, updatedAt: now, revision: state.revision + 1 }
+    return {
+      state: { ...state, revision: next.revision },
+      writes: [branchWrite(project, next), ...commitWrites(project, rows)],
+      result: { status, previousHead: row.head, branch: present(next, onto) }
+    }
+  })
+}
+
+function deleteBranch(caller: FsCaller, project: string, name: string, expectedHead: string, limits: FsLimits): FsTrashEntry!FsFailure!MetadataStore {
+  const opened = openGit(caller, project)
+  requireBranchName(name)
+  requireWrite(caller, opened, name)
+  requireOid("expectedHead", expectedHead)
+  if (name === opened.repo.defaultBranch) throw new FsError({ code: "default_branch", message: `${name} is the default branch and cannot be deleted.` })
+  return change(project, (state, now) => {
+    const row = loadBranch(project, name)
+    if (row === undefined) {
+      const earlier = MetadataStore.scan(NS_TRASH, { prefix: trashPrefix(project, name), limit: 1_000 })
+      const entry = sync((list, head) => list.map((item) => JSON.parse(item.valueJson) as TrashRow).reverse().find((t) => t.reason === "deleted" && t.branch.head === head), earlier, expectedHead)
+      if (entry === undefined) throw noBranch(name)
+      return { result: presentTrash(entry) }
+    }
+    if (row.head !== expectedHead) {
+      throw new FsError({ code: "head_moved", message: `${name} has newer commits, so it was not deleted.`, details: { expected: expectedHead, current: row.head } })
+    }
+    const revision = state.revision + 1
+    const entry = trashRow(row, "deleted", revision, now, limits.trashDays)
+    return {
+      state: { ...state, revision, branches: state.branches - 1 },
+      writes: [trashWrite(project, entry)],
+      deletes: [{ namespace: NS_BRANCH, key: branchKey(project, name) }],
+      result: presentTrash(entry)
+    }
+  })
+}
+
+function loadTrash(project: string, id: string, now: number): TrashRow | undefined!FsFailure!MetadataStore {
+  if (!/^[0-9a-z]+-[0-9a-z]+$/.test(id)) throw invalidRequest("id", "That is not a trash entry ID.")
+  const raw = MetadataStore.get(NS_TRASH, `${project}:${id}`)
+  const row = raw === undefined ? undefined : sync((r) => JSON.parse(r) as TrashRow, raw)
+  return row !== undefined && row.recoverableUntil > now ? row : undefined
+}
+
+function restoreBranch(caller: FsCaller, project: string, id: string, as: string | undefined): FsBranch!FsFailure!MetadataStore {
+  const opened = openGit(caller, project)
+  requireWrite(caller, opened)
+  return change(project, (state, now) => {
+    const entry = loadTrash(project, id, now)
+    const name = as ?? entry?.branch.name
+    // Restoring removes the entry, so a repeated request finds the branch it made.
+    const existing = name === undefined ? undefined : loadBranch(project, name)
+    if (entry === undefined || name === undefined) throw notFound("trash_not_found", "That entry is gone. It was restored, or its recovery period ended.")
+    requireBranchName(name)
+    requireWrite(caller, opened, name)
+    if (existing !== undefined) throw new FsError({ code: "branch_exists", message: `Branch ${name} already exists. Restore under another name.` })
+    const row: BranchRow = { ...entry.branch, name, updatedAt: now, revision: state.revision + 1 }
+    return {
+      state: { ...state, revision: row.revision, branches: state.branches + 1, deletionsSince: name === entry.branch.name ? state.deletionsSince : state.revision + 1 },
+      writes: [branchWrite(project, row)],
+      deletes: [{ namespace: NS_TRASH, key: `${project}:${id}` }],
+      result: presentBranch(project, row)
+    }
+  })
+}
+
+function purgeTrash(caller: FsCaller, project: string, id: string): void!FsFailure!MetadataStore {
+  const opened = openGit(caller, project)
+  requireWrite(caller, opened)
+  change(project, (state, now) => {
+    const entry = loadTrash(project, id, now)
+    if (entry === undefined) return { result: undefined }
+    requireWrite(caller, opened, entry.branch.name)
+    return {
+      state: { ...state, revision: state.revision + 1, deletionsSince: state.revision + 1 },
+      deletes: [{ namespace: NS_TRASH, key: `${project}:${id}` }],
+      result: undefined
+    }
+  })
+}
+
+function listTrash(caller: FsCaller, project: string, page: FsPage, limits: FsLimits): { entries: ReadonlyArray<FsTrashEntry>; next: string | null }!FsFailure!MetadataStore {
+  openGit(caller, project)
+  const most = clampLimit(page.limit, limits.pageRows)
+  const prefix = `${project}:`
+  const rows = MetadataStore.scan(NS_TRASH, { prefix, after: page.after === undefined ? undefined : `${prefix}${page.after}`, limit: most + 1 })
+  const now = Clock.currentTimeMillis()
+  const parsed = sync((list, n) => list.slice(0, n).map((row) => JSON.parse(row.valueJson) as TrashRow), rows, most)
+  return { entries: parsed.filter((row) => row.recoverableUntil > now).map(presentTrash), next: rows.length > most ? parsed[most - 1]!.id : null }
+}
+
+function readTree(caller: FsCaller, project: string, oid: string, input: FsPage & { depth: "1" | "all" }, limits: FsLimits): Uint8Array!FsFailure!FsStores {
+  const { place } = openGit(caller, project)
+  const most = clampLimit(input.limit, limits.pageEntries)
+  const out: Array<ListedEntry> = []
+  listInto(place, treeOf(place, oid), "", input.after === undefined ? [] : input.after.split("/"), input.depth === "all", most, out)
+  return sync((encode, list, n) => encode(list.slice(0, n), list.length > n), encodeListing, out, most)
+}
+
+function readBlobs(caller: FsCaller, project: string, oids: ReadonlyArray<string>, limits: FsLimits): ReadonlyArray<{ sha256: string; bytes: Uint8Array }>!FsFailure!FsStores {
+  const { place } = openGit(caller, project)
+  if (oids.length > limits.batchBlobs) throw new FsError({ code: "batch_too_large", message: `Ask for at most ${limits.batchBlobs} files at once.`, details: { limit: limits.batchBlobs, actual: oids.length } })
+  for (const oid of oids) requireOid("oids", oid)
+  const rows = loadRows(place, oids)
+  const wanted: Array<{ oid: string; row: ObjectRow }> = []
+  let total = 0
+  for (const oid of oids) {
+    const row = rows.get(oid)
+    if (row === undefined || row.kind !== "blob") throw notFound("object_not_found", `File content ${oid} is not in this project.`)
+    total += row.size
+    wanted.push({ oid, row })
+  }
+  if (oids.length > 1 && total > limits.batchBytes) throw new FsError({ code: "batch_too_large", message: `Ask for at most ${limits.batchBytes} bytes at once.`, details: { limit: limits.batchBytes, actual: total } })
+  const bytes = readObjects(place, wanted)
+  return wanted.map(({ oid, row }) => ({ sha256: row.sha256!, bytes: bytes.get(oid)! }))
+}
+
+function getCommit(caller: FsCaller, project: string, oid: string): FsCommit!FsFailure!FsStores {
+  const { place } = openGit(caller, project)
+  requireOid("oid", oid)
+  const closed = loadCommits(project, [oid]).get(oid)
+  const row = loadRows(place, [oid]).get(oid)
+  if (closed === undefined || row === undefined) throw notFound("object_not_found", `Commit ${oid} is not in this project.`)
+  const bytes = readObjects(place, [{ oid, row }]).get(oid)!
+  return { oid, ...sync((parse, b) => parse(b), parseCommit, bytes), shallow: closed.shallow }
+}
+
+function compare(caller: FsCaller, project: string, from: string, to: string, page: FsPage, limits: FsLimits): { from: string; to: string; changes: ReadonlyArray<FsChange>; next: string | null }!FsFailure!FsStores {
+  const { place } = openGit(caller, project)
+  const most = clampLimit(page.limit, limits.pageRows)
+  const out: Array<{ path: string; from: TreeItem | undefined; to: TreeItem | undefined }> = []
+  compareInto(place, treeOf(place, from), treeOf(place, to), "", page.after === undefined ? [] : page.after.split("/"), most, out)
+  const shown = out.slice(0, most)
+  const rows = loadRows(place, shown.flatMap((c) => [c.from, c.to].filter((item) => item !== undefined).map((item) => item.oid)))
+  return {
+    from,
+    to,
+    changes: shown.map((c) => ({ path: c.path, status: c.from === undefined ? "added" : c.to === undefined ? "deleted" : "modified", from: sideOf(c.from, rows), to: sideOf(c.to, rows) })),
+    next: out.length > most ? shown[most - 1]!.path : null
+  }
+}
+
+function exportPack(
+  caller: FsCaller,
+  project: string,
+  input: { want: ReadonlyArray<string>; have: ReadonlyArray<string>; depth?: number | undefined; clientShallow?: ReadonlyArray<string> | undefined }
+): { place: Place; objects: number; shallow: ReadonlyArray<string>; unshallow: ReadonlyArray<string>; items: ReadonlyArray<{ kind: GitKind; size: number; pack: string; offset: number; length: number }> }!FsFailure!FsStores {
+  const { place } = openGit(caller, project)
+  for (const oid of [...input.want, ...input.have]) requireOid("oid", oid)
+  const wanted = loadCommits(project, input.want)
+  const unknown = input.want.find((oid) => !wanted.has(oid))
+  if (unknown !== undefined) throw notFound("object_not_found", `Commit ${unknown} is not in this project.`)
+  const cut = sync((list) => new Set(list), input.clientShallow ?? [])
+  const held = sync(() => new Map<string, CommitRow>())
+  let frontier: ReadonlyArray<string> = input.have
+  while (frontier.length > 0) {
+    const rows = loadCommits(project, frontier)
+    frontier = sync((found, all, stops) => {
+      const next = new Set<string>()
+      for (const [oid, row] of found) {
+        all.set(oid, row)
+        if (!stops.has(oid)) for (const p of row.parents) if (!all.has(p)) next.add(p)
+      }
+      return [...next]
+    }, rows, held, cut)
+  }
+  const send = sync(() => new Map<string, CommitRow>())
+  const shallow: Array<string> = []
+  const visited = sync(() => new Set<string>())
+  frontier = input.want
+  for (let level = 1; frontier.length > 0; level++) {
+    const rows = loadCommits(project, frontier)
+    frontier = sync((found, all, have, done, edges, last, bounded) => {
+      const next = new Set<string>()
+      for (const [oid, row] of found) {
+        done.add(oid)
+        if (!have.has(oid)) all.set(oid, row)
+        // What the receiver holds needs no walk, unless a depth moves its history's edge.
+        else if (!bounded) continue
+        if (row.shallow || (last && row.parents.length > 0)) edges.push(oid)
+        if (!last) for (const p of row.parents) if (!done.has(p)) next.add(p)
+      }
+      return [...next]
+    }, rows, send, held, visited, shallow, input.depth !== undefined && level >= input.depth, input.depth !== undefined)
+  }
+  // Every tree of a commit the receiver holds is held too; only differences from a sent commit's parent travel.
+  const marked = sync(() => new Set<string>())
+  const list: Array<{ tree: string; old: string | undefined }> = []
+  const parents = loadCommitsAll(project, sync((all) => [...new Set([...all.values()].flatMap((row) => row.parents.slice(0, 1)))], send))
+  sync((all, up, have, out) => {
+    for (const row of all.values()) {
+      const parent = row.parents[0]
+      const old = parent !== undefined && (all.has(parent) || have.has(parent)) ? up.get(parent)?.tree : undefined
+      out.push({ tree: row.tree, old })
+    }
+  }, send, parents, held, list)
+  walkNew(place, list, marked)
+  const oids = sync((all, set) => [...all.keys(), ...set], send, marked)
+  const items: Array<{ kind: GitKind; size: number; pack: string; offset: number; length: number }> = []
+  for (let at = 0; at < oids.length; at += 5_000) {
+    const part = oids.slice(at, at + 5_000)
+    const rows = loadRows(place, part)
+    if (rows.size !== part.length) throw missing(part.filter((oid) => !rows.has(oid)))
+    sync((found, out) => { for (const r of found.values()) out.push({ kind: r.kind, size: r.size, pack: r.pack, offset: r.offset, length: r.length }) }, rows, items)
+  }
+  return {
+    place,
+    objects: items.length,
+    shallow: shallow.filter((oid) => !cut.has(oid)),
+    unshallow: [...cut].filter((oid) => visited.has(oid) && !shallow.includes(oid)),
+    items: sync((all, order) => all.sort(order), items, byPosition)
+  }
+}
+
+function loadCommitsAll(project: string, oids: ReadonlyArray<string>): Map<string, CommitRow>!HubStorageError!MetadataStore {
+  const all = sync(() => new Map<string, CommitRow>())
+  for (let at = 0; at < oids.length; at += 1_000) {
+    const rows = loadCommits(project, oids.slice(at, at + 1_000))
+    sync((a, r) => { for (const [oid, row] of r) a.set(oid, row) }, all, rows)
+  }
+  return all
+}
+
+/** Trees and blobs in `tree` that `old` lacks at the same path. */
+function walkNew(place: Place, start: ReadonlyArray<{ tree: string; old: string | undefined }>, marked: Set<string>): void!FsFailure!FsStores {
+  let frontier = start
+  while (frontier.length > 0) {
+    const next: Array<{ tree: string; old: string | undefined }> = []
+    for (let at = 0; at < frontier.length; at += 1_000) {
+      const part = sync((list, set) => list.filter((p) => p.tree !== p.old && !set.has(p.tree) && set.add(p.tree)), frontier.slice(at, at + 1_000), marked)
+      const trees = loadTrees(place, sync((list) => [...new Set(list.flatMap((p) => (p.old === undefined ? [p.tree] : [p.tree, p.old])))], part))
+      sync((list, found, set, more, pair, dir, submodule) => {
+        for (const p of list) {
+          for (const { from, to } of pair(p.old === undefined ? [] : found.get(p.old)!, found.get(p.tree)!)) {
+            if (to === undefined || from?.oid === to.oid || submodule(to.mode)) continue
+            if (dir(to.mode)) more.push({ tree: to.oid, old: from?.oid })
+            else set.add(to.oid)
+          }
+        }
+      }, part, trees, marked, next, pairTrees, isTreeMode, isSubmoduleMode)
+    }
+    frontier = next
+  }
+}
+
+/** A complete Git pack: stored zlib streams are copied, never inflated. */
+function* packStream(place: Place, items: ReadonlyArray<{ kind: GitKind; size: number; pack: string; offset: number; length: number }>) {
+  const hash = sync(() => createHash("sha1"))
+  const head = sync((h, make, n) => { const b = make(n); h.update(b); return b }, hash, packHeader, items.length)
+  yield head
+  for (const range of coalesce(items)) {
+    const bytes = PackStore.read(place.account, range.pack, range.offset, range.length)
+    yield sync((h, b, r, header) => {
+      const out = Buffer.concat(r.items.flatMap((item) => [header(item.kind, item.size), b.subarray(item.offset - r.offset, item.offset - r.offset + item.length)]))
+      h.update(out)
+      return out as Uint8Array
+    }, hash, bytes, range, entryHeader)
+  }
+  yield sync((h) => h.digest() as Uint8Array, hash)
+}
+
+function usage(caller: FsCaller, account: string): FsUsage!FsFailure!MetadataStore {
+  const raw = MetadataStore.get(NS_ACCOUNT, account)
+  if (caller.allowedRepos !== undefined || raw === undefined || sync((r) => (JSON.parse(r) as { owner: string }).owner, raw) !== caller.actor) {
+    throw new FsError({ code: "account_forbidden", message: `Only the owner of ${account} can see its usage.` })
+  }
+  const row = MetadataStore.get(NS_USAGE, account)
+  return { account, ...(row === undefined ? NO_USAGE : sync((r) => JSON.parse(r) as UsageRow, row)) }
+}
+
+function auditUsage(account: string): FsUsage!FsFailure!MetadataStore {
+  const total = sync((none) => ({ ...none }), NO_USAGE)
+  scanAll(NS_OBJECT, `${account}/`, (rows) => {
+    sync((list, sum, add) => { for (const row of list) Object.assign(sum, add(sum, JSON.parse(row.valueJson), 1)) }, rows, total, addUsage)
+  })
+  return { account, ...total }
+}
+
+function collect(project: string, limits: FsLimits): FsCollection!FsFailure!FsStores {
+  const raw = MetadataStore.get(NS_REPO, project)
+  if (raw === undefined || sync((r) => (JSON.parse(r) as RepoRecord).format, raw) !== "git") throw notFound("project_not_found", `There is no Git project ${project}.`)
+  const place = placeOf(project)
+  const now = Clock.currentTimeMillis()
+
+  const expired: Array<TrashRow> = []
+  scanAll(NS_TRASH, `${project}:`, (rows) => {
+    sync((list, out, at) => {
+      for (const item of list) {
+        const row = JSON.parse(item.valueJson) as TrashRow
+        if (row.recoverableUntil <= at) out.push(row)
+      }
+    }, rows, expired, now)
+  })
+  if (expired.length > 0) {
+    change(project, (state) => ({
+      state: { ...state, deletionsSince: Math.max(state.deletionsSince, ...expired.map((row) => row.revision)) },
+      deletes: expired.map((row) => ({ namespace: NS_TRASH, key: `${project}:${row.id}` })),
+      result: undefined
+    }))
+  }
+
+  const marked = sync(() => new Set<string>())
+  const commits = sync(() => new Map<string, CommitRow>())
+  /** Mark whatever is saved now. Marks only grow, so repeating it after a push is cheap and safe. */
+  function mark(): void!FsFailure!FsStores {
+    const heads: Array<string> = []
+    scanAll(NS_BRANCH, `${project}:`, (rows) => {
+      sync((list, out) => {
+        for (const item of list) {
+          const row = JSON.parse(item.valueJson) as BranchRow
+          out.push(row.head)
+          if (row.baseCommit !== null) out.push(row.baseCommit)
+        }
+      }, rows, heads)
+    })
+    scanAll(NS_TRASH, `${project}:`, (rows) => {
+      sync((list, out) => {
+        for (const item of list) {
+          const row = (JSON.parse(item.valueJson) as TrashRow).branch
+          out.push(row.head)
+          if (row.baseCommit !== null) out.push(row.baseCommit)
+        }
+      }, rows, heads)
+    })
+    markFrom(place, heads, marked, commits)
+  }
+
+  // Commit rows go first: a row whose objects are gone would be a false proof.
+  const staleCommits: Array<string> = []
+  mark()
+  scanAll(NS_COMMIT, `${project}:`, (rows) => {
+    sync((list, set, out, skip) => { for (const row of list) if (!set.has(row.key.slice(skip))) out.push(row.key.slice(skip)) }, rows, marked, staleCommits, project.length + 1)
+  })
+  for (let at = 0; at < staleCommits.length; at += 1_000) {
+    const part = staleCommits.slice(at, at + 1_000)
+    change(project, (state) => {
+      mark()
+      return {
+        state: { ...state, epoch: state.epoch + 1 },
+        deletes: part.filter((oid) => !marked.has(oid)).map((oid) => ({ namespace: NS_COMMIT, key: commitKey(project, oid) })),
+        result: undefined
+      }
+    })
+  }
+
+  const stale: Array<string> = []
+  scanAll(NS_OBJECT, `${place.account}/`, (rows) => {
+    sync((list, set, out, name, skip, before) => {
+      for (const item of list) {
+        const oid = item.key.slice(skip)
+        if (set.has(oid)) continue
+        const row = JSON.parse(item.valueJson) as ObjectRow
+        if (row.in.includes(name) && row.at <= before) out.push(oid)
+      }
+    }, rows, marked, stale, place.name, place.account.length + 1, now - UNSAVED_GRACE_MS)
+  })
+  const total = { objects: 0, bytes: 0, packs: 0, trash: expired.length }
+  for (let at = 0; at < stale.length; at += 1_000) {
+    const swept = sweep(place, stale.slice(at, at + 1_000), marked, mark, now)
+    sync((sum, n, b) => { sum.objects += n; sum.bytes += b }, total, swept.objects, swept.bytes)
+  }
+  const packs = removePacks(place.account, now)
+  return { ...total, packs }
+}
+
+function sweep(place: Place, oids: ReadonlyArray<string>, marked: ReadonlySet<string>, mark: () => void!FsFailure!FsStores, now: number): { objects: number; bytes: number }!FsFailure!FsStores {
+  for (let attempt = 0; attempt < STATE_ATTEMPTS; attempt++) {
+    const { raw, state } = loadState(place.project)
+    mark()
+    const keys = oids.filter((oid) => !marked.has(oid)).map((oid) => objectKey(place.account, oid))
+    const raws = MetadataStore.getMany(NS_OBJECT, keys)
+    const usageRaw = MetadataStore.get(NS_USAGE, place.account)
+    const packIds = sync((list) => [...new Set(list.flatMap((r) => (r === undefined ? [] : [(JSON.parse(r) as ObjectRow).pack])))], raws)
+    const packRaws = MetadataStore.getMany(NS_PACK, packIds.map((id) => objectKey(place.account, id)))
+    const plan = sync((ks, rs, uRaw, ids, ps, name, account, before, none, add, ns, keyOf, stateRaw, nextState, project) => {
+      const checks: Array<{ namespace: string; key: string; expectedJson: string | undefined }> = [{ namespace: ns.state, key: project, expectedJson: stateRaw }]
+      const writes: Array<{ namespace: string; key: string; valueJson: string }> = [{ namespace: ns.state, key: project, valueJson: nextState }]
+      const deletes: Array<{ namespace: string; key: string }> = []
+      let usageRow: UsageRow = uRaw === undefined ? none : JSON.parse(uRaw)
+      const packs = new Map(ids.map((id, i) => [id, JSON.parse(ps[i]!) as PackRow]))
+      let bytes = 0
+      rs.forEach((r, i) => {
+        if (r === undefined) return
+        const row = JSON.parse(r) as ObjectRow
+        if (!row.in.includes(name) || row.at > before) return
+        checks.push({ namespace: ns.object, key: ks[i]!, expectedJson: r })
+        const rest = row.in.filter((n) => n !== name)
+        if (rest.length > 0) return void writes.push({ namespace: ns.object, key: ks[i]!, valueJson: JSON.stringify({ ...row, in: rest }) })
+        deletes.push({ namespace: ns.object, key: ks[i]! })
+        usageRow = add(usageRow, row, -1)
+        packs.set(row.pack, { ...packs.get(row.pack)!, live: packs.get(row.pack)!.live - 1 })
+        bytes += row.size
+      })
+      if (deletes.length > 0) {
+        checks.push({ namespace: ns.usage, key: account, expectedJson: uRaw })
+        writes.push({ namespace: ns.usage, key: account, valueJson: JSON.stringify(usageRow) })
+        ids.forEach((id, i) => {
+          checks.push({ namespace: ns.pack, key: keyOf(account, id), expectedJson: ps[i] })
+          writes.push({ namespace: ns.pack, key: keyOf(account, id), valueJson: JSON.stringify(packs.get(id)) })
+        })
+      }
+      return { transaction: { checks, writes, deletes }, objects: deletes.length, bytes }
+    }, keys, raws, usageRaw, packIds, packRaws, place.name, place.account, now - UNSAVED_GRACE_MS, NO_USAGE, addUsage, { object: NS_OBJECT, usage: NS_USAGE, pack: NS_PACK, state: NS_STATE }, objectKey, raw, jsonOf({ ...state, epoch: state.epoch + 1 }), place.project)
+    if (MetadataStore.atomic(plan.transaction)) return { objects: plan.objects, bytes: plan.bytes }
+    yieldNow()
+  }
+  throw new FsError({ code: "busy", message: "This project is changing too fast to clean up. Try again." })
+}
+
+/** Remove packs with no live object. `removing` holds the name until the bytes are gone. */
+function removePacks(account: string, now: number): number!FsFailure!FsStores {
+  const dead: Array<MetadataRow> = []
+  scanAll(NS_PACK, `${account}/`, (rows) => {
+    sync((list, out, before) => {
+      for (const item of list) {
+        const row = JSON.parse(item.valueJson) as PackRow
+        if (row.live === 0 && (row.state === "removing" || row.state === "stored" || row.at <= before)) out.push(item)
+      }
+    }, rows, dead, now - UNSAVED_GRACE_MS)
+  })
+  let removed = 0
+  for (const item of dead) {
+    const claimed = sync((r) => JSON.stringify({ ...(JSON.parse(r) as PackRow), state: "removing" }), item.valueJson)
+    if (claimed !== item.valueJson && !MetadataStore.compareAndSwap(NS_PACK, item.key, item.valueJson, claimed)) continue
+    PackStore.remove(account, item.key.slice(account.length + 1))
+    MetadataStore.del(NS_PACK, item.key)
+    removed += 1
+  }
+  return removed
+}
+
+export function HubFsLive(overrides: Partial<FsLimits> = {}): Layer.Layer<HubFs, never, MetadataStore | PackStore> {
+  return Layer.effect(HubFs) {
+    const stores = Effect.context<MetadataStore | PackStore>()
+    const limits: FsLimits = { ...DEFAULT_FS_LIMITS, ...overrides }
+    function run<A, E>(name: string, program: A!E!FsStores): A!E! {
+      return Effect.provideContext(withSpan(`HubFs.${name}`) { return program() }, stores)
+    }
+    return {
+      limits,
+      listProjects: (caller, page) => run("listProjects", listProjects(caller, page, limits)),
+      createProject: (caller, input) => run("createProject", createProject(caller, input)),
+      getProject: (caller, project) => run("getProject", () => {
+        const { repo, role } = open(caller, project)
+        return presentProject(repo, role, repo.format === "git" ? loadState(project).state : undefined)
+      }),
+      listBranches: (caller, project, input) => run("listBranches", listBranches(caller, project, input, limits)),
+      getBranch: (caller, project, name) => run("getBranch", () => {
+        openGit(caller, project)
+        requireBranchName(name)
+        return presentBranch(project, requireBranch(project, name))
+      }),
+      createBranch: (caller, project, name, input) => run("createBranch", createBranch(caller, project, name, input, limits)),
+      uploadPack: (caller, project, bytes) => run("uploadPack", () => {
+        const opened = openGit(caller, project)
+        requireWrite(caller, opened)
+        if (bytes.byteLength > limits.packBytes) throw new FsError({ code: "pack_too_large", message: `A pack can be at most ${limits.packBytes} bytes.`, details: { limit: limits.packBytes, actual: bytes.byteLength } })
+        return storePack(opened.place, bytes, limits)
+      }),
+      missingObjects: (caller, project, oids) => run("missingObjects", () => {
+        const { place } = openGit(caller, project)
+        if (oids.length > limits.missingOids) throw new FsError({ code: "batch_too_large", message: `Ask about at most ${limits.missingOids} objects at once.`, details: { limit: limits.missingOids, actual: oids.length } })
+        for (const oid of oids) requireOid("oids", oid)
+        const rows = loadRows(place, oids)
+        return oids.filter((oid) => !rows.has(oid))
+      }),
+      push: (caller, project, name, input) => run("push", push(caller, project, name, input, limits)),
+      update: (caller, project, name, input) => run("update", update(caller, project, name, input, limits)),
+      deleteBranch: (caller, project, name, expectedHead) => run("deleteBranch", deleteBranch(caller, project, name, expectedHead, limits)),
+      listTrash: (caller, project, page) => run("listTrash", listTrash(caller, project, page, limits)),
+      restoreBranch: (caller, project, id, as) => run("restoreBranch", restoreBranch(caller, project, id, as)),
+      purgeTrash: (caller, project, id) => run("purgeTrash", purgeTrash(caller, project, id)),
+      readTree: (caller, project, oid, input) => run("readTree", readTree(caller, project, oid, input, limits)),
+      readBlob: (caller, project, oid) => run("readBlob", () => readBlobs(caller, project, [oid], limits)[0]!),
+      readBlobs: (caller, project, oids) => run("readBlobs", readBlobs(caller, project, oids, limits)),
+      getCommit: (caller, project, oid) => run("getCommit", getCommit(caller, project, oid)),
+      compare: (caller, project, from, to, page) => run("compare", compare(caller, project, from, to, page, limits)),
+      exportPack: (caller, project, input) => run("exportPack", () => {
+        const plan = exportPack(caller, project, input)
+        return { objects: plan.objects, shallow: plan.shallow, unshallow: plan.unshallow, bytes: Stream.provideContext(packStream(plan.place, plan.items), stores) }
+      }),
+      usage: (caller, account) => run("usage", usage(caller, account)),
+      auditUsage: (account) => run("auditUsage", auditUsage(account)),
+      collect: (project) => run("collect", collect(project, limits))
+    }
+  }
+}

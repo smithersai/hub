@@ -1,0 +1,489 @@
+/**
+ * Git objects of one project, over `MetadataStore` rows and `PackStore` bytes.
+ *
+ * An object has one row per account, inserted in the same transaction that
+ * charges for it. `row.in` names the projects that hold it; every read goes
+ * through a project, so an object ID alone opens nothing.
+ */
+import { FsError, HubCorruptionError, type HubStorageError } from "../Errors.vibe"
+import { MetadataStore } from "../MetadataStore.vibe"
+import { PackStore } from "../PackStore.vibe"
+import { sha256Hex } from "../GitFormat.ts"
+import {
+  addUsage,
+  byPosition,
+  coalesce,
+  CommitQueue,
+  commitKey,
+  type CommitRow,
+  type ConflictReason,
+  type FsLimits,
+  mergeStep,
+  NO_USAGE,
+  NS_COMMIT,
+  NS_OBJECT,
+  NS_PACK,
+  NS_USAGE,
+  objectKey,
+  type ObjectRow,
+  INLINE_BYTES,
+  type PackRow,
+  pairTrees,
+  UNSAVED_GRACE_MS,
+  type UsageRow
+} from "./fsModel.ts"
+import {
+  encodeTree,
+  GitDataError,
+  hashObject,
+  isSubmoduleMode,
+  isTreeMode,
+  parseCommit,
+  type ParsedCommit,
+  parseTree,
+  type TreeItem
+} from "./gitObject.ts"
+import { externalBases, inflateExact, type PackedObject, type RawObject, resolveDeltas, scanPack, writePack } from "./gitPack.ts"
+
+export type FsFailure = FsError | HubStorageError | HubCorruptionError
+export type FsStores = MetadataStore | PackStore
+
+/** A project the caller may already touch. */
+export interface Place {
+  project: string
+  account: string
+  name: string
+}
+
+export function placeOf(project: string): Place {
+  const [account, name] = project.split("/")
+  return { project, account: account!, name: name! }
+}
+
+const BATCH = 1_000
+const TRANSACTION_ATTEMPTS = 200
+
+function gitData(cause: unknown): FsError {
+  if (cause instanceof GitDataError) return new FsError({ code: cause.code, message: cause.message, details: cause.details })
+  return new FsError({ code: "invalid_object", message: "An object could not be read." })
+}
+
+/** Rows this project holds, by oid. IDs held only by a sibling project are absent, like unknown ones. */
+export function loadRows(place: Place, oids: ReadonlyArray<string>): Map<string, ObjectRow>!HubStorageError!MetadataStore {
+  const found = sync(() => new Map<string, ObjectRow>())
+  for (let at = 0; at < oids.length; at += BATCH) {
+    const part = oids.slice(at, at + BATCH)
+    const raws = MetadataStore.getMany(NS_OBJECT, part.map((oid) => objectKey(place.account, oid)))
+    sync((map, ids, values, name) => {
+      values.forEach((raw, i) => {
+        if (raw === undefined) return
+        const row = JSON.parse(raw) as ObjectRow
+        if (row.in.includes(name)) map.set(ids[i]!, row)
+      })
+    }, found, part, raws, place.name)
+  }
+  return found
+}
+
+function verified(oid: string, row: ObjectRow, stream: Uint8Array): Uint8Array!HubCorruptionError {
+  return try(
+    (id, r, b, inflate, hash) => {
+      const { data } = inflate(b, r.size)
+      if (hash(r.kind, data) !== id) throw new Error("hash mismatch")
+      return data
+    },
+    () => new HubCorruptionError({ expectedSha256: row.sha256 ?? "", actualSha256: "", message: `stored object ${oid} is damaged` }),
+    oid,
+    row,
+    stream,
+    inflateExact,
+    hashObject
+  )
+}
+
+/** Verified contents, in the order asked. Nearby objects of a pack come from one read. */
+export function readObjects(place: Place, wanted: ReadonlyArray<{ oid: string; row: ObjectRow }>): Map<string, Uint8Array>!FsFailure!PackStore {
+  const out = sync(() => new Map<string, Uint8Array>())
+  const packed = sync((items, map, order, join) => {
+    const rest: Array<{ oid: string; row: ObjectRow; pack: string; offset: number; length: number }> = []
+    for (const item of items) {
+      if (item.row.data !== undefined) map.set(item.oid, Buffer.from(item.row.data, "base64"))
+      else rest.push({ ...item, pack: item.row.pack, offset: item.row.offset, length: item.row.length })
+    }
+    return join(rest.sort(order))
+  }, wanted, out, byPosition, coalesce)
+  for (const range of packed) {
+    const bytes = PackStore.read(place.account, range.pack, range.offset, range.length)
+    for (const item of range.items) {
+      const start = item.offset - range.offset
+      const data = verified(item.oid, item.row, bytes.subarray(start, start + item.length))
+      sync((map, oid, b) => { map.set(oid, b) }, out, item.oid, data)
+    }
+  }
+  return out
+}
+
+/** Parsed trees by oid. Fails if any is absent from the project or is not a tree. */
+export function loadTrees(place: Place, oids: ReadonlyArray<string>): Map<string, ReadonlyArray<TreeItem>>!FsFailure!FsStores {
+  const rows = loadRows(place, oids)
+  const wanted: Array<{ oid: string; row: ObjectRow }> = []
+  for (const oid of oids) {
+    const row = rows.get(oid)
+    if (row === undefined) throw missing([oid])
+    if (row.kind !== "tree") throw new FsError({ code: "invalid_object", message: `${oid} is a ${row.kind}, not a tree.`, details: { oid } })
+    wanted.push({ oid, row })
+  }
+  const bytes = readObjects(place, wanted)
+  return try((map, parse) => new Map([...map].map(([oid, b]) => [oid, parse(b)])), gitData, bytes, parseTree)
+}
+
+export function missing(oids: ReadonlyArray<string>): FsError {
+  const n = oids.length
+  return new FsError({
+    code: "objects_missing",
+    message: `${n} object${n === 1 ? " has" : "s have"} not been uploaded.`,
+    details: { missing: oids.slice(0, 100), total: n }
+  })
+}
+
+/** Verify and store a pack. Safe to repeat: rows, charge and pack name depend only on the bytes. */
+export function storePack(place: Place, upload: Uint8Array, limits: FsLimits): { pack: string; objects: number }!FsFailure!FsStores {
+  let bytes = upload
+  let scan = try(scanPack, gitData, bytes, limits)
+  if (scan.deltas.length > 0) {
+    const external = externalBases(scan)
+    const rows = loadRows(place, external)
+    const bases = readObjects(place, [...rows].map(([oid, row]) => ({ oid, row })))
+    const raw = sync((map, r) => new Map([...map].map(([oid, b]) => [oid, { kind: r.get(oid)!.kind, bytes: b } as RawObject])), bases, rows)
+    const whole = try(resolveDeltas, gitData, scan, raw, limits)
+    bytes = sync(writePack, whole)
+    scan = try(scanPack, gitData, bytes, limits)
+  }
+  return storeScanned(place, bytes, scan.objects)
+}
+
+function storeScanned(place: Place, bytes: Uint8Array, scanned: ReadonlyArray<PackedObject>): { pack: string; objects: number }!FsFailure!FsStores {
+  const objects = sync((list) => [...new Map(list.map((o) => [o.oid, o])).values()], scanned)
+  // A malformed tree or commit is refused here, before anything is stored.
+  try((list, tree, commit) => {
+    for (const o of list) {
+      if (o.kind === "tree") tree(o.bytes!)
+      if (o.kind === "commit") commit(o.bytes!)
+    }
+  }, gitData, objects, parseTree, parseCommit)
+  let pack: string | undefined
+  for (let attempt = 0; attempt < TRANSACTION_ATTEMPTS; attempt++) {
+    const now = Clock.currentTimeMillis()
+    const keys = objects.map((o) => objectKey(place.account, o.oid))
+    const before: Array<string | undefined> = []
+    for (let at = 0; at < keys.length; at += BATCH) before.push(...MetadataStore.getMany(NS_OBJECT, keys.slice(at, at + BATCH)))
+    const plan = sync((list, raws, name, at, grace, inline) => {
+      const fresh: Array<number> = []
+      const touched: Array<{ index: number; row: ObjectRow }> = []
+      let collision: string | undefined
+      raws.forEach((raw, i) => {
+        const object = list[i]!
+        if (raw === undefined) return void fresh.push(i)
+        const row = JSON.parse(raw) as ObjectRow
+        if (row.kind !== object.kind || row.size !== object.size || row.sha256 !== object.sha256) collision = object.oid
+        const joins = !row.in.includes(name)
+        if (joins || at - row.at > grace / 2) touched.push({ index: i, row: { ...row, at, in: joins ? [...row.in, name] : row.in } })
+      })
+      const rowFor = (i: number, id: string): ObjectRow => {
+        const o = list[i]!
+        return {
+          kind: o.kind,
+          size: o.size,
+          ...(o.sha256 !== undefined ? { sha256: o.sha256 } : {}),
+          pack: id,
+          offset: o.offset,
+          length: o.length,
+          in: [name],
+          at,
+          ...(o.bytes !== undefined && o.size <= inline ? { data: Buffer.from(o.bytes).toString("base64") } : {})
+        }
+      }
+      return { fresh, touched, collision, rowFor }
+    }, objects, before, place.name, now, UNSAVED_GRACE_MS, INLINE_BYTES)
+    if (plan.collision !== undefined) {
+      throw new FsError({ code: "object_collision", message: `Two different files share the Git ID ${plan.collision}. Nothing was stored.`, details: { oid: plan.collision } })
+    }
+    if (plan.fresh.length === 0 && plan.touched.length === 0) return { pack: pack ?? hashOf(bytes), objects: objects.length }
+
+    const id = hashOf(bytes)
+    let packRaw = MetadataStore.get(NS_PACK, objectKey(place.account, id))
+    if (plan.fresh.length > 0 && pack === undefined) {
+      // The pending row comes first, so a crash after the write leaves a pack collection can find.
+      const held = packRaw === undefined ? undefined : sync((r) => JSON.parse(r) as PackRow, packRaw)
+      if (held?.state === "removing") throw new FsError({ code: "busy", message: "This data is being cleaned up. Try again." })
+      if (held?.state !== "stored") {
+        packRaw = sync((n, at) => JSON.stringify({ state: "pending", bytes: n, live: 0, at } satisfies PackRow), bytes.byteLength, now)
+        MetadataStore.put(NS_PACK, objectKey(place.account, id), packRaw)
+      }
+      PackStore.put(place.account, bytes)
+      pack = id
+    }
+    const usageRaw = MetadataStore.get(NS_USAGE, place.account)
+    const transaction = sync((p, list, ks, raws, usage, pRaw, account, packId, size, at, ns, add, none, keyFor) => {
+      let next: UsageRow = usage === undefined ? none : JSON.parse(usage)
+      const checks = [...p.fresh, ...p.touched.map((t) => t.index)].map((i) => ({ namespace: ns.object, key: ks[i]!, expectedJson: raws[i] }))
+      const writes = p.touched.map((t) => ({ namespace: ns.object, key: ks[t.index]!, valueJson: JSON.stringify(t.row) }))
+      if (p.fresh.length === 0) return { checks, writes }
+      for (const i of p.fresh) {
+        next = add(next, list[i]!, 1)
+        writes.push({ namespace: ns.object, key: ks[i]!, valueJson: JSON.stringify(p.rowFor(i, packId)) })
+      }
+      const held = pRaw === undefined ? undefined : (JSON.parse(pRaw) as PackRow)
+      const packRow: PackRow = { state: "stored", bytes: size, live: (held?.live ?? 0) + p.fresh.length, at }
+      checks.push({ namespace: ns.usage, key: account, expectedJson: usage }, { namespace: ns.pack, key: keyFor(account, packId), expectedJson: pRaw })
+      writes.push({ namespace: ns.usage, key: account, valueJson: JSON.stringify(next) }, { namespace: ns.pack, key: keyFor(account, packId), valueJson: JSON.stringify(packRow) })
+      return { checks, writes }
+    }, plan, objects, keys, before, usageRaw, packRaw, place.account, id, bytes.byteLength, now, { object: NS_OBJECT, usage: NS_USAGE, pack: NS_PACK }, addUsage, NO_USAGE, objectKey)
+    if (MetadataStore.atomic(transaction)) return { pack: id, objects: objects.length }
+    yieldNow()
+  }
+  throw new FsError({ code: "busy", message: "Too many uploads at once. Try again." })
+}
+
+function hashOf(bytes: Uint8Array): string {
+  return sha256Hex(bytes)
+}
+
+export function storeObjects(place: Place, objects: ReadonlyArray<RawObject>, limits: FsLimits): void!FsFailure!FsStores {
+  for (let at = 0; at < objects.length; at += limits.packObjects) {
+    storePack(place, sync(writePack, objects.slice(at, at + limits.packObjects)), limits)
+  }
+}
+
+export function loadCommits(project: string, oids: ReadonlyArray<string>): Map<string, CommitRow>!HubStorageError!MetadataStore {
+  const raws = MetadataStore.getMany(NS_COMMIT, oids.map((oid) => commitKey(project, oid)))
+  return sync((ids, values) => {
+    const map = new Map<string, CommitRow>()
+    values.forEach((raw, i) => { if (raw !== undefined) map.set(ids[i]!, JSON.parse(raw)) })
+    return map
+  }, oids, raws)
+}
+
+/**
+ * Prove that everything `head` reaches is stored, and return the rows that record it.
+ *
+ * A commit row is that proof, so the walk stops at commits that have one, and a
+ * new commit's tree is compared with its first parent's: the cost follows what
+ * changed. Nothing is written here.
+ */
+export function verifyHead(
+  place: Place,
+  head: string,
+  allowShallow: boolean,
+  limits: FsLimits
+): Map<string, CommitRow>!FsFailure!FsStores {
+  const known = sync(() => new Map<string, CommitRow>())
+  const parsed = sync(() => new Map<string, ParsedCommit>())
+  const absent = sync(() => new Set<string>())
+  let frontier: ReadonlyArray<string> = [head]
+  while (frontier.length > 0) {
+    const closed = loadCommits(place.project, frontier)
+    const open = frontier.filter((oid) => !closed.has(oid))
+    sync((k, c) => { for (const [oid, row] of c) k.set(oid, row) }, known, closed)
+    const rows = loadRows(place, open)
+    const gone = open.filter((oid) => !rows.has(oid))
+    if (gone.length > 0 && (!allowShallow || gone.includes(head))) throw missing(gone)
+    sync((set, ids) => { for (const oid of ids) set.add(oid) }, absent, gone)
+    const here = open.filter((oid) => rows.has(oid)).map((oid) => ({ oid, row: rows.get(oid)! }))
+    const wrong = here.find((c) => c.row.kind !== "commit")
+    if (wrong !== undefined) throw new FsError({ code: "invalid_object", message: `${wrong.oid} is a ${wrong.row.kind}, not a commit.`, details: { oid: wrong.oid } })
+    const bytes = readObjects(place, here)
+    frontier = try((found, all, k, gones, parse) => {
+      const next = new Set<string>()
+      for (const [oid, b] of found) all.set(oid, parse(b))
+      for (const oid of found.keys()) for (const p of all.get(oid)!.parents) if (!all.has(p) && !k.has(p) && !gones.has(p)) next.add(p)
+      return [...next]
+    }, gitData, bytes, parsed, known, absent, parseCommit)
+    if (parsed.size > limits.pushCommits) {
+      throw new FsError({ code: "push_too_large", message: `A push can add at most ${limits.pushCommits} commits. Push an earlier commit first.`, details: { limit: limits.pushCommits } })
+    }
+  }
+  const fresh = sync((all, k, gones) => {
+    const rows = new Map<string, CommitRow>()
+    const stack = [...all.keys()]
+    while (stack.length > 0) {
+      const oid = stack[stack.length - 1]!
+      if (rows.has(oid)) { stack.pop(); continue }
+      const commit = all.get(oid)!
+      const parents = commit.parents.filter((p) => !gones.has(p))
+      const waiting = parents.filter((p) => all.has(p) && !rows.has(p))
+      if (waiting.length > 0) { stack.push(...waiting); continue }
+      stack.pop()
+      rows.set(oid, {
+        tree: commit.tree,
+        parents,
+        generation: 1 + parents.reduce((most, p) => Math.max(most, (rows.get(p) ?? k.get(p))!.generation), 0),
+        shallow: parents.length < commit.parents.length
+      })
+    }
+    return rows
+  }, parsed, known, absent)
+  const pairs = sync((rows, k) => [...rows.values()].map((row) => {
+    const parent = row.parents[0]
+    return { tree: row.tree, old: parent === undefined ? undefined : (rows.get(parent) ?? k.get(parent))!.tree }
+  }), fresh, known)
+  verifyTrees(place, pairs, limits)
+  return fresh
+}
+
+function verifyTrees(place: Place, start: ReadonlyArray<{ tree: string; old: string | undefined }>, limits: FsLimits): void!FsFailure!FsStores {
+  const seen = sync(() => new Set<string>())
+  const lost = sync(() => new Set<string>())
+  let frontier = start
+  while (frontier.length > 0) {
+    const next: Array<{ tree: string; old: string | undefined }> = []
+    for (let at = 0; at < frontier.length; at += BATCH) {
+      const part = sync((list, done) => list.filter((p) => p.tree !== p.old && !done.has(p.tree) && done.add(p.tree)), frontier.slice(at, at + BATCH), seen)
+      const oids = sync((list) => [...new Set(list.flatMap((p) => (p.old === undefined ? [p.tree] : [p.tree, p.old])))], part)
+      const rows = loadRows(place, oids)
+      const present = oids.filter((oid) => rows.get(oid)?.kind === "tree").map((oid) => ({ oid, row: rows.get(oid)! }))
+      const bytes = readObjects(place, present)
+      const files = try((list, found, r, all, gone, more, parse, pair, dir, submodule) => {
+        const blobs = new Set<string>()
+        for (const { tree, old } of list) {
+          const mine = found.get(tree)
+          if (mine === undefined) {
+            if (r.has(tree)) throw new Error("not a tree")
+            gone.add(tree)
+            continue
+          }
+          const theirs = old === undefined ? undefined : found.get(old)
+          for (const { from, to } of pair(theirs === undefined ? [] : parse(theirs), parse(mine))) {
+            if (to === undefined || from?.oid === to.oid || submodule(to.mode)) continue
+            if (dir(to.mode)) more.push({ tree: to.oid, old: from?.oid })
+            else if (!all.has(to.oid)) {
+              all.add(to.oid)
+              blobs.add(to.oid)
+            }
+          }
+        }
+        return [...blobs]
+      }, gitData, part, bytes, rows, seen, lost, next, parseTree, pairTrees, isTreeMode, isSubmoduleMode)
+      const blobRows = loadRows(place, files)
+      try((ids, r, gone) => {
+        for (const oid of ids) {
+          const row = r.get(oid)
+          if (row === undefined) gone.add(oid)
+          else if (row.kind !== "blob") throw new Error("not a blob")
+        }
+      }, gitData, files, blobRows, lost)
+      if (seen.size > limits.pushObjects) {
+        throw new FsError({ code: "push_too_large", message: `A push can add at most ${limits.pushObjects} objects. Push an earlier commit first.`, details: { limit: limits.pushObjects } })
+      }
+    }
+    frontier = next
+  }
+  if (lost.size > 0) throw missing(sync((s) => [...s], lost))
+}
+
+/** Is `ancestor` reachable from `head`? Generations bound the walk. `extra` holds rows not yet written. */
+export function isAncestor(project: string, ancestor: string, head: string, extra: ReadonlyMap<string, CommitRow>): boolean!FsFailure!MetadataStore {
+  if (ancestor === head) return true
+  const target = extra.get(ancestor) ?? loadCommits(project, [ancestor]).get(ancestor)
+  if (target === undefined) return false
+  const seen = sync(() => new Set<string>())
+  let frontier: ReadonlyArray<string> = [head]
+  while (frontier.length > 0) {
+    const stored = loadCommits(project, frontier.filter((oid) => !extra.has(oid)))
+    const step = sync((ids, more, rows, done, want, floor) => {
+      const next = new Set<string>()
+      for (const oid of ids) {
+        const row = more.get(oid) ?? rows.get(oid)
+        if (row === undefined || row.generation <= floor) continue
+        for (const parent of row.parents) {
+          if (parent === want) return { found: true, next: [] }
+          if (!done.has(parent)) { done.add(parent); next.add(parent) }
+        }
+      }
+      return { found: false, next: [...next] }
+    }, frontier, extra, stored, seen, ancestor, target.generation)
+    if (step.found) return true
+    frontier = step.next
+  }
+  return false
+}
+
+/** Best common ancestors, as `git merge-base --all`. More than one means a criss-cross history. */
+export function mergeBases(project: string, a: string, b: string, extra: ReadonlyMap<string, CommitRow>): ReadonlyArray<string>!FsFailure!MetadataStore {
+  if (a === b) return [a]
+  const flags = sync(() => new Map<string, number>())
+  const rows = sync((more) => new Map(more), extra)
+  const queue = sync(() => new CommitQueue())
+  const bases: Array<string> = []
+  function add(oid: string, flag: number): void!FsFailure!MetadataStore {
+    let row = rows.get(oid)
+    if (row === undefined) {
+      row = loadCommits(project, [oid]).get(oid)
+      if (row === undefined) throw new FsError({ code: "object_not_found", message: `Commit ${oid} is not in this project.`, details: { oid } })
+      sync((m, k, v) => { m.set(k, v) }, rows, oid, row)
+    }
+    sync((f, q, k, bits, generation) => {
+      const had = f.get(k) ?? 0
+      if ((had | bits) === had) return
+      f.set(k, had | bits)
+      q.push(k, generation)
+    }, flags, queue, oid, flag, row.generation)
+  }
+  add(a, 1)
+  add(b, 2)
+  while (queue.size > 0) {
+    const oid = sync((q) => q.pop()!, queue)
+    const flag = flags.get(oid)!
+    // 1 and 2 mark the sides; 4 marks what an already chosen base reaches.
+    if (flag === 3 && !bases.includes(oid)) bases.push(oid)
+    const pass = (flag & 3) === 3 ? 7 : flag
+    for (const parent of rows.get(oid)!.parents) add(parent, pass)
+    if (sync((q, f) => q.every((k) => ((f.get(k) ?? 0) & 4) !== 0), queue, flags)) break
+  }
+  return bases.filter((oid) => (flags.get(oid)! & 4) === 0)
+}
+
+export interface Conflict {
+  path: string
+  reason: ConflictReason
+  base: TreeItem | undefined
+  ours: TreeItem | undefined
+  theirs: TreeItem | undefined
+}
+
+/** Three-way merge of whole files. Returns the new root, or every conflicting path. New trees collect in `made`. */
+export function mergeTrees(
+  place: Place,
+  base: string | undefined,
+  ours: string | undefined,
+  theirs: string | undefined,
+  prefix: string,
+  made: Array<RawObject>,
+  conflicts: Array<Conflict>
+): string | undefined!FsFailure!FsStores {
+  const present = sync((ids) => [...new Set(ids.filter((id) => id !== undefined))], [base, ours, theirs])
+  const trees = loadTrees(place, present)
+  const names = sync((map, ids) => {
+    const sides = ids.map((id) => new Map((id === undefined ? [] : map.get(id)!).map((item) => [item.name, item])))
+    const all = new Set(sides.flatMap((side) => [...side.keys()]))
+    return [...all].map((name) => ({ name, base: sides[0]!.get(name), ours: sides[1]!.get(name), theirs: sides[2]!.get(name) }))
+  }, trees, [base, ours, theirs])
+  const merged: Array<TreeItem> = []
+  for (const at of names) {
+    const step = mergeStep(at.base, at.ours, at.theirs)
+    const path = `${prefix}${at.name}`
+    if (step.step === "take") {
+      if (step.item !== undefined) merged.push(step.item)
+    } else if (step.step === "conflict") {
+      conflicts.push({ path, reason: step.reason, base: at.base, ours: at.ours, theirs: at.theirs })
+    } else {
+      const child = mergeTrees(place, at.base?.oid, at.ours?.oid, at.theirs?.oid, `${path}/`, made, conflicts)
+      if (child !== undefined) merged.push({ name: at.name, mode: 0o040000, oid: child })
+    }
+  }
+  if (conflicts.length > 0 || (merged.length === 0 && prefix !== "")) return undefined
+  const bytes = sync(encodeTree, merged)
+  const oid = sync((hash, b) => hash("tree", b), hashObject, bytes)
+  if (!present.includes(oid)) made.push({ kind: "tree", bytes })
+  return oid
+}
