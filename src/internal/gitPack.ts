@@ -40,11 +40,11 @@ interface DeltaEntry {
   readonly baseOid?: string
 }
 
+/** File contents are not kept: a pack is much larger inflated than a Worker's memory. */
 export interface ScannedPack {
-  readonly objects: ReadonlyArray<PackedObject>
+  readonly pack: Uint8Array
+  readonly objects: ReadonlyArray<PackedObject & { readonly start: number }>
   readonly deltas: ReadonlyArray<DeltaEntry>
-  /** Present only while the pack is small enough to resolve deltas in memory. */
-  readonly whole: ReadonlyMap<number, RawObject> | undefined
 }
 
 const TYPE_OF: Readonly<Record<GitKind, number>> = { commit: 1, tree: 2, blob: 3, tag: 4 }
@@ -83,10 +83,9 @@ export function scanPack(pack: Uint8Array, limits: PackLimits): ScannedPack {
   const trailer = nodeCrypto.createHash("sha1").update(pack.subarray(0, end)).digest("hex")
   if (trailer !== hexOf(pack.subarray(end))) throw invalid("pack checksum does not match")
 
-  const objects: Array<PackedObject> = []
+  const objects: Array<PackedObject & { start: number }> = []
   const deltas: Array<DeltaEntry> = []
-  let whole: Map<number, RawObject> | undefined = new Map()
-  let held = 0
+  let inflated = 0
   let at = HEADER
   for (let i = 0; i < count; i++) {
     const start = at
@@ -127,8 +126,7 @@ export function scanPack(pack: Uint8Array, limits: PackLimits): ScannedPack {
       throw invalid(`object type ${type} is unknown`)
     }
     const { data, consumed } = inflateExact(pack.subarray(at, end), size)
-    held += size
-    if (held > limits.deltaPackInflatedBytes) whole = undefined
+    inflated += size
     if (type === 6 || type === 7) {
       deltas.push({ at: start, delta: data, ...(baseAt !== undefined ? { baseAt } : {}), ...(baseOid !== undefined ? { baseOid } : {}) })
     } else {
@@ -138,12 +136,12 @@ export function scanPack(pack: Uint8Array, limits: PackLimits): ScannedPack {
         kind,
         size,
         ...(kind === "blob" ? { sha256: sha256Hex(data) } : { bytes: data }),
+        start,
         offset: at,
         length: consumed
       })
-      whole?.set(start, { kind, bytes: data })
     }
-    if (deltas.length > 0 && whole === undefined) {
+    if (deltas.length > 0 && inflated > limits.deltaPackInflatedBytes) {
       throw new GitDataError("pack_too_large", `A pack with deltas can inflate to at most ${limits.deltaPackInflatedBytes} bytes. Send smaller packs, or packs without deltas.`, {
         limit: limits.deltaPackInflatedBytes
       })
@@ -151,7 +149,7 @@ export function scanPack(pack: Uint8Array, limits: PackLimits): ScannedPack {
     at += consumed
   }
   if (at !== end) throw invalid("pack has bytes after its last object")
-  return { objects, deltas, whole }
+  return { pack, objects, deltas }
 }
 
 export function applyDelta(base: Uint8Array, delta: Uint8Array, limit: number): Uint8Array {
@@ -202,11 +200,16 @@ export function externalBases(scan: ScannedPack): ReadonlyArray<string> {
 
 /** Resolve every delta. `external` may lack IDs that turn out to be deltas inside this pack. */
 export function resolveDeltas(scan: ScannedPack, external: ReadonlyMap<string, RawObject>, limits: PackLimits): ReadonlyArray<RawObject> {
-  const byAt = new Map(scan.whole ?? [])
+  const byAt = new Map<number, RawObject>()
   const byOid = new Map(external)
-  for (const object of byAt.values()) byOid.set(hashObject(object.kind, object.bytes), object)
   let total = 0
-  for (const object of byAt.values()) total += object.bytes.byteLength
+  for (const entry of scan.objects) {
+    const bytes = entry.bytes ?? inflateExact(scan.pack.subarray(entry.offset, entry.offset + entry.length), entry.size).data
+    const object = { kind: entry.kind, bytes }
+    byAt.set(entry.start, object)
+    byOid.set(entry.oid, object)
+    total += entry.size
+  }
   let waiting = [...scan.deltas]
   while (waiting.length > 0) {
     const blocked: Array<DeltaEntry> = []
@@ -265,13 +268,17 @@ export function writePack(objects: ReadonlyArray<RawObject>): Uint8Array {
   return Buffer.concat([...parts, hash.digest()])
 }
 
-/** A pack of some of another's whole entries, copied without inflating. */
+/** A pack of some of another's whole entries, copied without inflating. All of them is the source itself. */
 export function copyEntries(
   source: Uint8Array,
   objects: ReadonlyArray<Pick<PackedObject, "oid" | "kind" | "size" | "offset" | "length">>
 ): { readonly pack: Uint8Array; readonly at: ReadonlyMap<string, { readonly offset: number; readonly length: number }> } {
-  const parts: Array<Uint8Array> = [packHeader(objects.length)]
   const at = new Map<string, { offset: number; length: number }>()
+  if (objects.length === Buffer.from(source.buffer, source.byteOffset).readUInt32BE(8)) {
+    for (const object of objects) at.set(object.oid, { offset: object.offset, length: object.length })
+    return { pack: source, at }
+  }
+  const parts: Array<Uint8Array> = [packHeader(objects.length)]
   let offset = HEADER
   for (const object of objects) {
     const header = entryHeader(object.kind, object.size)

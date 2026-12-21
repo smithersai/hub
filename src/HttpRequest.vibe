@@ -9,54 +9,53 @@ export interface HubHttpOptions {
 }
 
 export const DEFAULT_MAX_HTTP_BODY_BYTES = 128 * 1024 * 1024
+const MAX_DISCARDED_BYTES = 100 * 1024 * 1024
 
 export function readBoundedBodyBytes(request: Request, maxBytes: number, operation: string): Uint8Array!HubStorageError {
   return try(
-    async (req, max) => {
-      const cl = req.headers.get("content-length")
-      if (cl !== null) {
-        const parsed = Number.parseInt(cl, 10)
-        if (Number.isFinite(parsed) && parsed > max) {
-          throw new Error(`PAYLOAD_TOO_LARGE:${parsed}:${max}`)
-        }
-      }
+    async (req, max, discard) => {
       if (!req.body) {
         const buf = new Uint8Array(await req.arrayBuffer())
-        if (buf.byteLength > max) {
-          throw new Error(`PAYLOAD_TOO_LARGE:${buf.byteLength}:${max}`)
-        }
+        if (buf.byteLength > max) throw new Error(`PAYLOAD_TOO_LARGE:${buf.byteLength}:${max}`)
         return buf
       }
-      const reader = req.body.getReader()
-      const chunks: Array<Uint8Array> = []
+      const declared = Number.parseInt(req.headers.get("content-length") ?? "", 10)
+      // One buffer of the declared size: joining chunks would hold a large body twice.
+      let out = new Uint8Array(declared >= 0 && declared <= max ? declared : 0)
       let total = 0
+      const reader = req.body.getReader()
       try {
         for (;;) {
           const { done, value } = await reader.read()
           if (done) break
-          if (value) {
+          if (total + value.byteLength > max || declared > max) {
+            // Read on without keeping it: a client still sending would lose the refusal.
+            out = new Uint8Array(0)
             total += value.byteLength
-            if (total > max) {
+            if (total > max + discard) {
               await reader.cancel()
-              throw new Error(`PAYLOAD_TOO_LARGE:${total}:${max}`)
+              break
             }
-            chunks.push(value)
+            continue
           }
+          if (total + value.byteLength > out.byteLength) {
+            const grown = new Uint8Array(Math.min(max, Math.max(out.byteLength * 2, total + value.byteLength, 65_536)))
+            grown.set(out.subarray(0, total))
+            out = grown
+          }
+          out.set(value, total)
+          total += value.byteLength
         }
       } finally {
         reader.releaseLock()
       }
-      const out = new Uint8Array(total)
-      let off = 0
-      for (const chunk of chunks) {
-        out.set(chunk, off)
-        off += chunk.byteLength
-      }
-      return out
+      if (total > max || declared > max) throw new Error(`PAYLOAD_TOO_LARGE:${Math.max(total, declared || 0)}:${max}`)
+      return out.byteLength === total ? out : out.slice(0, total)
     },
     (cause) => new HubStorageError({ operation, message: String(cause), cause }),
     request,
-    maxBytes
+    maxBytes,
+    MAX_DISCARDED_BYTES
   )
 }
 

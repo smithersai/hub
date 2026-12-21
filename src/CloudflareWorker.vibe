@@ -4,7 +4,7 @@
  * Deployed via Alchemy (zero Wrangler config): R2 bucket, SQL metadata executor,
  * and signing secret are injected as Effect layers at the Worker boundary.
  */
-import { HubFsLive } from "./Fs.vibe"
+import { type FsLimits, HubFsLive } from "./Fs.vibe"
 import { handleHubRequest } from "./Http.vibe"
 import { HubLive } from "./Hub.vibe"
 import { MetadataStoreSql, type SqlExecutor } from "./MetadataStore.vibe"
@@ -17,6 +17,16 @@ export interface CloudflareHubEnv {
   HUB_AUTH_SECRET: string
   /** Turns on `/v1/fs` and `/v1/git`. Needs a `METADATA_SQL` from `makeDurableSqlExecutor`. */
   PACK_BUCKET?: PackBucketBinding
+  FS_LIMITS?: Partial<FsLimits>
+}
+
+/** Half of Node's sizes: a Worker has 128 MB for the request, its inflated files and the reply. */
+export const WORKER_FS_LIMITS: Partial<FsLimits> = {
+  packBytes: 16 * 1024 * 1024,
+  objectBytes: 16 * 1024 * 1024,
+  packObjects: 10_000,
+  deltaPackInflatedBytes: 24 * 1024 * 1024,
+  batchBytes: 8 * 1024 * 1024
 }
 
 export function handleCloudflareHubRequest(env: CloudflareHubEnv, request: Request): Response!! {
@@ -27,7 +37,7 @@ export function handleCloudflareHubRequest(env: CloudflareHubEnv, request: Reque
     if (env.PACK_BUCKET === undefined) {
       provide hub { handleHubRequest(request, auth) }
     } else {
-      const fs = HubFsLive().pipe(Layer.provide(Layer.mergeAll(PackStoreR2(env.PACK_BUCKET), metadata)))
+      const fs = HubFsLive(env.FS_LIMITS ?? WORKER_FS_LIMITS).pipe(Layer.provide(Layer.mergeAll(PackStoreR2(env.PACK_BUCKET), metadata)))
       provide Layer.mergeAll(hub, fs) { handleHubRequest(request, auth) }
     }
   }
