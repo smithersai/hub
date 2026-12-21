@@ -125,3 +125,23 @@ export function diskHasBlob(rootDir: string, sha256: string): boolean {
     return false
   }
 }
+
+export function diskReadRange(rootDir: string, sha256: string, offset: number, length: number): Uint8Array {
+  const fd = nodeFs.openSync(blobPath(rootDir, sha256), nodeFs.constants.O_RDONLY | (nodeFs.constants.O_NOFOLLOW ?? 0))
+  try {
+    const out = new Uint8Array(length)
+    let at = 0
+    while (at < length) {
+      const n = nodeFs.readSync(fd, out, at, length - at, offset + at)
+      if (n === 0) throw new Error(`${sha256} is shorter than ${offset + length} bytes`)
+      at += n
+    }
+    return out
+  } finally {
+    nodeFs.closeSync(fd)
+  }
+}
+
+export function diskRemoveBlob(rootDir: string, sha256: string): void {
+  nodeFs.rmSync(blobPath(rootDir, sha256), { force: true })
+}

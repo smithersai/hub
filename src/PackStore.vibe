@@ -1,0 +1,128 @@
+/**
+ * Injected store of Git packs, kept per account.
+ *
+ * A pack is named by the SHA-256 of its bytes, so writing it again after a lost
+ * reply is the same write. Accounts never share a stored pack: removing one
+ * account's data cannot touch another's, and equal bytes reveal nothing.
+ * Readers verify each object they take out; a byte range has no hash of its own.
+ */
+import { HubStorageError } from "./Errors.vibe"
+import { sha256Hex } from "./GitFormat.ts"
+import { diskPutBlob, diskReadRange, diskRemoveBlob } from "./internal/disk.ts"
+
+export interface PackBucketBinding {
+  get(key: string, options: { range: { offset: number; length: number } }): Promise<{ arrayBuffer(): Promise<ArrayBuffer> } | null>
+  put(key: string, value: Uint8Array): Promise<unknown>
+  delete(key: string): Promise<unknown>
+}
+
+export service PackStore {
+  put(account: string, bytes: Uint8Array): string!HubStorageError
+  read(account: string, id: string, offset: number, length: number): Uint8Array!HubStorageError
+  remove(account: string, id: string): void!HubStorageError
+}
+
+export const PackStoreMemory = Layer.effect(PackStore) {
+  const packs = sync(() => new Map<string, Uint8Array>())
+  return {
+    put(account, bytes) {
+      return sync((m, a, b, hash) => {
+        const id = hash(b)
+        m.set(`${a}/${id}`, new Uint8Array(b))
+        return id
+      }, packs, account, bytes, sha256Hex)
+    },
+    read(account, id, offset, length) {
+      const bytes = sync((m, a, i, o, l) => m.get(`${a}/${i}`)?.slice(o, o + l), packs, account, id, offset, length)
+      if (bytes === undefined || bytes.byteLength !== length) {
+        throw new HubStorageError({ operation: "packs.memory.read", message: `pack ${id} is missing or short` })
+      }
+      return bytes
+    },
+    remove(account, id) {
+      sync((m, a, i) => { m.delete(`${a}/${i}`) }, packs, account, id)
+    }
+  }
+}
+
+/** `directory/<account>/<ab>/<cd>/<sha256>`, written with fsync and an atomic rename. */
+export function PackStoreDisk(directory: string): Layer.Layer<PackStore> {
+  return Layer.succeed(PackStore, {
+    put(account, bytes) {
+      return try(
+        (d, a, b) => diskPutBlob(`${d}/${a}`, b),
+        (cause) => new HubStorageError({ operation: "packs.disk.put", message: String(cause), cause }),
+        directory,
+        account,
+        bytes
+      )
+    },
+    read(account, id, offset, length) {
+      return try(
+        (d, a, i, o, l) => diskReadRange(`${d}/${a}`, i, o, l),
+        (cause) => new HubStorageError({ operation: "packs.disk.read", message: String(cause), cause }),
+        directory,
+        account,
+        id,
+        offset,
+        length
+      )
+    },
+    remove(account, id) {
+      try(
+        (d, a, i) => diskRemoveBlob(`${d}/${a}`, i),
+        (cause) => new HubStorageError({ operation: "packs.disk.remove", message: String(cause), cause }),
+        directory,
+        account,
+        id
+      )
+    }
+  })
+}
+
+export function PackStoreR2(bucket: PackBucketBinding, prefix = "packs/"): Layer.Layer<PackStore> {
+  return Layer.succeed(PackStore, {
+    put(account, bytes) {
+      return try(
+        async (b, p, a, data, hash) => {
+          const id = hash(data)
+          await b.put(`${p}${a}/${id}`, data)
+          return id
+        },
+        (cause) => new HubStorageError({ operation: "packs.r2.put", message: String(cause), cause }),
+        bucket,
+        prefix,
+        account,
+        bytes,
+        sha256Hex
+      )
+    },
+    read(account, id, offset, length) {
+      return try(
+        async (b, p, a, i, o, l) => {
+          const object = await b.get(`${p}${a}/${i}`, { range: { offset: o, length: l } })
+          const bytes = object === null ? undefined : new Uint8Array(await object.arrayBuffer())
+          if (bytes?.byteLength !== l) throw new Error(`pack ${i} is missing or short`)
+          return bytes
+        },
+        (cause) => new HubStorageError({ operation: "packs.r2.read", message: String(cause), cause }),
+        bucket,
+        prefix,
+        account,
+        id,
+        offset,
+        length
+      )
+    },
+    remove(account, id) {
+      try(
+        async (b, p, a, i) => { await b.delete(`${p}${a}/${i}`) },
+        (cause) => new HubStorageError({ operation: "packs.r2.remove", message: String(cause), cause }),
+        bucket,
+        prefix,
+        account,
+        id
+      )
+    }
+  })
+}
