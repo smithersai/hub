@@ -10,7 +10,8 @@ All storage and transport boundaries are modeled as Effect v4 services compiled 
 +------------------------------------------------------------------------+
 |  Transport Adapters                                                    |
 |  - Node HTTP Daemon (`bin/hub-server.mjs` -> `startNodeHubServer`)     |
-|  - Cloudflare Worker (`handleCloudflareHubRequest` -> R2 + SQL)        |
+|  - Cloudflare Worker (`routeHubRequest` -> one object per account)     |
+|  - Cloudflare, snapshots only (`handleCloudflareHubRequest`)           |
 |  - Peer Client (`makeHubHttpPeer` -> hub-to-hub sync)                  |
 +-----------------------------------+------------------------------------+
                                     |
@@ -21,6 +22,7 @@ All storage and transport boundaries are modeled as Effect v4 services compiled 
 |  - Bounded streaming body reader (`maxBodyBytes`, default 128 MiB)     |
 |  - Path segment sanitization (no decoded `/` or NUL)                   |
 |  - `BCH1` binary batch blob responses (max 128 blobs / 32 MiB)         |
+|  - `/v1/fs` and `/v1/git` go to `HubFs` (section 7), not to `Hub`      |
 +-----------------------------------+------------------------------------+
                                     |
                                     v
@@ -113,27 +115,50 @@ Crucially, `publishCommitAtomic` verifies provenance and authoritative blob byte
 
 ## 7. Branches as folders (`HubFs`)
 
-`HubFs` stores Git repositories for the Smithers FS daemon. [`fs-protocol.md`](fs-protocol.md) is its contract. It shares accounts, roles and tokens with `Hub`, and no storage: a project is either `git` or the older `snapshot` format.
+`HubFs` stores Git repositories for the Smithers FS daemon. [`fs-protocol.md`](fs-protocol.md) is its contract. It shares tokens, role names and project rows with `Hub`, and no contents: a project is either `git` or the older `snapshot` format.
 
 ```text
+fs_account <account>            owner
 fs_state   <project>            revision, branch count, collection epoch
-fs_branch  <project>:<name>     head, tree, base
-fs_trash   <project>:<id>       a deleted or force-replaced head, for 30 days
+fs_branch  <project>:<name>     head, tree, base, owner
+fs_trash   <project>:<id>       a deleted or force-replaced head, for 30 days, or being purged
 fs_commit  <project>:<oid>      proof that everything the commit reaches is stored
-fs_object  <account>/<oid>      one row per object: size, pack range, projects holding it
+fs_object  <account>/<oid>      one row per object: size, CRC, pack range or parts, projects holding it
 fs_pack    <account>/<id>       pending | stored | removing, live object count
 fs_usage   <account>            what to charge
-PackStore  <account>/<id>       Git packs of whole zlib entries
+PackStore  <account>/<id>       Git packs of whole zlib entries, and parts of large files
+
+fs_member  <actor>|<project>    \
+fs_owner   <account>             > the catalog: who may list what. It grants nothing
+fs_project <project>            /
 ```
 
-- **Upload** verifies every object in a pack, resolves deltas, stores the new ones as one pack, then inserts their rows and the charge in one transaction.
-- **Push** walks new commits, compares each tree with its first parent's, and commits against `fs_state`. If collection ran meanwhile (`epoch`), it walks again.
-- **Collection** marks from branches and trash, deletes commit rows first, then objects unreferenced for 24 hours, then empty packs. A pack keeps its dead bytes until its last object dies: there is no compaction.
-- **Small files are packed.** An import of 10,000 files is 2 R2 writes, not 10,001. Trees and commits up to 1 MiB also sit in their row, so listing a folder reads no R2 object.
+- **Upload** verifies every object in a pack, resolves deltas, stores the new ones as one pack, then inserts their rows and the charge in one transaction. The pack row is written first, as `pending`, so a crash leaves nothing that collection cannot find.
+- **Large files** arrive as pieces of one zlib stream, up to 100 MiB inflated. The Hub inflates and hashes the stream a chunk at a time, and only then writes the object row that names the parts. No request holds the whole file.
+- **Push** walks new commits and compares each tree with its first parent's. One transaction then moves the branch, writes the commit rows and checks `fs_state`. If a purge or collection ran since the walk (`epoch`), it walks again. A submodule entry in the old tree proves nothing about a file with the same ID.
+- **Collection** marks from branches and trash. It deletes the commit rows nothing marked reaches, then the objects nothing marked reaches that are over 24 hours old, then empty packs. Every transaction checks `fs_state` and raises `epoch`. If anything was saved in between, collection marks again and looks for stale commit rows again before it removes another object. A pack keeps its dead bytes until its last object dies: there is no compaction.
+- **Purge** marks the trash entry in one transaction, then sweeps at once, without the 24 hours, whatever only that entry reached. Collection finishes a purge that crashed.
+- **Schedule.** The Node server collects at start and every six hours. An account object on Cloudflare collects one project per alarm.
+- **Reads are checked.** A whole object is hashed. A range of a pack or a part is compared with the CRC taken when its bytes were hashed.
+- **Memory.** Uploads and batch reads share a budget (`bytesAtOnce`) and wait for room. What a pack may inflate to is bounded before anything is inflated.
+- **Small files are packed.** An import of 10,000 files is 2 R2 writes, not 10,001. Trees and commits up to 16 KiB also sit in their row, so listing most folders reads no R2 object.
+
+### On Cloudflare
+
+```text
+Worker  routeHubRequest       checks the token, picks an object, never forwards /internal/
+  |
+  +-- HUB_ACCOUNTS  <account>    makeAccountObject    the account's fs_ rows and roles; alarm
+  |        |  internal calls
+  |        v
+  +-- HUB_DIRECTORY "directory"  makeDirectoryObject  the catalog, and the snapshot Hub
+```
+
+One account's requests run in one Durable Object, so accounts cannot stall each other or fill one database. `GET /v1/fs/projects` goes to the directory object, which asks each account object to describe its own projects. The account object decides every access; a wrong catalog row can hide a project or list a name, and cannot open one.
 
 ## 8. Formal Specification (`formal/HubFormal/`)
 
-The state machines are mechanized in Lean 4 (`formal/lean-toolchain`: `leanprover/lean4:v4.35.0`) with **26 zero-`sorry`, zero-custom-axiom theorems** verified by `(cd formal && lake build)`:
+The state machines are mechanized in Lean 4 (`formal/lean-toolchain`: `leanprover/lean4:v4.35.0`) with **32 numbered zero-`sorry`, zero-custom-axiom theorems** (49 with helpers) verified by `(cd formal && lake build)`:
 
 | # | Theorem | Enforced Invariant |
 | --- | --- | --- |
@@ -154,7 +179,7 @@ The state machines are mechanized in Lean 4 (`formal/lean-toolchain`: `leanprove
 | 15 | `landStack_cas_prevents_concurrent_double_land` | Two serialized `landStack` calls on the same base commit cannot both succeed. |
 | 16 | `commitWithBlobs_commit_failure_returns_none` | Underlying commit failure yields `none` and grants zero destination blob scopes. |
 
-`Fs.lean` models one `HubFs` project. Its theorems hold after any interleaving of upload, verify, push, create, delete, restore, purge and collection:
+`Fs.lean` models one account and all its projects, with files, trees, commits, submodules, commit rows and shared objects. Its theorems hold after any interleaving, in any projects, of upload, verify, push, create, delete, restore, purge, expiry and collection:
 
 | # | Theorem | Enforced Invariant |
 | --- | --- | --- |
@@ -168,5 +193,11 @@ The state machines are mechanized in Lean 4 (`formal/lean-toolchain`: `leanprove
 | F8 | `restore_undoes_delete` | Restoring brings back the deleted head. |
 | F9 | `acknowledged_commit_stays_recoverable` | A saved commit is lost only by purge or expiry. |
 | F10 | `recoverable_commit_is_complete` | Recoverable means every byte is there. |
+| F11 | `check_is_complete` | What a push checks is enough to serve the head in full. |
+| F12 | `commit_rows_are_complete` | A commit row never outlives the objects it vouches for. |
+| F13 | `carrying_a_submodule_would_be_wrong` | Without the exception for submodules, F11 is false. |
+| F14 | `step_stays_in_its_project` | Nothing done in one project changes another. |
+| F15 | `swept_object_is_not_served` | A swept object is gone from the project, even if another project holds it. |
+| F16 | `purged_content_can_be_swept` | After a purge, nothing saved protects what only that entry kept. |
 
-The model assumes transactions are atomic. It leaves out packs, clocks, roles and objects shared between projects; `test/fsState.test.ts` covers those against the real code.
+The model assumes transactions are atomic. It leaves out clocks, packs and parts, shallow imports, roles, and whether the SQL keeps its promises. `test/fsState.test.ts`, `test/fsLargeFiles.test.ts` and `test/fsAccess.test.ts` cover those against the real code.

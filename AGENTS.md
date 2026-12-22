@@ -23,9 +23,14 @@ Engineering rules and verification commands for contributors and coding agents w
 5. **Literal prefix matching**: Never use SQL `LIKE` in `kvList` (avoids `%`/`_` wildcard injection and ASCII case-folding).
 6. **Lean 4 zero-`sorry` policy**: Every theorem in `formal/HubFormal/` must compile under `lake build` with **0 `sorry`**, **0 `admit`**, and **0 custom axioms**.
 
-7. **HubFs saves before it says so**: a branch or trash entry may name only a commit with a commit row, and a commit row is written only after everything the commit reaches was found. Branch, trash and commit rows change only in a transaction that checks and rewrites the project's state row.
+7. **HubFs saves before it says so**: a branch or trash entry may name only a commit with a commit row, and a commit row is written only after everything the commit reaches was found. Branch, trash and commit rows change only in a transaction that checks and rewrites the project's state row. Collection deletes a commit row before or with the first object it vouches for, and raises `epoch`.
 8. **Charge once**: `fs_usage` changes only in the transaction that inserts or deletes the object row it counts.
 9. **Pack names are never reused**, so removing an old pack cannot destroy a new one.
+10. **A purge ends access when it answers**, and collection finishes one that stopped halfway.
+11. **No stored byte leaves unchecked**: hash a whole object, or compare a range with the CRC taken when it was hashed.
+12. **Hidden and absent look alike**: every route answers a person without a role in a `git` project as if the project did not exist.
+13. **Nobody claims an account over HTTP** except the one with their own name.
+14. **Bound before allocating**: check a size a client declares before inflating or buffering, and take room from `bytesAtOnce` before reading a body.
 
 ## Required Verification Before Landing
 
@@ -35,7 +40,12 @@ pnpm run build            # Emit ESM + .d.ts to dist/esm/
 pnpm run test             # Full unit, security, durability, and fuzz suites
 pnpm run test:fuzz        # 600-step stateful + 1,200+ adversarial fuzz suites
 pnpm run bench -- --smoke # Fast latency/throughput smoke benchmark
-(cd formal && lake build) # Machine-check all 26 Lean 4 theorems (0 sorry)
+(cd formal && lake build) # Machine-check all 32 numbered Lean 4 theorems (0 sorry)
+python3 scripts/check-lean.py          # No sorry, admit or custom axiom
+node verify/ref-policy.mjs             # Compiled ref policy against Lean
+python3 verify/smt/run_smt_suite.py    # Z3 models, pinned to their source
+python3 -B verify/smt/test_drift.py    # The pins notice a change
+python3 scripts/check-safety-audit.py  # SAFETY.md digests. Read a module again before you replace its digest
 ```
 
 ## Key Paths
@@ -47,8 +57,11 @@ pnpm run bench -- --smoke # Fast latency/throughput smoke benchmark
 - `src/Manifest.ts` + `src/GitFormat.ts` + `src/Merge.ts` — `SFS1` binary tree codec, Git OIDs, 3-way merge
 - `src/Http.vibe` + `src/CloudflareWorker.vibe` — HTTP gateway, `BCH1` batch endpoint, Worker entrypoint
 - `formal/HubFormal/StateMachine.lean` — Machine-checked Lean 4 specification (16 theorems)
-- `formal/HubFormal/Fs.lean` — Model of `HubFs` storage, pushes and collection (10 theorems)
+- `formal/HubFormal/Fs.lean` — Model of `HubFs` storage, pushes, purges and collection (16 theorems)
 - `src/Fs.vibe` + `src/internal/fs*` + `src/internal/git*` — Branches as folders over real Git objects
+- `src/internal/gitName.ts` — Names no commit may hold; `src/internal/gitFile.ts` — Large files as a stream
+- `src/FsDirectory.vibe` — The catalog; `src/FsSchedule.vibe` — When collection runs
+- `src/CloudflareObjects.ts` — One Durable Object per account, the directory object and the router
 - `src/FsHttp.vibe` + `src/GitHttp.vibe` — `/v1/fs` protocol and Git smart HTTP
 - `src/PackStore.vibe` — Git packs per account (Memory, Disk, R2)
 - `docs/fs-protocol.md` — The daemon's contract. Change it only with the code, and version what an old daemon can't ignore

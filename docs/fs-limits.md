@@ -2,9 +2,9 @@
 
 Measured 2026-12-21 on an Apple-silicon Mac, Node 26.10.0, SQLite and disk with
 fsync. **Nothing here has been measured on Cloudflare Workers.** The code also runs in
-local `workerd` with a real SQLite Durable Object and Miniflare's R2
-(`test/fsWorkerd.test.ts`), which enforces neither the 128 MB memory limit nor
-CPU limits.
+local `workerd` with one real SQLite Durable Object per account, a directory object and
+Miniflare's R2 (`test/fsWorkerd.test.ts`), which enforces neither the 128 MB memory
+limit nor CPU limits.
 
 Raw results: [`bench/results/2026-12-21/`](../bench/results/2026-12-21/). Method:
 [`bench/fs.ts`](../bench/fs.ts). Each row is one run; latency rows give percentiles.
@@ -22,8 +22,8 @@ of about 8 MiB.
 | R2 bytes | 42.5 MB | 12.7 MB | 847 MB | 250 MB |
 | Rows written | 30,003 | 13,213 | 600,003 | 203,303 |
 | Operations | $0.0787 | $0.0133 | $1.57 | $0.204 |
-| Storage per month | $0.0015 | $0.0011 | $0.031 | $0.018 |
-| Time on this Mac | 3.2 s | 1.1 s | 91 s | 10 s |
+| Storage per month | $0.0015 | $0.0011 | $0.031 | $0.019 |
+| Time on this Mac | 3.2 s | 0.5 s | 91 s | 10 s |
 
 Each later commit that changes one file:
 
@@ -52,36 +52,51 @@ request and duration charges are left out. "Row" assumes a table without a rowid
 
 ## Limits
 
+"Node" and "Cloudflare" are defaults. A deployment sets others with `fsLimits` or `FS_LIMITS`,
+which change only the limits they name. `GET /v1/fs` tells the daemon the values in force.
+
+| Limit | Node | Cloudflare | Evidence | Just past it |
+| --- | ---: | ---: | --- | --- |
+| One file, sent in parts | 100 MiB | 100 MiB | `fsLargeFiles`, `fsWorkerd` | `413 object_too_large` |
+| One file inside a pack | 32 MiB | 16 MiB | `fsLimits`, `fsWorkerd` | `413 object_too_large` or `pack_too_large`. Send it in parts |
+| One upload | 32 MiB, 20,000 objects | 16 MiB, 10,000 | same | `413 pack_too_large` |
+| All objects of an upload, inflated | 256 MiB | 128 MiB | `fsCodec` | `413 pack_too_large`. Send smaller packs |
+| Trees and commits of an upload, or a pack with deltas, inflated | 48 MiB | 24 MiB | `fsCodec`, `fsLimits` | `413 pack_too_large` |
+| One folder's Git tree | 32 MiB, near 800,000 entries | 8 MiB, near 200,000 | bound tested at a small value; entries are arithmetic | `413 object_too_large` |
+| One commit or tag, message included | 1 MiB | 1 MiB | `fsState` | `413 object_too_large` |
+| One file name | 4,096 bytes | 4,096 bytes | `fsAccess` | `400 unsupported_path` |
+| Batch read | 512 files, 16 MiB | 512 files, 8 MiB | `fsLimits` | `413 batch_too_large` |
+| Uploads and batch reads held in memory at once | 512 MiB | 24 MiB for each account object | `fsServer` | They wait. One person gets a quarter, or one full pack if that is more |
+
+These are the same on both:
+
 | Limit | Value | Evidence | Just past it |
 | --- | --- | --- | --- |
 | Files in a project | 900,000 imported, listed and cloned | `after-900k-small.json` (120-byte files) | `413 push_too_large` above 1,000,000 new objects in one push |
 | Files and folders in one new commit | 1,000,000 | bound tested at a small value | `413 push_too_large`. Cannot be split |
-| Files in one folder | about 32 MiB of entries, near 800,000 | arithmetic, not run | `413 object_too_large` |
 | Project bytes | no limit set; 847 MB of files run | `after-200k.json` | |
-| One file | 32 MiB, less a few bytes of pack framing (Worker default 16 MiB) | `fsLimits`, `fsWorkerd` | `413 object_too_large` or `pack_too_large` |
-| One upload | 32 MiB, 20,000 objects (Worker 16 MiB, 10,000) | same | `413 pack_too_large` |
-| Upload with deltas | 48 MiB inflated (Worker 24 MiB) | `fsLimits` | `413 pack_too_large`. Send it without deltas |
 | New commits in one push | 5,000 | `fsLimits` | `413 push_too_large`. Push an earlier commit first |
-| Branches in a project | 100,000 created | `branches.json` | No limit set. `since` reads every branch row: 146 ms at 100,000 |
+| Branches in a project | 100,000 created | `branches.json` | No limit set. `since` reads every branch row: 140 ms at 100,000 |
 | Listing page | 10,000 entries, at most a few MB | `after-200k.json` | Clamped, with a cursor |
-| Batch read | 512 files, 16 MiB (Worker 8 MiB) | `fsLimits` | `413 batch_too_large` |
 
-A Durable Object holds at most 10 GB. An object uses about 340 bytes of row, so one
+A Durable Object holds at most 10 GB. An object uses about 350 bytes of row, so one
 account reaches that near 25 million objects. That is arithmetic, not a run.
 
 ## Speed
 
 | | Result |
 | --- | --- |
-| Create a branch | 0.14 ms median with 100,000 branches; the same 7 rows read and 2 written at 10, 200,000 and 900,000 files |
-| Commits per second, one branch | 63, fsync on. 3,521 with stores in memory |
-| Commits per second, 64 branches of one project | 94, fsync on. 3,791 in memory |
+| Create a branch | 0.15 ms median with 100,000 branches; the same 7 rows read and 2 written at 10,000, 200,000 and 900,000 files |
+| Commits per second, one branch | 61 to 78 in four runs, fsync on. 3,054 with stores in memory |
+| Commits per second, 64 branches of one project | 51 to 91 in four runs, fsync on. 3,382 in memory |
 | List the root folder | under 1 ms at 900,000 files |
-| Save an import of 200,000 files (`push`) | 1.1 s, 203,210 rows read |
-| Clone 200,000 files | 1.8 s, 33 R2 reads |
+| Save an import of 200,000 files (`push`) | 1.3 s, 206,413 rows read |
+| Clone 200,000 files | 1.7 s, 33 R2 reads |
+| Check the upload that inflates most, 256 MiB from a 1.2 MB pack | 0.44 s, in which Node answers nobody else |
 
-The commit rate on disk is this Mac's fsync rate. The in-memory rate is the Hub's own
-work. A Durable Object will land somewhere between, and that number is unknown.
+The commit rate on disk is this Mac's fsync rate, and other work was using the disk. The
+in-memory rate is the Hub's own work. A Durable Object will land somewhere between, and that
+number is unknown.
 
 ## Memory
 
@@ -89,10 +104,25 @@ work. A Durable Object will land somewhere between, and that number is unknown.
   `HubFs` has no manifest: a commit reads the folders it changed.
 - Importing, pushing and cloning 200,000 small files completed with a 96 MB
   JavaScript heap, the benchmark's own lists included (`heap-200k.txt`).
-- Local `workerd` grew from 87 MB to 244 MB resident while taking 8 MiB packs of 2,000
-  objects, and to 325 MB for 15 MiB packs of 9,000. Resident memory includes garbage that
-  V8 had no reason to collect, so this proves neither that 128 MB is enough nor that it is not.
-  **Measure this first in production**, and lower `FS_LIMITS` if uploads are reset.
+- The table shows heap and buffers of the one local `workerd` isolate that ran every object,
+  sampled during each request, garbage included. The Cloudflare defaults were in force.
+
+  | Work | Peak |
+  | --- | ---: |
+  | 8 uploads at once from 4 people, 8 MiB and 2,000 objects each | 55 MB |
+  | 8 uploads at once from 4 people, 15 MiB and 9,000 objects each | 81 MB |
+  | Store a 100 MiB file; three at once | 35 MB; 49 MB |
+  | Read a 100 MiB file; four at once | 79 MB; 106 MB |
+  | Clone four 100 MiB files; three clones at once | 74 MB; 91 MB |
+
+  Four large reads at once come within 22 MB of a Worker's 128 MB. Sampling can miss a short peak, so
+  this does not prove that 128 MB is enough. **Measure this first in
+  production**, and lower `FS_LIMITS` if requests are reset.
+- `bytesAtOnce` counts uploads, `storeFile` and batch reads. It does not count listings, clones
+  or reads of single files. Cloudflare can run several account objects in one isolate, and each has its own budget.
+- A client that sends slowly keeps its share of `bytesAtOnce` until it finishes or disconnects. Node's
+  HTTP server cuts off a request that takes over five minutes to arrive. The Hub adds no timeout of its own, so on
+  Cloudflare only the platform's limits apply.
 - A clone keeps about one small record per object in memory. 900,000 objects were run
   only with a large heap and are unlikely to fit a Worker.
 
@@ -102,7 +132,9 @@ work. A Durable Object will land somewhere between, and that number is unknown.
   so R2 can hold more than `uniqueBytes` shows.
 - Two uploads of the same new objects at the same moment can each write a pack. One is
   used and charged. The other is removed by collection after 24 hours.
-- `collect` runs only when something calls it. It reads every object row of the account.
+- Collection runs every six hours and reads every object row of the account for each project.
+  Its cost was not measured on a large account. A project too large for one alarm on
+  Cloudflare is not collected, and its account's other projects still are.
 
 ## Repeat
 
@@ -113,6 +145,8 @@ node --max-old-space-size=12000 bench/fs.ts after --files 200000    # about 2 mi
 node bench/fs.ts commits --files 640
 node bench/fs.ts commits --files 640 --stores memory
 node bench/fs.ts branches --files 100000
+node bench/fs.ts pack --kind inflated --stores memory
 node bench/fs.ts workerd --mib 8 --objects 2000
-pnpm exec vitest run test/fsLimits.test.ts test/fsWorkerd.test.ts
+node bench/fs.ts large                                              # 100 MiB files in workerd
+pnpm exec vitest run test/fsLimits.test.ts test/fsLargeFiles.test.ts test/fsWorkerd.test.ts
 ```

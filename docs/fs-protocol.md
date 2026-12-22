@@ -49,7 +49,7 @@ the same header; missing means 1.
 | --- | --- | --- |
 | Daemon newer than the Hub | `426`, code `protocol_unsupported`, `details: {min, max}` | Use a version in the range, or stop and say so |
 | Hub without this protocol | `GET /v1/fs` answers `401` or `404` **without** `x-sfs-protocol` | Say "this Hub does not support branches as folders". Do not guess other routes |
-| Old daemon, new Hub | The old routes (`/v1/repos`, `/v1/sandboxes`, `/v1/blobs`) behave as before for `snapshot` projects. Git projects are absent from `GET /v1/repos`, and every old route refuses them with `400 HubInvalidInputError`, field `format` | Nothing is corrupted. Update the daemon |
+| Old daemon, new Hub | The old routes (`/v1/repos`, `/v1/sandboxes`, `/v1/blobs`) behave as before for `snapshot` projects. Git projects are absent from `GET /v1/repos`. Every old route refuses them with `400 HubInvalidInputError`, field `format`, or with the `404` of an absent project if the caller has no role in them | Nothing is corrupted. Update the daemon |
 
 A change that an existing version 1 daemon cannot ignore gets a new number.
 New routes, optional request fields and response fields do not.
@@ -61,14 +61,31 @@ No authentication. No project data.
 ```json
 { "protocol": 1, "minProtocol": 1,
   "limits": { "packBytes": 33554432, "packObjects": 20000, "objectBytes": 33554432,
-    "deltaPackInflatedBytes": 50331648, "batchBlobs": 512, "batchBytes": 16777216,
+    "treeBytes": 33554432, "commitBytes": 1048576, "packInflatedBytes": 268435456,
+    "deltaPackInflatedBytes": 50331648, "fileBytes": 104857600, "partBytes": 8388608,
+    "fileParts": 64, "bytesAtOnce": 536870912, "batchBlobs": 512, "batchBytes": 16777216,
     "missingOids": 10000, "pageEntries": 10000, "pageRows": 1000,
     "pushCommits": 5000, "pushObjects": 1000000, "trashDays": 30 } }
 ```
 
-Read limits from here. Do not compile them in. These are the Node defaults. The
-Cloudflare adapter defaults to 16 MiB packs and objects, 10,000 objects per
-pack, 24 MiB inflated and 8 MiB batches.
+Read limits from here. Do not compile them in. These are the Node defaults. On
+Cloudflare the defaults that differ are:
+
+| Limit | Meaning | Node | Cloudflare |
+| --- | --- | ---: | ---: |
+| `packBytes` | one `POST …/packs` | 32 MiB | 16 MiB |
+| `packObjects` | objects in it | 20,000 | 10,000 |
+| `objectBytes` | one file inside a pack | 32 MiB | 16 MiB |
+| `treeBytes` | one folder's Git tree | 32 MiB | 8 MiB |
+| `packInflatedBytes` | all objects of a pack, inflated | 256 MiB | 128 MiB |
+| `deltaPackInflatedBytes` | what the Hub keeps inflated while it reads a pack: trees, commits, tags, and every object of a pack with deltas | 48 MiB | 24 MiB |
+| `partBytes` | one `POST …/parts` | 8 MiB | 4 MiB |
+| `batchBytes` | one batch read | 16 MiB | 8 MiB |
+| `bytesAtOnce` | uploads and batch reads held in memory together | 512 MiB | 24 MiB |
+
+`commitBytes` bounds one commit or tag object, message included. `fileBytes` bounds
+one file sent in parts. Uploads past `bytesAtOnce` wait for a turn
+and are not refused. One person's uploads use at most a quarter of it, or one full pack if that is more.
 
 ### Errors
 
@@ -98,6 +115,7 @@ safe to repeat unchanged.**
 | 409 | `head_moved` | `expected`, `current` (oid or null) |
 | 409 | `not_fast_forward` | `current`, `head` |
 | 409 | `objects_missing` | `missing` (at most 100 oids), `total` |
+| 409 | `parts_missing` | `missing` part IDs. Upload the file again |
 | 409 | `merge_conflict` | section 6 |
 | 409 | `default_branch` | |
 | 409 | `snapshot_project` | project predates Git storage |
@@ -105,18 +123,28 @@ safe to repeat unchanged.**
 | 413 | `pack_too_large`, `object_too_large`, `push_too_large`, `batch_too_large` | `limit`, `actual` when known |
 | 416 | `range_not_satisfiable` | `size` |
 | 426 | `protocol_unsupported` | `min`, `max` |
-| 500 | `corrupt_object` | stored bytes failed their hash; never served |
+| 500 | `corrupt_object` | stored bytes failed their check |
+| 500 | `internal` | a bug in the Hub |
 | 503 | `busy`, `storage_unavailable` | `retryable: true` |
+
+Every stored byte is checked before it is sent, by hash or by the CRC taken when it
+was hashed. Damage found before the reply starts is `corrupt_object`. Damage found
+later, in a large file or an exported pack, ends the transfer early. Treat a body
+shorter than its `content-length`, or a chunked body without its end, as a failure
+and never as a short file.
 
 ### Roles
 
-| Role | Read | Push, create, update, delete a branch | Push to the default branch |
+| | viewer | contributor | maintainer |
 | --- | --- | --- | --- |
-| viewer | yes | no | no |
-| contributor | yes | yes, except another person's `stacks/<actor>/…` | no |
-| maintainer | yes | yes | yes |
+| Read | yes | yes | yes |
+| Upload; push, create, update, delete or restore a branch | no | yes, except the default branch and another person's `stacks/<actor>/…` | yes |
+| List trash | no | yes | yes |
+| Purge a trash entry | no | own branches only | yes |
+| List and change members | no | no | yes |
 
-A token restricted to some projects sees only those.
+The owner of an account is a maintainer of every project in it. Everyone is a viewer of a
+public project. A token restricted to some projects sees only those, and cannot manage members.
 
 ## 3. Catalog
 
@@ -174,11 +202,24 @@ resolves that: names without `/` keep their folder, and the other gets a suffix.
 
 `{ "project": "acme/app", "visibility": "private", "defaultBranch": "main", "requestId": "<uuid>" }`
 → `201` with a project object, or `200` for a repeat of the same `requestId` by
-the same caller. `visibility` defaults to `private`. The first person to create
-a project in an account owns the account; later projects there need the owner. In an
-account that already has `snapshot` projects, that first person must be a
-maintainer of the first of them.
+the same caller. `visibility` defaults to `private`.
 The project has no branches until the first push.
+
+Only the owner of an account can create projects in it. The account with a
+person's own name is that person's. Any other name, such as a company's, gets its
+owner from the operator (section 10); until then every request to create a project in it is
+`403 account_forbidden`. The daemon cannot claim a name.
+
+### Members
+
+| Call | Result |
+| --- | --- |
+| `GET …/members` | `{ "members": [ { "actor", "role", "owner" } ] }`. The account's owner is first, with `owner: true` |
+| `PUT …/members/:actor`, body `{ "role": "viewer" }` | The member. Also changes a role |
+| `DELETE …/members/:actor` | `{ "actor" }`. Anyone may remove themselves |
+
+The owner's role cannot be changed or removed here. All three can be repeated; after
+leaving a private project, a repeat answers `404 project_not_found`.
 
 ## 4. Reading
 
@@ -205,6 +246,8 @@ entry, repeated count times
   Version 1 used plain path order and carried symlink targets; version 2 does not.
 - If bit 0 is set, request again with `after=<percent-encoded path of the last entry>`.
 - A symlink's target is its blob. Fetch it on `readlink`.
+- `depth=all` answers `unsupported_path` if a path is over 65,535 bytes, which
+  `path_len` cannot hold. `depth=1` lists every folder.
 - `depth=1` lets `ls` cost one directory instead of one repository. Prefer it.
   A tree oid never changes meaning, so cache listings by oid forever.
 
@@ -213,11 +256,15 @@ entry, repeated count times
 `{ "oids": ["…"] }`, at most `batchBlobs`, together at most `batchBytes`.
 The response is `BCH1`: `"BCH1"`, u32 count, then per blob **in request order**
 64 hex characters of SHA-256, u32 length, bytes. Any blob missing fails the
-whole request with `object_not_found`.
+whole request with `object_not_found`. A file larger than `batchBytes` never fits:
+the answer is `batch_too_large`. Read it with `GET …/blobs/:oid`.
 
 ### `GET …/blobs/:oid`
 
-Raw contents. Supports one `Range: bytes=a-b`. Headers: `etag: "<oid>"`, `x-sfs-sha256`.
+Raw contents of any file, streamed. Supports one `Range: bytes=a-b`. Headers:
+`etag: "<oid>"`, `x-sfs-sha256`. For a file stored in parts, a range near its end costs
+the Hub the whole file, so read such a file in order. A range of such a file is
+checked by CRC, and the whole file also by its Git ID.
 
 ### `GET …/commits/:oid`
 
@@ -272,12 +319,26 @@ printf '%s\n' "$new" "^$old" | git pack-objects --revs --stdout -q --thin
 
 - Deltas and thin packs are accepted; the Hub resolves them and stores whole
   objects. A pack with deltas may inflate to at most `deltaPackInflatedBytes`.
-  For an import, `--window=0 --no-reuse-delta` avoids that limit and costs the
-  Hub less. `--window=0` alone still copies deltas already in the local store.
+  For an import, `--window=0 --no-reuse-delta` costs the Hub less, and only trees,
+  commits and tags then count toward that limit. `--window=0` alone still copies deltas already in the local store.
 - The Hub inflates and hashes every object before storing any.
 - Split large uploads into packs of about 8 MiB. Order does not matter.
+- Leave out files over `objectBytes`. Send each one in parts, below.
 - Uploading stores objects. It saves nothing yet: an object no branch reaches is
-  collected after 24 hours.
+  collected after 24 hours, or at once when someone purges a trash entry that reached it.
+
+**Files over `objectBytes`, up to `fileBytes`.** Compress the contents as one zlib
+stream, without Git's `blob <size>` header, and cut the stream into pieces of at most `partBytes`.
+
+1. `POST …/parts`, body one piece → `200 { "part": "<id>" }`. Pieces may go in any order.
+2. `POST …/files`, body `{ "oid": "…", "size": 104857600, "parts": ["<id>", …] }`, with `parts`
+   in the order of the stream, at most `fileParts` → `200 { "oid", "size" }`.
+
+The Hub inflates the stream and stores the file only if it is exactly `size` bytes with
+the Git ID `oid`; otherwise the answer is `invalid_object`. Step 2 can be repeated. An
+unused part is collected after 24 hours, and step 2 then answers `parts_missing`: start again
+at step 1. A stream that would need more than `fileParts` pieces of `partBytes` cannot be sent.
+Files over `fileBytes` are refused with `object_too_large`.
 
 `POST …/objects/missing` with `{ "oids": [...] }` answers `{ "missing": [...] }`,
 in this project only. It never says whether another project has an object.
@@ -298,6 +359,8 @@ in this project only. It never says whether another project has an object.
 - `"allowShallow": true` accepts commits whose parents were not uploaded (an
   import of only the tip). They are recorded as shallow. Without it, missing
   parents are `objects_missing`.
+- `objects_missing` can follow a successful upload, because a purge or collection ran
+  between. Upload what is `missing`, then push again.
 - `push_too_large`: push an earlier commit first, then this one. One commit whose
   own tree holds more than `pushObjects` files and folders cannot be saved.
 - A branch imported shallow stays shallow. Uploading its older history later does
@@ -306,9 +369,20 @@ in this project only. It never says whether another project has an object.
 **What identity is preserved.** The commit, tree and blob bytes exactly: object
 IDs, message, author, committer, time zones, parents, signatures, unusual
 headers, file modes. **Not preserved:** the index, reflog, stashes, hooks,
-config, notes, tags, and commits you never push. Paths must be valid UTF-8 and
-no path part may be `.`, `..` or `.git`; Git allows some others, and those
-commits are refused with `unsupported_path`.
+config, notes, tags, and commits you never push.
+
+**Names the Hub refuses.** The upload fails with `400 unsupported_path`, so no commit with such a name can be saved:
+
+- a name that is not valid UTF-8, or is over 4,096 bytes
+- `.`, `..` or `.git`, and every name macOS or Windows would treat as `.git`: other letter
+  case, ignored Unicode characters, `git~1`, trailing dots and spaces, `.git:stream`
+- any name with a backslash. Git allows these on macOS and Linux
+- a symlink named `.gitmodules`, or any name those systems treat as it
+
+**Names the Hub accepts and a disk may not.** One folder can hold `README` and
+`readme`, or two Unicode forms of one word. Git allows that, and a case-insensitive disk
+shows only one. The daemon must detect such names before it creates files: show one, and
+report the other. It must never write one over the other.
 
 `jj` stores Git commits, so the same two calls save them. Its change IDs are
 kept only where jj writes them into the commit header.
@@ -318,7 +392,7 @@ kept only where jj writes them into the commit header.
 A push names one head and saves its whole ancestry, so a chain of offline
 commits is one push of the last one, in order by construction.
 
-1. Upload packs. Repeating one is free: same bytes, same name, no new charge.
+1. Upload packs. Repeating one is free: nothing is stored twice, and nothing is charged twice.
 2. Push `head` = newest commit, `expectedHead` = last confirmed head.
 3. No reply? Send exactly the same push again.
    - It had landed: `200`, `applied: false`. This also holds if someone has since
@@ -335,7 +409,9 @@ branch with `from: {"commit": head}`.
 `<hub>/v1/git/:account/:name.git`, with any user name and the token as password.
 Protocol version 2 is required to fetch (Git's default since 2.26). Pushing obeys
 the same rules and limits as above, and one `git push` is one pack: past
-`packBytes` Git reports only `HTTP 413` or a failed unpack. Upload in parts instead. A forced push or `--delete` goes to trash.
+`packBytes` Git reports only `HTTP 413` or a failed unpack. A file over `objectBytes`
+therefore cannot be pushed with `git push`; use the daemon's calls above. Clones and fetches carry
+files of any stored size. A forced push or `--delete` goes to trash.
 Tags are refused, one line each, and branches in the same push still land.
 
 `POST …/pack` with `{ "want": [oid], "have": [oid] }` answers a self-contained
@@ -392,13 +468,23 @@ The Hub cannot see uncommitted edits, so the daemon protects them:
 | Call | Result |
 | --- | --- |
 | `DELETE …/branches/:branch?expectedHead=<oid>` | `200 { "id", "name", "head", "reason", "deletedAt", "recoverableUntil" }`. Repeating it answers the same entry |
-| `GET …/trash?after=&limit=` | `{ "entries": [ … ], "next" }`. `reason` is `deleted` or `replaced` (a forced push) |
+| `GET …/trash?after=&limit=` | `{ "entries": [ … ], "next" }`. `reason` is `deleted` or `replaced` (a forced push). Needs contributor |
 | `POST …/trash/:id/restore`, body `{ "as": "name" }` optional | `200` branch object. `409 branch_exists` if the name is taken. Repeating it answers the restored branch |
-| `DELETE …/trash/:id` | `200 { "id" }`. Gives up recovery now. Repeating it is `200` |
+| `DELETE …/trash/:id` | `200 { "id" }`. Purges: gives up recovery now. Needs maintainer, or a contributor who owns the branch. Repeating it is `200` |
 
 `expectedHead` is required, so a branch someone else just pushed to is not
 deleted. The default branch cannot be deleted. After `recoverableUntil` the
-entry is gone and its bytes are collected.
+entry is gone and collection removes its bytes.
+
+**To remove a leaked secret, purge.** Deleting a branch or force-pushing over a
+commit hides nothing: the commit and its files stay readable by ID until the entry is purged or expires. When the purge
+answers `200`, the Hub no longer serves anything that only that entry kept.
+
+- Content that another branch, trash entry or project still holds is still served there. Purge or
+  rewrite every branch that has the secret.
+- Files other people already fetched are out of reach. Change the secret.
+- The bytes leave storage when nothing in their pack is needed. A pack that also holds saved objects keeps them, unserved.
+- If the reply is lost, repeat the call. Collection also finishes a purge that stopped halfway.
 
 ## 8. Usage
 
@@ -410,9 +496,10 @@ entry is gone and its bytes are collected.
 ```
 
 - **`uniqueBytes` is the number to charge for:** the uncompressed size of every
-  distinct file content the account stores, once, however many branches,
+  distinct object the account stores, once, however many branches,
   commits, paths or projects of that account hold it. Branches are free.
-- Trees and commits are `metadataBytes`, reported and not charged.
+- Objects are file contents, trees, commits and tags. `metadataBytes` is the part of
+  `uniqueBytes` that is not file contents, and `files` and `metadataObjects` count the two kinds.
 - Two accounts that store the same bytes each pay for them, and the Hub keeps
   two copies. Sharing across accounts would reveal who has a file.
 - A byte cannot be charged twice: the counter changes only in the same
@@ -433,7 +520,16 @@ entry is gone and its bytes are collected.
 
 ## 10. For the operator
 
-- `HubFs.collect(project)` drops expired trash and unreachable objects. Nothing
-  runs it by itself: schedule it daily per project.
-- One Durable Object executes one project's writes in order. See
-  [`fs-limits.md`](fs-limits.md) for measured limits and costs.
+- **Collection runs by itself.** `HubFs.collect(project)` drops expired trash, finishes
+  purges, and removes objects that nothing saved reaches. The Node server runs it for every project
+  at start and every six hours (`collectEveryMs`). On Cloudflare each account object does so
+  from its own alarm (`COLLECT_EVERY_MS`).
+- **Accounts that are not a person's name** need a trusted call: `HubFs.createAccount(account, owner)`
+  and `HubFs.transferAccount(account, from, to)`, or `makeHubAdmin(env)` on Cloudflare. No HTTP
+  route reaches them.
+- **On Cloudflare**, `routeHubRequest(env, request)` is the Worker. It needs two Durable Object
+  namespaces: `HUB_ACCOUNTS`, one object per account (`makeAccountObject`), and `HUB_DIRECTORY`, one object for the
+  catalog and the older snapshot storage (`makeDirectoryObject`). One account's writes
+  run in one object and cannot stall another account's.
+- `FS_LIMITS` changes only the limits it names. The others keep the Cloudflare defaults.
+- See [`fs-limits.md`](fs-limits.md) for measured limits and costs.
