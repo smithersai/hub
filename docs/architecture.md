@@ -133,14 +133,17 @@ fs_owner   <account>             > the catalog: who may list what. It grants not
 fs_project <project>            /
 ```
 
-- **Upload** verifies every object in a pack, resolves deltas, stores the new ones as one pack, then inserts their rows and the charge in one transaction. The pack row is written first, as `pending`, so a crash leaves nothing that collection cannot find.
+- **Upload** verifies every object in a pack, resolves deltas, stores the new ones as one pack, then inserts their rows and the charge in one transaction. Rows of objects the account already holds are updated before that, in transactions of their own: each adds the project, which charges nothing. The pack row is written first, as `pending`, so a crash leaves nothing that collection cannot find.
 - **Large files** arrive as pieces of one zlib stream, up to 100 MiB inflated. The Hub inflates and hashes the stream a chunk at a time, and only then writes the object row that names the parts. No request holds the whole file.
 - **Push** walks new commits and compares each tree with its first parent's. One transaction then moves the branch, writes the commit rows and checks `fs_state`. If a purge or collection ran since the walk (`epoch`), it walks again. A submodule entry in the old tree proves nothing about a file with the same ID.
-- **Collection** marks from branches and trash. It deletes the commit rows nothing marked reaches, then the objects nothing marked reaches that are over 24 hours old, then empty packs. Every transaction checks `fs_state` and raises `epoch`. If anything was saved in between, collection marks again and looks for stale commit rows again before it removes another object. A pack keeps its dead bytes until its last object dies: there is no compaction.
+- **Bases.** A branch's base commit is always in the history of its head, or null. A push that leaves the base behind finds another or clears it, so a base keeps nothing alive.
+- **Collection** marks from the heads of branches and trash, and from nothing else. It deletes the commit rows nothing marked reaches, then the objects nothing marked reaches that are over 24 hours old, then empty packs. Every transaction checks `fs_state` and raises `epoch`. If anything was saved in between, collection marks again and looks for stale commit rows again before it removes another object. A pack keeps its dead bytes until its last object dies: there is no compaction.
 - **Purge** marks the trash entry in one transaction, then sweeps at once, without the 24 hours, whatever only that entry reached. Collection finishes a purge that crashed.
 - **Schedule.** The Node server collects at start and every six hours. An account object on Cloudflare collects one project per alarm.
 - **Reads are checked.** A whole object is hashed. A range of a pack or a part is compared with the CRC taken when its bytes were hashed.
-- **Memory.** Uploads and batch reads share a budget (`bytesAtOnce`) and wait for room. What a pack may inflate to is bounded before anything is inflated.
+- **Clones and fetches** send commits parents first and walk each folder once. What a folder is compared with comes earlier in that order, so it was already sent or the client has it. This holds when a revert brings an old folder back.
+- **Pages** of listings, comparisons and conflicts end at a row count or at `pageBytes`, whichever comes first.
+- **Memory.** Request bodies wait for room in one budget (`bytesAtOnce`), and unpacking and batch reads in a second of the same size. The second is taken last, and nobody holds it while waiting for a client. What a pack may inflate to is bounded before anything is inflated. [`fs-limits.md`](fs-limits.md#memory) has the figures.
 - **Small files are packed.** An import of 10,000 files is 2 R2 writes, not 10,001. Trees and commits up to 16 KiB also sit in their row, so listing most folders reads no R2 object.
 
 ### On Cloudflare
@@ -200,4 +203,4 @@ The state machines are mechanized in Lean 4 (`formal/lean-toolchain`: `leanprove
 | F15 | `swept_object_is_not_served` | A swept object is gone from the project, even if another project holds it. |
 | F16 | `purged_content_can_be_swept` | After a purge, nothing saved protects what only that entry kept. |
 
-The model assumes transactions are atomic. It leaves out clocks, packs and parts, shallow imports, roles, and whether the SQL keeps its promises. `test/fsState.test.ts`, `test/fsLargeFiles.test.ts` and `test/fsAccess.test.ts` cover those against the real code.
+The model assumes transactions are atomic. It marks from heads only, as the code does, and has no base commit: F10 and F12 cover one because it is in a head's history, which the code must ensure. It leaves out clocks, packs and parts, what a clone or fetch sends, shallow imports, roles, and whether the SQL keeps its promises. `test/fsState.test.ts`, `test/fsMerge.test.ts`, `test/fsLargeFiles.test.ts` and `test/fsAccess.test.ts` cover those against the real code.

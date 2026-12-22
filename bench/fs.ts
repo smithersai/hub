@@ -3,7 +3,7 @@
  *
  *   pnpm run build && node bench/fs.ts <section> [--files N] [--bytes N] [--json out.json]
  *
- * Sections: before | after | branches | commits | pack | workerd | large
+ * Sections: before | after | branches | commits | pack | workerd | unpack | large
  *
  * Operations are counted at the store interfaces. An R2 write is one PUT, an R2 read
  * one GET, and a row is one key read, written or deleted: what Cloudflare bills for a
@@ -324,9 +324,9 @@ try {
     report["peakRssBytes"] = process.resourceUsage().maxRSS * 1024
     process.stdout.write(`peak RSS ${report["peakRssBytes"]}\n`)
   }
-  if (section === "workerd" || section === "large") {
-    // Heap and buffers of the one isolate that runs every object, garbage included. Cloudflare's 128 MB
-    // limit is about this number, and is not enforced here.
+  if (section === "workerd" || section === "unpack" || section === "large") {
+    // Heap and buffers of the one isolate that runs every object, garbage included.
+    // Cloudflare's 128 MB limit is about this number, and is not enforced here.
     const { startWorkerd } = await import("../test/support/workerd.ts")
     const { sendLarge } = await import("../test/support/largeFile.ts")
     const { encodeCommit, encodeTree, hashObject } = await import("../src/internal/gitObject.ts")
@@ -358,6 +358,30 @@ try {
       const packs = Array.from({ length: 8 }, () => writePack(Array.from({ length: objects }, () => ({ kind: "blob" as const, bytes: randomBytes(size) }))) as Uint8Array<ArrayBuffer>)
       await watched("4 packs, one after another", async () => { for (const pack of packs.slice(0, 4)) await send("ada", "POST", "/ada/r/packs", pack) }, { packMiB: megabytes, objects })
       await watched("8 packs at once, from 4 people", () => Promise.all(packs.map((pack, n) => send(people[n % 4]!, "POST", "/ada/r/packs", pack))), { packMiB: megabytes, objects })
+    } else if (section === "unpack") {
+      // Uploads that make the Hub hold the most for the bytes they send. `body` travels; `bases`, `copied` and `folders` do not.
+      const MiB = 1024 * 1024
+      const megabytes = (name: string, fallback: string) => Math.floor(Number(option(name, fallback)) * MiB)
+      const [body, bases, copied, folders] = [megabytes("body", "7"), megabytes("bases", "3"), megabytes("copied", "3"), megabytes("folders", "21")]
+      const { deltaPack } = await import("../test/support/deltaPack.ts")
+      const base = randomBytes(bases)
+      await send("ada", "POST", "/ada/r/packs", writePack([{ kind: "blob", bytes: base }]) as Uint8Array<ArrayBuffer>)
+      const deltas = Array.from({ length: 4 }, () => deltaPack({ base, copied, added: randomBytes(body) }) as Uint8Array<ArrayBuffer>)
+      // Folders of about 16 KiB, the largest whose contents are kept beside their row.
+      const trees = () => Array.from({ length: Math.floor(folders / 16_000) }, () => ({
+        kind: "tree" as const,
+        bytes: encodeTree(Array.from({ length: 484 }, (_, i) => ({ name: `f${String(i).padStart(4, "0")}`, mode: 0o100644, oid: randomBytes(20).toString("hex") })))
+      }))
+      const wide = Array.from({ length: 2 }, () => writePack(trees()) as Uint8Array<ArrayBuffer>)
+      await watched("one pack of deltas", () => send("ada", "POST", "/ada/r/packs", deltas[0]!), { packBytes: deltas[0]!.byteLength })
+      await watched("4 packs of deltas, from 4 people", () => Promise.all(deltas.map((pack, n) => send(people[n]!, "POST", "/ada/r/packs", pack))))
+      await watched("one pack of folders", () => send("ada", "POST", "/ada/r/packs", wide[0]!), { packBytes: wide[0]!.byteLength })
+      await watched("the same folders again", () => send("ada", "POST", "/ada/r/packs", wide[0]!))
+      await watched("2 packs of folders, from 2 people", () => Promise.all(wide.map((pack, n) => send(people[n]!, "POST", "/ada/r/packs", pack))))
+      const blobs = Array.from({ length: 4 }, () => ({ kind: "blob" as const, bytes: randomBytes(2 * MiB - 100) }))
+      await send("ada", "POST", "/ada/r/packs", writePack(blobs) as Uint8Array<ArrayBuffer>)
+      const batch = JSON.stringify({ oids: blobs.map((b) => hashObject("blob", b.bytes)) })
+      await watched("8 batch reads of 8 MiB at once", () => Promise.all(Array.from({ length: 8 }, async () => (await send("ada", "POST", "/ada/r/blobs/batch", batch)).arrayBuffer())))
     } else {
       const size = Number(option("mib", "100")) * 1024 * 1024
       const oids: Array<string> = []

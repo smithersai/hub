@@ -1,0 +1,46 @@
+{
+  "section": "unpack",
+  "files": 10000,
+  "bytes": 0,
+  "machine": "Apple M3 Max",
+  "node": "v26.5.0",
+  "at": "2026-12-22T02:39:34.354Z",
+  "one pack of deltas": {
+    "ms": 653,
+    "idle": 5506406,
+    "peak": 37137838,
+    "samples": 8,
+    "packBytes": 14800411
+  },
+  "4 packs of deltas, from 4 people": {
+    "ms": 2470,
+    "idle": 37265214,
+    "peak": 135451942,
+    "samples": 30
+  },
+  "one pack of folders": {
+    "ms": 1245,
+    "idle": 5834702,
+    "peak": 64061219,
+    "samples": 9,
+    "packBytes": 15747425
+  },
+  "the same folders again": {
+    "ms": 999,
+    "idle": 64188547,
+    "peak": 80125910,
+    "samples": 10
+  },
+  "2 packs of folders, from 2 people": {
+    "ms": 2294,
+    "idle": 45247015,
+    "peak": 85505046,
+    "samples": 15
+  },
+  "8 batch reads of 8 MiB at once": {
+    "ms": 139,
+    "idle": 96040171,
+    "peak": 121419603,
+    "samples": 11
+  }
+}

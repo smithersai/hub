@@ -120,7 +120,7 @@ Import the full surface from `@smithers/hub` or individual subpaths: `./Auth`, `
 | Safety audit | 17 production modules matched their reviewed digests. Uphill tracks drift against zero. |
 | Benchmark smoke | 11 workloads ran. The manifest codec round-trip and independent merge edits passed byte-parity checks. A Cloudflare smoke run measured a median of 528.9 µs for the manifest workload. |
 
-That run predates `HubFs`. Locally, on Node 26.5.0, 158 tests, 49 Lean theorems and helpers, 2,304 policy decisions, 4 SMT models and 34 audited modules pass.
+That run predates `HubFs`. Locally, on Node 26.5.0, 176 tests, 49 Lean theorems and helpers, 2,304 policy decisions, 4 SMT models and 34 audited modules pass.
 
 Reproduce the checks from the repository root.
 

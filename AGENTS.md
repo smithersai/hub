@@ -26,11 +26,11 @@ Engineering rules and verification commands for contributors and coding agents w
 7. **HubFs saves before it says so**: a branch or trash entry may name only a commit with a commit row, and a commit row is written only after everything the commit reaches was found. Branch, trash and commit rows change only in a transaction that checks and rewrites the project's state row. Collection deletes a commit row before or with the first object it vouches for, and raises `epoch`.
 8. **Charge once**: `fs_usage` changes only in the transaction that inserts or deletes the object row it counts.
 9. **Pack names are never reused**, so removing an old pack cannot destroy a new one.
-10. **A purge ends access when it answers**, and collection finishes one that stopped halfway.
+10. **A purge ends access when it answers**, and collection finishes one that stopped halfway. Only heads keep commits. A branch's base commit must be in the history of its head, or null.
 11. **No stored byte leaves unchecked**: hash a whole object, or compare a range with the CRC taken when it was hashed.
 12. **Hidden and absent look alike**: every route answers a person without a role in a `git` project as if the project did not exist.
 13. **Nobody claims an account over HTTP** except the one with their own name.
-14. **Bound before allocating**: check a size a client declares before inflating or buffering, and take room from `bytesAtOnce` before reading a body.
+14. **Bound before allocating**: check a size a client declares before inflating or buffering. Take room from `bytesAtOnce` before reading a body, and from the second budget for all that unpacking or a batch holds. Take that one last, and never keep it while waiting for a client. End pages by bytes as well as rows.
 
 ## Required Verification Before Landing
 

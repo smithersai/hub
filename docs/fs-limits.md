@@ -62,11 +62,13 @@ which change only the limits they name. `GET /v1/fs` tells the daemon the values
 | One upload | 32 MiB, 20,000 objects | 16 MiB, 10,000 | same | `413 pack_too_large` |
 | All objects of an upload, inflated | 256 MiB | 128 MiB | `fsCodec` | `413 pack_too_large`. Send smaller packs |
 | Trees and commits of an upload, or a pack with deltas, inflated | 48 MiB | 24 MiB | `fsCodec`, `fsLimits` | `413 pack_too_large` |
+| Deltas, the stored files they build on, and the results, together | 96 MiB | 48 MiB | `fsLimits` | `413 pack_too_large`. Send it without deltas |
 | One folder's Git tree | 32 MiB, near 800,000 entries | 8 MiB, near 200,000 | bound tested at a small value; entries are arithmetic | `413 object_too_large` |
 | One commit or tag, message included | 1 MiB | 1 MiB | `fsState` | `413 object_too_large` |
 | One file name | 4,096 bytes | 4,096 bytes | `fsAccess` | `400 unsupported_path` |
 | Batch read | 512 files, 16 MiB | 512 files, 8 MiB | `fsLimits` | `413 batch_too_large` |
-| Uploads and batch reads held in memory at once | 512 MiB | 24 MiB for each account object | `fsServer` | They wait. One person gets a quarter, or one full pack if that is more |
+| Upload bodies held in memory at once | 512 MiB | 24 MiB for each account object | `fsServer` | They wait. One person gets a quarter, or one full pack if that is more |
+| Unpacking and batch reads at once, apart from bodies | 512 MiB | 24 MiB for each account object | `fsServer` | They wait |
 
 These are the same on both:
 
@@ -77,7 +79,10 @@ These are the same on both:
 | Project bytes | no limit set; 847 MB of files run | `after-200k.json` | |
 | New commits in one push | 5,000 | `fsLimits` | `413 push_too_large`. Push an earlier commit first |
 | Branches in a project | 100,000 created | `branches.json` | No limit set. `since` reads every branch row: 140 ms at 100,000 |
-| Listing page | 10,000 entries, at most a few MB | `after-200k.json` | Clamped, with a cursor |
+| Listing page | 10,000 entries or 4 MiB, whichever comes first | `after-200k.json`, `fsLimits` | It ends there, with a cursor |
+| `compare` page | 1,000 changes or 4 MiB of JSON | `fsLimits` | It ends there, with a cursor |
+| Conflicts listed by one `update` | 1,000 or 4 MiB of JSON | `fsLimits` | Left out. `total` counts them |
+| One path in a reply | 65,535 bytes | `fsAccess` | `400 unsupported_path` |
 
 A Durable Object holds at most 10 GB. An object uses about 350 bytes of row, so one
 account reaches that near 25 million objects. That is arithmetic, not a run.
@@ -114,12 +119,28 @@ number is unknown.
   | Store a 100 MiB file; three at once | 35 MB; 49 MB |
   | Read a 100 MiB file; four at once | 79 MB; 106 MB |
   | Clone four 100 MiB files; three clones at once | 74 MB; 91 MB |
+  | One 14 MiB pack of deltas; four at once from 4 people | 37 MB; 135 MB |
+  | One 15 MiB pack of folders; two at once | 64 MB; 86 MB |
+  | 8 batch reads of 8 MiB at once | 121 MB |
 
-  Four large reads at once come within 22 MB of a Worker's 128 MB. Sampling can miss a short peak, so
-  this does not prove that 128 MB is enough. **Measure this first in
-  production**, and lower `FS_LIMITS` if requests are reset.
-- `bytesAtOnce` counts uploads, `storeFile` and batch reads. It does not count listings, clones
-  or reads of single files. Cloudflare can run several account objects in one isolate, and each has its own budget.
+  **One row is over a Worker's 128 MB and another is within 7 MB of it, garbage included.** The `unpack` rows also vary: one pack
+  of deltas took 37 to 117 MB in different runs, by when the collector ran. Local `workerd` enforces no limit and
+  cannot show what is live during a request. Sampling can also miss a short peak. **Measure this
+  first in production**, and lower `FS_LIMITS` if requests are reset.
+- `fsMemory` measures what unpacking keeps alive, in Node with the Cloudflare defaults, by collecting
+  garbage inside each zlib and storage call:
+
+  | Work | Live at most |
+  | --- | ---: |
+  | One 14 MiB pack of deltas; four at once | 65 MB; 65 MB |
+  | One pack of folders | 51 MB |
+
+- `bytesAtOnce` is two budgets of that size. One holds upload bodies. The other holds unpacking, at three times
+  what the pack may inflate to with deltas, and batch reads, at twice `batchBytes`, until the reply is built. An upload
+  is first tried as if it may inflate to twice its own size, or 256 KiB if that is more, so small ones run together. An operation that needs more than
+  the whole budget takes all of it and runs alone.
+- Neither budget counts listings, merges, clones, reads of single files, or a finished reply that a slow client has yet to take.
+  Cloudflare can run several account objects in one isolate, and each has its own budgets.
 - A client that sends slowly keeps its share of `bytesAtOnce` until it finishes or disconnects. Node's
   HTTP server cuts off a request that takes over five minutes to arrive. The Hub adds no timeout of its own, so on
   Cloudflare only the platform's limits apply.
@@ -132,6 +153,8 @@ number is unknown.
   so R2 can hold more than `uniqueBytes` shows.
 - Two uploads of the same new objects at the same moment can each write a pack. One is
   used and charged. The other is removed by collection after 24 hours.
+- A request that stops for over 24 hours and then crashes can leave a pack that no row names. Collection never
+  finds it. Nobody is charged for it, and nobody can read it.
 - Collection runs every six hours and reads every object row of the account for each project.
   Its cost was not measured on a large account. A project too large for one alarm on
   Cloudflare is not collected, and its account's other projects still are.
@@ -147,6 +170,7 @@ node bench/fs.ts commits --files 640 --stores memory
 node bench/fs.ts branches --files 100000
 node bench/fs.ts pack --kind inflated --stores memory
 node bench/fs.ts workerd --mib 8 --objects 2000
+node bench/fs.ts unpack --body 14 --bases 15 --copied 1.9           # Node 26.5.0. 26.10.0 lost the inspector's socket
 node bench/fs.ts large                                              # 100 MiB files in workerd
-pnpm exec vitest run test/fsLimits.test.ts test/fsLargeFiles.test.ts test/fsWorkerd.test.ts
+pnpm exec vitest run test/fsLimits.test.ts test/fsLargeFiles.test.ts test/fsMemory.test.ts test/fsWorkerd.test.ts
 ```
