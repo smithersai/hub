@@ -5,6 +5,7 @@
  * and refuse what the Hub cannot serve as files. `GitFormat.ts` hashes.
  */
 import { gitObjectHash } from "../GitFormat.ts"
+import { isRefusedName, MAX_NAME_BYTES } from "./gitName.ts"
 
 export type GitKind = "blob" | "tree" | "commit" | "tag"
 
@@ -107,10 +108,13 @@ export function parseTree(bytes: Uint8Array): ReadonlyArray<TreeItem> {
       throw new GitDataError("unsupported_path", "A file name is not valid UTF-8.", { path: lossyUtf8.decode(raw) })
     }
     if (name === "" || name.includes("/")) throw new GitDataError("invalid_object", "tree entry has an invalid name")
-    if (name === "." || name === ".." || name.toLowerCase() === ".git") {
+    const type = mode & 0o170000
+    if (raw.byteLength > MAX_NAME_BYTES) {
+      throw new GitDataError("unsupported_path", `A file name can be at most ${MAX_NAME_BYTES} bytes.`, { path: `${name.slice(0, 100)}…`, limit: MAX_NAME_BYTES })
+    }
+    if (isRefusedName(name, type === MODE_SYMLINK)) {
       throw new GitDataError("unsupported_path", `"${name}" cannot be a file name in a commit.`, { path: name })
     }
-    const type = mode & 0o170000
     if (type !== MODE_TREE && type !== 0o100000 && type !== MODE_SYMLINK && type !== MODE_SUBMODULE) {
       throw new GitDataError("invalid_object", `tree entry "${name}" has unknown mode ${mode.toString(8)}`)
     }
