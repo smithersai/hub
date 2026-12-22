@@ -229,6 +229,8 @@ export service HubFs {
   }!FsFailure
   getBranch(caller: FsCaller, project: string, name: string): FsBranch!FsFailure
   createBranch(caller: FsCaller, project: string, name: string, input: { requestId: string; from?: { branch: string } | { commit: string } | undefined }): { created: boolean; branch: FsBranch }!FsFailure
+  /** Check that the caller may upload, then hold `bytes` of the memory budget while `work` runs. */
+  reserve<A, E, R>(caller: FsCaller, project: string, bytes: number, work: A!E!R): A!(E | FsFailure)!R
   uploadPack(caller: FsCaller, project: string, bytes: Uint8Array): { pack: string; objects: number }!FsFailure
   missingObjects(caller: FsCaller, project: string, oids: ReadonlyArray<string>): ReadonlyArray<string>!FsFailure
   push(caller: FsCaller, project: string, name: string, input: { expectedHead: string | null; head: string; force?: boolean | undefined; allowShallow?: boolean | undefined }): {
@@ -1570,15 +1572,39 @@ function removePacks(account: string, now: number): number!FsFailure!FsStores {
   return removed
 }
 
-/** `topology` is needed only when accounts are spread over several stores. */
+/**
+ * One instance per set of stores, kept for as long as they are open: it holds the memory budget
+ * that uploads share. `topology` is needed only when accounts are spread over several stores.
+ */
 export function HubFsLive(overrides: Partial<FsLimits> = {}, spread?: Partial<FsTopology>): Layer.Layer<HubFs, never, MetadataStore | PackStore> {
   return Layer.effect(HubFs) {
     const stores = Effect.context<MetadataStore | PackStore>()
     const limits: FsLimits = { ...DEFAULT_FS_LIMITS, ...overrides }
+    const memory = Semaphore.make(limits.bytesAtOnce)
+    // Nobody gets more than a share, so one person's stalled uploads cannot hold up everyone else's.
+    const share = Math.min(limits.bytesAtOnce, Math.max(limits.packBytes, Math.floor(limits.bytesAtOnce / 4)))
+    const shares = sync(() => new Map<string, { gate: Semaphore.Semaphore; mutable users: number }>())
+    function withShare<A, E, R>(actor: string, bytes: number, work: A!E!R): A!E!R {
+      const permits = Math.min(share, Math.max(1, Math.ceil(bytes)))
+      const mine = sync((map, who, make) => {
+        const held = map.get(who) ?? { gate: make(), users: 0 }
+        held.users += 1
+        map.set(who, held)
+        return held
+      }, shares, actor, () => Semaphore.makeUnsafe(share))
+      return Effect.ensuring(mine.gate.withPermits(permits)(memory.withPermits(permits)(work)), () => {
+        sync((map, who, held) => { if (--held.users === 0) map.delete(who) }, shares, actor, mine)
+      })
+    }
     const topology: FsTopology = {
       holds: spread?.holds ?? (() => true),
       directory: spread?.directory ?? makeFsDirectory(),
       describe: spread?.describe ?? (() => [])
+    }
+    function requireUpload(caller: FsCaller, project: string): Place!FsFailure!MetadataStore {
+      const opened = openGit(caller, project)
+      requireWrite(caller, opened)
+      return opened.place
     }
     function run<A, E>(name: string, program: A!E!FsStores): A!E! {
       return Effect.provideContext(withSpan(`HubFs.${name}`) { return program() }, stores)
@@ -1606,11 +1632,14 @@ export function HubFsLive(overrides: Partial<FsLimits> = {}, spread?: Partial<Fs
       }),
       createBranch: (caller, project, name, input) => run("createBranch", createBranch(caller, project, name, input, limits)),
       uploadPack: (caller, project, bytes) => run("uploadPack", () => {
-        const opened = openGit(caller, project)
-        requireWrite(caller, opened)
+        const place = requireUpload(caller, project)
         if (bytes.byteLength > limits.packBytes) throw new FsError({ code: "pack_too_large", message: `A pack can be at most ${limits.packBytes} bytes.`, details: { limit: limits.packBytes, actual: bytes.byteLength } })
-        return storePack(opened.place, bytes, limits)
+        return storePack(place, bytes, limits)
       }),
+      reserve: (caller, project, bytes, work) => Effect.andThen(
+        run("reserve", () => { requireUpload(caller, project) }),
+        withShare(caller.actor, bytes, work)
+      ),
       missingObjects: (caller, project, oids) => run("missingObjects", () => {
         const { place } = openGit(caller, project)
         if (oids.length > limits.missingOids) throw new FsError({ code: "batch_too_large", message: `Ask about at most ${limits.missingOids} objects at once.`, details: { limit: limits.missingOids, actual: oids.length } })
@@ -1626,7 +1655,7 @@ export function HubFsLive(overrides: Partial<FsLimits> = {}, spread?: Partial<Fs
       purgeTrash: (caller, project, id) => run("purgeTrash", purgeTrash(caller, project, id)),
       readTree: (caller, project, oid, input) => run("readTree", readTree(caller, project, oid, input, limits)),
       readBlob: (caller, project, oid) => run("readBlob", () => readBlobs(caller, project, [oid], limits)[0]!),
-      readBlobs: (caller, project, oids) => run("readBlobs", readBlobs(caller, project, oids, limits)),
+      readBlobs: (caller, project, oids) => run("readBlobs", memory.withPermits(Math.min(limits.bytesAtOnce, limits.batchBytes))(readBlobs(caller, project, oids, limits))),
       getCommit: (caller, project, oid) => run("getCommit", getCommit(caller, project, oid)),
       compare: (caller, project, from, to, page) => run("compare", compare(caller, project, from, to, page, limits)),
       exportPack: (caller, project, input) => run("exportPack", () => {

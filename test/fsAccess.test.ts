@@ -256,4 +256,19 @@ describe("hostile input", () => {
       expect([path, /URIError|TypeError|at \S+:\d+/.test(text)]).toEqual([path, false])
     }
   })
+  it("refuses a body before reading it when the caller may not send one", async () => {
+    const started = process.memoryUsage().rss
+    let sent = 0
+    const body = new ReadableStream<Uint8Array>({
+      pull(controller) {
+        sent += 1 << 20
+        if (sent > 1 << 30) controller.close()
+        else controller.enqueue(new Uint8Array(1 << 20))
+      }
+    })
+    const r = await fetch(`${hub.url}/v1/fs/projects/ada/secret/packs`, { method: "POST", headers: { authorization: `Bearer ${token("eve")}` }, body, duplex: "half" } as RequestInit).then((x) => x.status, () => "closed")
+    expect([404, "closed"]).toContain(r)
+    expect(sent).toBeLessThan(64 << 20)
+    expect(process.memoryUsage().rss - started).toBeLessThan(256 << 20)
+  })
 })

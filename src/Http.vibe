@@ -23,7 +23,7 @@ import {
 } from "./Errors.vibe"
 import { HubFs } from "./Fs.vibe"
 import { handleFsRequest, isFsPath } from "./FsHttp.vibe"
-import { authenticateRequest, DEFAULT_MAX_HTTP_BODY_BYTES, encodeBatchResponse, type HubHttpOptions, readBoundedBodyBytes, readBoundedJsonBody } from "./HttpRequest.vibe"
+import { authenticateRequest, DEFAULT_MAX_HTTP_BODY_BYTES, encodeBatchResponse, type HubHttpOptions, MAX_DISCARDED_BYTES, readBoundedBodyBytes, readBoundedJsonBody } from "./HttpRequest.vibe"
 import { type DeltaEntry, Hub, type PeerHubClient, type ResolvedRef } from "./Hub.vibe"
 import type { CommitRecord, OverlayEntryRecord, SandboxMountRecord } from "./MetadataStore.vibe"
 
@@ -505,13 +505,27 @@ export function startNodeHubServer(
 ): NodeHubServerHandle!HubStorageError!Hub {
   const services = Effect.context<Hub>()
   return try(
-    async (handler, context, p, h, opts, defaultMaxBody) => {
+    async (handler, context, p, h, opts, defaultMaxBody, maxDiscarded) => {
       if (opts.authSecret !== undefined) {
         assertValidAuthSecret(opts.authSecret)
       }
       const maxBody = opts.maxBodyBytes ?? defaultMaxBody
       let boundPort = p
+      /**
+       * Read what a refused client is still sending, without keeping it. Otherwise it would be taken
+       * for the next request on this connection. False when there is too much of it.
+       */
+      const discard = async (body: ReadableStream<Uint8Array>): Promise<boolean> => {
+        const reader = body.getReader()
+        for (let left = maxDiscarded; left >= 0; ) {
+          const { done, value } = await reader.read()
+          if (done) return true
+          left -= value.byteLength
+        }
+        return false
+      }
       const server = nodeHttp.createServer(async (req, res) => {
+        let body: ReadableStream<Uint8Array> | undefined
         try {
           const contentLenHeader = req.headers["content-length"]
           if (typeof contentLenHeader === "string") {
@@ -524,32 +538,19 @@ export function startNodeHubServer(
               return
             }
           }
-          const chunks: Buffer[] = []
-          let received = 0
-          for await (const chunk of req) {
-            const buf = typeof chunk === "string" ? Buffer.from(chunk) : chunk
-            received += buf.byteLength
-            if (received > maxBody) {
-              res.statusCode = 413
-              res.setHeader("content-type", "application/json")
-              res.end(JSON.stringify({ error: "payload_too_large" }))
-              req.destroy()
-              return
-            }
-            chunks.push(buf)
-          }
-          const bodyBytes = Buffer.concat(chunks)
           const headers = new Headers()
           for (const [k, v] of Object.entries(req.headers)) {
             if (typeof v === "string") headers.set(k, v)
             else if (Array.isArray(v)) headers.set(k, v.join(", "))
           }
           const method = req.method ?? "GET"
+          // Handed over unread: a route reads it after it knows who is asking, and no further than its limit.
+          if (method !== "GET" && method !== "HEAD") body = Readable.toWeb(req) as ReadableStream<Uint8Array>
           const webReq = new Request(`http://${h}:${boundPort}${req.url ?? "/"}`, {
             method,
             headers,
-            ...(method !== "GET" && method !== "HEAD" ? { body: bodyBytes } : {})
-          })
+            ...(body === undefined ? {} : { body, duplex: "half" })
+          } as RequestInit)
           const webRes = await Effect.runPromise(
             Effect.provideContext(handler(webReq, opts), context)
           )
@@ -569,6 +570,9 @@ export function startNodeHubServer(
           res.statusCode = 500
           res.setHeader("content-type", "application/json")
           res.end(JSON.stringify({ error: "The Hub could not answer this request." }))
+        } finally {
+          // The answer has been sent, so a client that never stops sending has it too. A client that left fails the read.
+          if (body !== undefined && !(await discard(body).catch(() => false))) req.destroy()
         }
       })
 
@@ -593,6 +597,7 @@ export function startNodeHubServer(
     port,
     host,
     options,
-    DEFAULT_MAX_HTTP_BODY_BYTES
+    DEFAULT_MAX_HTTP_BODY_BYTES,
+    MAX_DISCARDED_BYTES
   )
 }

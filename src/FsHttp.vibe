@@ -157,7 +157,10 @@ function projectRoute(request: Request, call: Call, caller: FsCaller, project: s
       const body = readJson(request)
       return json(HubFs.update(caller, project, id!, { expectedHead: text(body, "expectedHead"), dryRun: flag(body, "dryRun") }))
     }
-    case "POST packs": return json(HubFs.uploadPack(caller, project, readBody(request, HubFs().limits.packBytes, "pack_too_large")))
+    case "POST packs": {
+      const { packBytes } = HubFs().limits
+      return HubFs.reserve(caller, project, bodySize(request, packBytes), () => json(HubFs.uploadPack(caller, project, readBody(request, packBytes, "pack_too_large"))))
+    }
     case "GET members": return json({ members: HubFs.listMembers(caller, project) })
     case "PUT members/:id": {
       const role = choice(readJson(request), "role", ["maintainer", "contributor", "viewer"] as const) ?? throw invalid("role", "role is maintainer, contributor or viewer.")
@@ -236,6 +239,12 @@ function ranged(bytes: Uint8Array, range: string | null, headers: Readonly<Recor
   const end = asked[1] === "" || asked[2] === "" ? size - 1 : Math.min(size - 1, Number(asked[2]))
   if (start > end) throw new FsError({ code: "range_not_satisfiable", message: "That range is outside the file.", details: { size } })
   return sync((b, h, from, to, n) => new Response(b.slice(from, to + 1), { status: 206, headers: { ...h, "content-range": `bytes ${from}-${to}/${n}` } }), bytes, all, start, end, size)
+}
+
+/** What to hold of the memory budget: the size a request declares, or all it may send. */
+export function bodySize(request: Request, limit: number): number {
+  const declared = Number(request.headers.get("content-length") ?? limit)
+  return declared >= 0 && declared <= limit ? declared : limit
 }
 
 export function readBody(request: Request, limit: number, code: FsErrorCode): Uint8Array!FsError! {

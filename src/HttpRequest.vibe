@@ -9,7 +9,8 @@ export interface HubHttpOptions {
 }
 
 export const DEFAULT_MAX_HTTP_BODY_BYTES = 128 * 1024 * 1024
-const MAX_DISCARDED_BYTES = 100 * 1024 * 1024
+/** What a refused client may still send before its connection is cut. */
+export const MAX_DISCARDED_BYTES = 100 * 1024 * 1024
 
 export function readBoundedBodyBytes(request: Request, maxBytes: number, operation: string): Uint8Array!HubStorageError {
   return try(

@@ -27,6 +27,8 @@ export interface FsLimits {
   readonly commitBytes: number
   readonly packInflatedBytes: number
   readonly deltaPackInflatedBytes: number
+  /** Request bodies and batch replies held in memory at once. Others wait. */
+  readonly bytesAtOnce: number
   readonly batchBlobs: number
   readonly batchBytes: number
   readonly missingOids: number
@@ -45,6 +47,7 @@ export const DEFAULT_FS_LIMITS: FsLimits = {
   commitBytes: 1024 * 1024,
   packInflatedBytes: 256 * 1024 * 1024,
   deltaPackInflatedBytes: 48 * 1024 * 1024,
+  bytesAtOnce: 512 * 1024 * 1024,
   batchBlobs: 512,
   batchBytes: 16 * 1024 * 1024,
   missingOids: 10_000,

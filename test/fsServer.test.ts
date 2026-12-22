@@ -1,14 +1,90 @@
-/** What the server does on its own: answer for its own bugs, and flush what it saved. */
+/** What the server does on its own: answer for its own bugs, hold a bounded amount of memory, and flush what it saved. */
 import * as nodeFs from "node:fs"
+import * as nodeHttp from "node:http"
 import { createRequire, syncBuiltinESMExports } from "node:module"
 import * as nodePath from "node:path"
+import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Fiber from "effect/Fiber"
 import { afterAll, describe, expect, it } from "vitest"
 import { Hub, HubFs, PackStore, PackStoreDisk, startNodeHubServer } from "../src/index.ts"
 import { openHubSqlite } from "../src/internal/sqlite.ts"
 import { call, removeTempDirs, SECRET, startHub, tempDir, token } from "./support/fsHarness.ts"
+import { openFs, Stores } from "./support/fsWorld.ts"
 
 afterAll(removeTempDirs)
+
+describe("uploads at once", () => {
+  const setup = async () => {
+    const fs = await openFs(new Stores(), { bytesAtOnce: 400, packBytes: 100 })
+    for (const actor of ["ada", "bob", "cal", "dee", "eli"]) await Effect.runPromise(fs.createProject({ actor }, { project: `${actor}/p`, requestId: "p" }))
+    const gate = Deferred.makeUnsafe<void>()
+    const running: Array<string> = []
+    const start = (actor: string, bytes: number, project = `${actor}/p`) => Effect.runFork(fs.reserve({ actor }, project, bytes, Effect.andThen(Effect.sync(() => void running.push(actor)), Deferred.await(gate))))
+    const settle = () => new Promise((resolve) => setTimeout(resolve, 30))
+    return { fs, gate, running, start, settle }
+  }
+  it("wait for room, and take it as soon as one ends or is given up", async () => {
+    const { gate, running, start, settle } = await setup()
+    const held = ["ada", "bob", "cal", "dee"].map((actor) => start(actor, 100))
+    const waiting = start("eli", 100)
+    await settle()
+    expect(running).toEqual(["ada", "bob", "cal", "dee"])
+    await Effect.runPromise(Fiber.interrupt(held[0]!))
+    await settle()
+    expect(running).toEqual(["ada", "bob", "cal", "dee", "eli"])
+    Effect.runSync(Deferred.succeed(gate, undefined))
+    await Effect.runPromise(Fiber.join(waiting))
+  })
+  it("leave room for others when one person starts many", async () => {
+    const { gate, running, start, settle } = await setup()
+    const many = Array.from({ length: 20 }, () => start("ada", 50))
+    await settle()
+    expect(running).toEqual(["ada", "ada"])
+    start("bob", 100)
+    await settle()
+    expect(running).toEqual(["ada", "ada", "bob"])
+    Effect.runSync(Deferred.succeed(gate, undefined))
+    for (const fiber of many) await Effect.runPromise(Fiber.join(fiber))
+  })
+  it("are refused without waiting when the caller may not upload there", async () => {
+    const { running, start, settle } = await setup()
+    for (const actor of ["ada", "bob", "cal", "dee"]) start(actor, 100)
+    await settle()
+    const refused = await Effect.runPromise(Effect.flip(Fiber.join(start("eli", 100, "ada/p"))))
+    expect(refused).toMatchObject({ code: "project_not_found" })
+    expect(running).toHaveLength(4)
+  })
+})
+
+describe("a refused upload", () => {
+  it("leaves its connection ready for the next request, whether or not the body was read", async () => {
+    const hub = await startHub({ dir: tempDir() })
+    const { hostname, port } = new URL(hub.url)
+    const agent = new nodeHttp.Agent({ keepAlive: true, maxSockets: 1 })
+    const send = (method: string, path: string, body?: Buffer) =>
+      new Promise<[number | undefined, boolean]>((resolve, reject) => {
+        const request = nodeHttp.request({ hostname, port, method, path, agent, headers: body === undefined ? {} : { "content-length": body.length } }, (response) => {
+          response.resume()
+          response.on("end", () => resolve([response.statusCode, request.reusedSocket]))
+        })
+        request.on("error", reject)
+        request.setTimeout(3_000, () => request.destroy(new Error(`no answer to ${method} ${path}`)))
+        request.end(body)
+      })
+    await send("GET", "/v1/health")
+    // Node's client drops a connection whose answer comes before all of a large body is sent, so 8 MB is only answered.
+    for (const [size, reused] of [[1_000, true], [300_000, true], [8_000_000, false]] as const) {
+      for (const [path, status] of [["/v1/fs/projects/ada/p/packs", 401], ["/v1/git/ada/p.git/git-receive-pack", 401], ["/v1/repos/ada/p/commits", 401]] as const) {
+        expect([path, size, (await send("POST", path, Buffer.alloc(size)))[0]]).toEqual([path, size, status])
+        const [next, same] = await send("GET", "/v1/health")
+        expect([path, size, next, same || !reused]).toEqual([path, size, 200, true])
+      }
+    }
+    agent.destroy()
+    await hub.close()
+  })
+})
 
 describe("a bug inside", () => {
   it("is answered in fixed words, and its own words stay inside", async () => {

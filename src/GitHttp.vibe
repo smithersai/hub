@@ -170,7 +170,15 @@ interface RefCommand {
 }
 
 function receivePack(request: Request, caller: FsCaller, project: string): Response!FsFailure!HubFs {
-  const body = readGitBody(request, HubFs().limits.packBytes + COMMAND_BYTES)
+  const limit = HubFs().limits.packBytes + COMMAND_BYTES
+  const declared = Number(request.headers.get("content-length") ?? limit)
+  // A gzipped body can be as large as the limit once unpacked, whatever it declares.
+  const size = request.headers.get("content-encoding") === "gzip" || !(declared <= limit) ? limit : declared
+  return HubFs.reserve(caller, project, size, receive(request, caller, project, limit))
+}
+
+function receive(request: Request, caller: FsCaller, project: string, limit: number): Response!FsFailure!HubFs {
+  const body = readGitBody(request, limit)
   const { lines, rest } = try((b, read) => read(b), () => badRequest(), body, readUntilFlush)
   // Before a large push Git sends an empty request to check that it is signed in.
   if (lines.length === 0) {
