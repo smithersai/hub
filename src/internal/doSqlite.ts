@@ -46,7 +46,19 @@ export function makeDurableSqlExecutor(storage: DurableSqlStorage): SqlExecutor 
       return read(ns, key)
     },
     async getMany(ns, keys) {
-      return keys.map((key) => read(ns, key))
+      if (!ready || keys.length === 0) return keys.map(() => undefined)
+      if (keys.length === 1) return [read(ns, keys[0]!)]
+      const unique = [...new Set(keys)]
+      const found = new Map<string, string>()
+      // Cloudflare Durable Object SQLite allows up to 100 bound parameters per query (1 for `ns` + 90 keys).
+      const CHUNK = 90
+      for (let at = 0; at < unique.length; at += CHUNK) {
+        const slice = unique.slice(at, at + CHUNK)
+        const placeholders = slice.map(() => "?").join(",")
+        const rows = sql.exec(`SELECT k, v FROM hub_kv WHERE ns = ? AND k IN (${placeholders})`, ns, ...slice).toArray()
+        for (const row of rows) found.set(String(row["k"]), String(row["v"]))
+      }
+      return keys.map((key) => found.get(key))
     },
     async put(ns, key, value) {
       set(ns, key, value)

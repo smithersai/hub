@@ -57,7 +57,7 @@ import {
 import { hashFile, readFileRange } from "./gitFile.ts"
 import { randomBytes } from "node:crypto"
 import { crc32 } from "node:zlib"
-import { copyEntries, externalBases, inflateExact, type PackedObject, packWithoutDeltas, type RawObject, scanPack, writePack } from "./gitPack.ts"
+import { copyEntries, externalBases, inflateExact, type PackedObject, packResolved, type RawObject, scanPack, writePack } from "./gitPack.ts"
 
 export type FsFailure = FsError | HubStorageError | HubCorruptionError
 export type FsStores = MetadataStore | PackStore
@@ -204,10 +204,28 @@ export interface TreePair {
  * Visit pairs of trees, at most a thousand rows and `WALK_BYTES` at a time. However large a
  * hostile history is, one group is all that is in memory.
  */
-export function eachTreePair<E, R>(place: Place, pairs: ReadonlyArray<TreePair>, visit: (pairs: ReadonlyArray<TreePair>, trees: ReadonlyMap<string, ReadonlyArray<TreeItem>>) => void!E!R): void!(E | FsFailure)!(R | FsStores) {
+export function eachTreePair<E, R>(
+  place: Place,
+  pairs: ReadonlyArray<TreePair>,
+  visit: (pairs: ReadonlyArray<TreePair>, trees: ReadonlyMap<string, ReadonlyArray<TreeItem>>) => void!E!R,
+  prefetched?: ReadonlyMap<string, ObjectRow>
+): void!(E | FsFailure)!(R | FsStores) {
   for (let at = 0; at < pairs.length; at += BATCH / 2) {
     const part = pairs.slice(at, at + BATCH / 2)
-    const rows = loadRows(place, sync((list) => [...new Set(list.flatMap((p) => (p.old === undefined ? [p.tree] : [p.tree, p.old])))], part))
+    const needed = sync((list, held) => {
+      const ids = [...new Set(list.flatMap((p) => (p.old === undefined ? [p.tree] : [p.tree, p.old])))]
+      return held === undefined ? ids : ids.filter((id) => !held.has(id))
+    }, part, prefetched)
+    const rows: ReadonlyMap<string, ObjectRow> =
+      needed.length === 0 && prefetched !== undefined
+        ? prefetched
+        : prefetched === undefined
+          ? loadRows(place, needed)
+          : sync((base, extra) => {
+              const merged = new Map(base)
+              for (const [k, v] of extra) merged.set(k, v)
+              return merged
+            }, prefetched, loadRows(place, needed))
     // An old tree that is not here proves nothing, so its pair is walked in full.
     const groups = sync((split, list, r, most) => {
       const usable = list.map((p) => (p.old !== undefined && r.get(p.old)?.kind !== "tree" ? { tree: p.tree, old: undefined } : p))
@@ -238,8 +256,8 @@ export function storePack(place: Place, upload: Uint8Array, limits: FsLimits): {
   const scan = try(scanPack, gitData, upload, limits)
   if (scan.deltas.length === 0) return { pack, objects: storeScanned(place, upload, scan.objects) }
   const bases = loadBases(place, sync(externalBases, scan), limits)
-  const whole = try(packWithoutDeltas, gitData, scan, bases, limits)
-  return { pack, objects: storeScanned(place, whole, try(scanPack, gitData, whole, limits).objects) }
+  const resolved = try(packResolved, gitData, scan, bases, limits)
+  return { pack, objects: storeScanned(place, resolved.pack, resolved.objects) }
 }
 
 /** Stored objects that a pack's deltas build on. */
@@ -608,7 +626,7 @@ function verifyTrees(place: Place, start: ReadonlyArray<TreePair>, limits: FsLim
         if (trees.size + files.size > limits.pushObjects) {
           throw new FsError({ code: "push_too_large", message: `A push can add at most ${limits.pushObjects} objects. Push an earlier commit first.`, details: { limit: limits.pushObjects } })
         }
-      })
+      }, rows)
     }
     frontier = next
   }

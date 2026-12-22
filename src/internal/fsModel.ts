@@ -13,6 +13,8 @@ export const NS_OWNER = "fs_owner"
 export const NS_ACCOUNT = "fs_account"
 export const NS_STATE = "fs_state"
 export const NS_BRANCH = "fs_branch"
+/** Secondary index `project:rev36:encodedName` for O(changed) `listBranches({ since })`. */
+export const NS_BRANCH_REV = "fs_branch_rev"
 export const NS_TRASH = "fs_trash"
 export const NS_COMMIT = "fs_commit"
 export const NS_OBJECT = "fs_object"
@@ -94,6 +96,8 @@ export interface ProjectState {
   readonly deletionsSince: number
   readonly requestId: string
   readonly owner: string
+  /** True when `NS_BRANCH_REV` is maintained atomically for every branch write of this project. */
+  readonly revIndex?: true
 }
 
 export interface BranchRow {
@@ -177,6 +181,11 @@ export const NO_USAGE: UsageRow = { uniqueBytes: 0, files: 0, metadataBytes: 0, 
 
 export const memberKey = (actor: string, project: string): string => `${actor}|${project}`
 export const branchKey = (project: string, name: string): string => `${project}:${encodeURIComponent(name)}`
+export const branchRevKey = (project: string, revision: number, name: string): string =>
+  `${project}:${revision.toString(36).padStart(9, "0")}:${encodeURIComponent(name)}`
+/** Exclusive lower bound strictly past every `branchRevKey` at `since` and before `since + 1`. */
+export const branchRevAfter = (project: string, since: number): string =>
+  `${project}:${since.toString(36).padStart(9, "0")};`
 export const objectKey = (account: string, oid: string): string => `${account}/${oid}`
 export const commitKey = (project: string, oid: string): string => `${project}:${oid}`
 export const trashPrefix = (project: string, name: string): string => `${project}:${shortHash(name)}-`

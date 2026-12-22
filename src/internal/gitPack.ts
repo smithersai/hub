@@ -316,11 +316,172 @@ export function writePack(objects: ReadonlyArray<RawObject>): Uint8Array {
  * neither this nor a caller that still names them keeps their bytes in memory with the new pack.
  */
 export function packWithoutDeltas(scan: ScannedPack, external: Map<string, RawObject>, limits: PackLimits): Uint8Array {
-  const whole = resolveDeltas(scan, external, limits)
+  return packResolved(scan, external, limits).pack
+}
+
+interface ResolvedEntry {
+  readonly kind: GitKind
+  readonly bytes: Uint8Array
+  readonly oid?: string
+}
+
+/**
+ * Separate function frame so V8 releases `external` bases and `scan.deltas` from stack roots
+ * before pack deflation allocates output buffers.
+ */
+function resolveForPack(
+  scan: ScannedPack,
+  external: Map<string, RawObject>,
+  limits: PackLimits
+): Array<ResolvedEntry | undefined> {
+  const byAt = new Map<number, ResolvedEntry>()
+  let total = 0
+  let beside = 0
+  for (const base of external.values()) beside += base.bytes.byteLength
+  for (const entry of scan.deltas) beside += entry.delta.byteLength
+
+  const waiting = new Map<number | string, Array<DeltaEntry>>()
+  for (const entry of scan.deltas) {
+    const base = entry.baseAt ?? entry.baseOid!
+    const list = waiting.get(base)
+    if (list === undefined) waiting.set(base, [entry])
+    else list.push(entry)
+  }
+  const ready: Array<readonly [number | string, RawObject]> = []
+  for (const [oid, base] of external) {
+    if (waiting.has(oid)) ready.push([oid, base])
+  }
   external.clear()
+
+  for (const entry of scan.objects) {
+    const bytes = entry.bytes ?? inflateExact(scan.pack.subarray(entry.offset, entry.offset + entry.length), entry.size).data
+    const object = { kind: entry.kind, bytes, oid: entry.oid }
+    byAt.set(entry.start, object)
+    if (waiting.has(entry.start)) ready.push([entry.start, object])
+    if (waiting.has(entry.oid)) ready.push([entry.oid, object])
+    total += entry.size
+  }
+  let left = scan.deltas.length
   scan.objects.length = 0
   scan.deltas.length = 0
-  return writePack(whole)
+
+  while (ready.length > 0) {
+    const [key, base] = ready.pop()!
+    const list = waiting.get(key)
+    if (list === undefined) continue
+    waiting.delete(key)
+    for (const entry of list) {
+      const bytes = applyDelta(base.bytes, entry.delta, limits.objectBytes)
+      total += bytes.byteLength
+      if (total > limits.deltaPackInflatedBytes) throw tooInflated(limits.deltaPackInflatedBytes, true)
+      if (beside + total > 2 * limits.deltaPackInflatedBytes) {
+        throw new GitDataError("pack_too_large", "The deltas in this pack and the files they build on are too large to hold together. Send smaller packs, or packs without deltas.", { limit: 2 * limits.deltaPackInflatedBytes, actual: beside + total })
+      }
+      left -= 1
+      const oid = hashObject(base.kind, bytes)
+      const object = { kind: base.kind, bytes, oid }
+      byAt.set(entry.at, object)
+      if (waiting.has(entry.at)) ready.push([entry.at, object])
+      if (waiting.has(oid)) ready.push([oid, object])
+    }
+  }
+  if (left > 0) {
+    const oid = [...waiting.keys()].find((key) => typeof key === "string")
+    throw new GitDataError("invalid_pack", "A delta's base object is in neither the pack nor this project.", oid !== undefined ? { oid } : {})
+  }
+  return [...byAt.values()]
+}
+
+function writeResolvedPack(resolved: Array<ResolvedEntry | undefined>): { readonly pack: Uint8Array; readonly objects: Array<PackedObject> } {
+  const count = resolved.length
+  // Single-object fast path (common for large delta blobs): deflate first, release uncompressed
+  // bytes before allocating the output pack so we never hold bytes + zbytes + out simultaneously.
+  if (count === 1) {
+    const obj = resolved[0]!
+    resolved[0] = undefined
+    const { kind, bytes } = obj
+    const oid = obj.oid ?? hashObject(kind, bytes)
+    const size = bytes.byteLength
+    const sha256 = kind === "blob" ? sha256Hex(bytes) : undefined
+    const hdr = entryHeader(kind, size)
+    const zbytes = nodeZlib.deflateSync(bytes, { level: 1, chunkSize: deflateBound(size) })
+    const crc = nodeZlib.crc32(zbytes)
+    const keepBytes = kind !== "blob" ? bytes : undefined
+    const out = Buffer.allocUnsafe(HEADER + hdr.byteLength + zbytes.byteLength + TRAILER)
+    out.write("PACK", 0, "latin1")
+    out.writeUInt32BE(2, 4)
+    out.writeUInt32BE(1, 8)
+    out.set(hdr, HEADER)
+    const offset = HEADER + hdr.byteLength
+    out.set(zbytes, offset)
+    const end = offset + zbytes.byteLength
+    out.set(nodeCrypto.createHash("sha1").update(out.subarray(0, end)).digest(), end)
+    return {
+      pack: out,
+      objects: [{
+        oid,
+        kind,
+        size,
+        ...(sha256 !== undefined ? { sha256 } : {}),
+        offset,
+        length: zbytes.byteLength,
+        crc,
+        ...(keepBytes !== undefined ? { bytes: keepBytes } : {})
+      }]
+    }
+  }
+
+  let bound = HEADER + TRAILER
+  for (let i = 0; i < count; i++) bound += deflateBound(resolved[i]!.bytes.byteLength)
+  const out = Buffer.allocUnsafe(bound)
+  out.write("PACK", 0, "latin1")
+  out.writeUInt32BE(2, 4)
+  out.writeUInt32BE(count, 8)
+  let at = HEADER
+  const objects: Array<PackedObject> = new Array(count)
+  for (let i = 0; i < count; i++) {
+    const obj = resolved[i]!
+    resolved[i] = undefined
+    const { kind, bytes } = obj
+    const oid = obj.oid ?? hashObject(kind, bytes)
+    const size = bytes.byteLength
+    const sha256 = kind === "blob" ? sha256Hex(bytes) : undefined
+    const hdr = entryHeader(kind, size)
+    out.set(hdr, at)
+    at += hdr.byteLength
+    const offset = at
+    const zbytes = nodeZlib.deflateSync(bytes, { level: 1, chunkSize: deflateBound(size) })
+    const crc = nodeZlib.crc32(zbytes)
+    out.set(zbytes, at)
+    at += zbytes.byteLength
+    objects[i] = {
+      oid,
+      kind,
+      size,
+      ...(sha256 !== undefined ? { sha256 } : {}),
+      offset,
+      length: zbytes.byteLength,
+      crc,
+      ...(kind !== "blob" ? { bytes } : {})
+    }
+  }
+  const trailer = nodeCrypto.createHash("sha1").update(out.subarray(0, at)).digest()
+  out.set(trailer, at)
+  at += TRAILER
+  return { pack: out.subarray(0, at), objects }
+}
+
+/**
+ * Resolve every delta in `scan`, deflate each object directly into a pack without deltas, and
+ * return both the pack and its verified `PackedObject` list in a single pass.
+ */
+export function packResolved(
+  scan: ScannedPack,
+  external: Map<string, RawObject>,
+  limits: PackLimits
+): { readonly pack: Uint8Array; readonly objects: Array<PackedObject> } {
+  const resolved = resolveForPack(scan, external, limits)
+  return writeResolvedPack(resolved)
 }
 
 /** A pack of some of another's whole entries, copied without inflating. All of them is the source itself. */
@@ -333,16 +494,29 @@ export function copyEntries(
     for (const object of objects) at.set(object.oid, { offset: object.offset, length: object.length })
     return { pack: source, at }
   }
-  const parts: Array<Uint8Array> = [packHeader(objects.length)]
-  let offset = HEADER
-  for (const object of objects) {
+  const headers: Array<Uint8Array> = new Array(objects.length)
+  let total = HEADER + TRAILER
+  for (let i = 0; i < objects.length; i++) {
+    const object = objects[i]!
     const header = entryHeader(object.kind, object.size)
-    parts.push(header, source.subarray(object.offset, object.offset + object.length))
-    offset += header.byteLength
-    at.set(object.oid, { offset, length: object.length })
-    offset += object.length
+    headers[i] = header
+    total += header.byteLength + object.length
   }
-  const hash = nodeCrypto.createHash("sha1")
-  for (const part of parts) hash.update(part)
-  return { pack: Buffer.concat([...parts, hash.digest()]), at }
+  const out = Buffer.allocUnsafe(total)
+  out.write("PACK", 0, "latin1")
+  out.writeUInt32BE(2, 4)
+  out.writeUInt32BE(objects.length, 8)
+  let pos = HEADER
+  for (let i = 0; i < objects.length; i++) {
+    const object = objects[i]!
+    const header = headers[i]!
+    out.set(header, pos)
+    pos += header.byteLength
+    const start = pos
+    out.set(source.subarray(object.offset, object.offset + object.length), pos)
+    pos += object.length
+    at.set(object.oid, { offset: start, length: object.length })
+  }
+  out.set(nodeCrypto.createHash("sha1").update(out.subarray(0, pos)).digest(), pos)
+  return { pack: out, at }
 }

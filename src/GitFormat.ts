@@ -30,9 +30,8 @@ function hexToBytes(hex: string): Uint8Array {
 }
 
 export function gitObjectHash(type: "blob" | "tree" | "commit", payload: Uint8Array): string {
-  const header = encoder.encode(`${type} ${payload.byteLength}\0`)
   const h = nodeCrypto.createHash("sha1")
-  h.update(header)
+  h.update(`${type} ${payload.byteLength}\0`)
   h.update(payload)
   return h.digest("hex")
 }

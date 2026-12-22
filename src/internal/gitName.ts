@@ -23,7 +23,28 @@ function isHashedModules(name: string): boolean {
 }
 
 export function isRefusedName(name: string, symlink: boolean): boolean {
-  if (name === "." || name === ".." || name.includes("\\")) return true
+  const len = name.length
+  if (len === 0) return false
+  if (len <= 2 && (name === "." || name === "..")) return true
+  // Fast path: pure ASCII with no backslash and a leading byte that cannot start `.git`, `git~1`,
+  // `.gitmodules`, `gitmod~[1-4]`, or a hashed `.gitmodules` short name (`gi7eba` prefix + `~`).
+  let nonAscii = false
+  for (let i = 0; i < len; i++) {
+    const code = name.charCodeAt(i)
+    if (code === 0x5c) return true
+    if (code >= 0x80) {
+      nonAscii = true
+      break
+    }
+  }
+  if (!nonAscii) {
+    const c0 = name.charCodeAt(0)
+    if (c0 !== 0x2e && c0 !== 0x67 && c0 !== 0x47 && (!symlink || c0 !== 0x7e)) return false
+    const plain = lower(name)
+    if (plain === ".git" || NTFS_GIT.test(plain)) return true
+    return symlink && (plain === ".gitmodules" || NTFS_MODULES.test(plain) || isHashedModules(plain))
+  }
+  if (name.includes("\\")) return true
   const plain = lower(name)
   const hfs = lower(name.replace(HFS_IGNORED, ""))
   if (hfs === ".git" || NTFS_GIT.test(plain)) return true

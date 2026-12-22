@@ -11,7 +11,8 @@
  *    `epoch` there, which makes a push that verified earlier verify again.
  */
 import { createHash } from "node:crypto"
-import { FsError, HubStorageError } from "./Errors.vibe"
+import { crc32 } from "node:zlib"
+import { FsError, HubCorruptionError, HubStorageError } from "./Errors.vibe"
 import { type FsDirectory, makeFsDirectory } from "./FsDirectory.vibe"
 import { type MetadataRow, MetadataStore, type MetadataTransaction, type RepoRecord, type RepoRole } from "./MetadataStore.vibe"
 import { PackStore } from "./PackStore.vibe"
@@ -19,6 +20,8 @@ import { canWriteRef } from "./internal/refPolicy.ts"
 import {
   addUsage,
   branchKey,
+  branchRevAfter,
+  branchRevKey,
   type BranchRow,
   byPosition,
   coalesce,
@@ -41,6 +44,7 @@ import {
   NS_ACCOUNT,
   NS_ACL,
   NS_BRANCH,
+  NS_BRANCH_REV,
   NS_COMMIT,
   NS_OBJECT,
   NS_PACK,
@@ -423,6 +427,14 @@ function branchWrite(project: string, row: BranchRow): { namespace: string; key:
   return { namespace: NS_BRANCH, key: branchKey(project, row.name), valueJson: jsonOf(row) }
 }
 
+function branchRevWrite(project: string, row: BranchRow): { namespace: string; key: string; valueJson: string } {
+  return { namespace: NS_BRANCH_REV, key: branchRevKey(project, row.revision, row.name), valueJson: "" }
+}
+
+function branchRevDelete(project: string, row: BranchRow): { namespace: string; key: string } {
+  return { namespace: NS_BRANCH_REV, key: branchRevKey(project, row.revision, row.name) }
+}
+
 function commitWrites(project: string, rows: ReadonlyMap<string, CommitRow>): MetadataTransaction["writes"] {
   return [...rows].map(([oid, row]) => ({ namespace: NS_COMMIT, key: commitKey(project, oid), valueJson: jsonOf(row) }))
 }
@@ -492,25 +504,63 @@ function treeOf(place: Place, oid: string): string!FsFailure!FsStores {
   return sync((parse, b) => parse(b).tree, parseCommit, bytes)
 }
 
-function listInto(place: Place, tree: string, prefix: string, after: ReadonlyArray<string>, deep: boolean, page: Page<ListedEntry>): void!FsFailure!FsStores {
-  const all = loadTrees(place, [tree]).get(tree)!
+interface PendingListedEntry {
+  path: string
+  mode: number
+  oid: string
+}
+
+function listInto(
+  place: Place,
+  tree: string,
+  prefix: string,
+  after: ReadonlyArray<string>,
+  deep: boolean,
+  page: Page<PendingListedEntry>,
+  treeCache: Map<string, ReadonlyArray<TreeItem>>
+): void!FsFailure!FsStores {
+  let all = treeCache.get(tree)
+  if (all === undefined) {
+    all = loadTrees(place, [tree]).get(tree)!
+    sync((c, k, v) => { c.set(k, v) }, treeCache, tree, all)
+  }
   // Names are unique in a tree, so the cursor is found by position, not by comparing.
   const found = after.length === 0 ? -1 : all.findIndex((item) => item.name === after[0])
   if (after.length > 0 && found < 0) throw invalidRequest("after", "The page cursor is not a path in this folder.")
-  const items = found < 0 ? all : all.slice(found)
-  const window = items.slice(0, page.most + 1)
-  const rows = loadRows(place, window.filter((item) => !isTreeMode(item.mode) && !isSubmoduleMode(item.mode)).map((item) => item.oid))
-  for (let i = 0; i < items.length; i++) {
-    const item = items[i]!
+  const start = found < 0 ? 0 : found
+  // Prefetch a bounded wave of immediate child trees when deep-listing a large page.
+  if (deep) {
+    const remaining = page.most - page.rows.length
+    const prefetchCap = Math.min(64, Math.floor(remaining / 4))
+    if (prefetchCap > 1) {
+      const subOids = sync((list, from, cap, cache, isDir) => {
+        const out: Array<string> = []
+        const seen = new Set<string>()
+        for (let i = from; i < list.length && out.length < cap; i++) {
+          const item = list[i]!
+          if (isDir(item.mode) && !cache.has(item.oid) && !seen.has(item.oid)) {
+            seen.add(item.oid)
+            out.push(item.oid)
+          }
+        }
+        return out
+      }, all, start, prefetchCap, treeCache, isTreeMode)
+      if (subOids.length > 1) {
+        const batch = loadTrees(place, subOids) catch () => undefined
+        if (batch !== undefined) sync((c, m) => { for (const [k, v] of m) c.set(k, v) }, treeCache, batch)
+      }
+    }
+  }
+  for (let i = start; i < all.length; i++) {
+    const item = all[i]!
     const path = `${prefix}${item.name}`
-    const onCursor = i === 0 && found >= 0
+    const onCursor = i === start && found >= 0
     if (!onCursor) {
-      const row = rows.get(item.oid)
       if (isPathTooLong(path)) throw pathTooLong(path)
-      page.add({ path, mode: item.mode, oid: item.oid, size: row?.size ?? 0, sha256: row?.sha256 }, entryBytes(path))
+      page.add({ path, mode: item.mode, oid: item.oid }, entryBytes(path))
     }
     if (page.more) return
-    if (deep && isTreeMode(item.mode)) listInto(place, item.oid, `${path}/`, onCursor ? after.slice(1) : [], deep, page)
+    if (deep && isTreeMode(item.mode)) listInto(place, item.oid, `${path}/`, onCursor ? after.slice(1) : [], deep, page, treeCache)
     if (page.more) return
   }
 }
@@ -687,7 +737,7 @@ function createProject(
     topology.directory.addProject(input.project, owner)
     const now = Clock.currentTimeMillis()
     const repo: RepoRecord = { id: input.project, org: account, name, defaultBranch, visibility: input.visibility ?? "private", createdAt: now, format: "git" }
-    const state: ProjectState = { revision: 0, branches: 0, epoch: 0, deletionsSince: 0, requestId: input.requestId, owner: caller.actor }
+    const state: ProjectState = { revision: 0, branches: 0, epoch: 0, deletionsSince: 0, requestId: input.requestId, owner: caller.actor, revIndex: true }
     const created = MetadataStore.atomic({
       checks: [
         { namespace: NS_ACCOUNT, key: account, expectedJson: accountRaw },
@@ -771,25 +821,56 @@ function listBranches(caller: FsCaller, project: string, input: FsPage & { since
   const since = reset || input.since === undefined ? -1 : input.since
   const most = clampLimit(input.limit, limits.pageRows)
   const prefix = `${project}:`
-  const rows: Array<BranchRow> = []
-  let after = input.after === undefined ? undefined : `${prefix}${input.after}`
-  for (;;) {
-    const page = MetadataStore.scan(NS_BRANCH, { prefix, after, limit: 1_000 })
-    sync((list, out, least) => {
-      for (const item of list) {
-        const row = JSON.parse(item.valueJson) as BranchRow
-        if (row.revision > least) out.push(row)
+  let shown: Array<BranchRow>
+  let hasMore = false
+  if (since >= 0 && state.revIndex === true && state.revision - since <= 10_000) {
+    // O(changed) scan via the revision secondary index instead of scanning every branch in the project.
+    const changedEnc: Array<string> = []
+    if (since < state.revision) {
+      let revAfter: string | undefined = branchRevAfter(project, since)
+      for (;;) {
+        const page = MetadataStore.scan(NS_BRANCH_REV, { prefix, after: revAfter, limit: 1_000 })
+        sync((list, out, skip, cursor) => {
+          for (const item of list) {
+            const enc = item.key.slice(skip)
+            if (cursor === undefined || enc > cursor) out.push(enc)
+          }
+        }, page, changedEnc, prefix.length + 10, input.after)
+        if (page.length < 1_000) break
+        revAfter = page[page.length - 1]!.key
       }
-    }, page, rows, since)
-    if (page.length < 1_000 || rows.length > most) break
-    after = page[page.length - 1]!.key
+    }
+    const ordered = sync((list) => list.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), changedEnc)
+    hasMore = ordered.length > most
+    const wanted = ordered.slice(0, most)
+    const raws = wanted.length === 0 ? [] : MetadataStore.getMany(NS_BRANCH, wanted.map((enc) => `${prefix}${enc}`))
+    shown = sync((values) => {
+      const out: Array<BranchRow> = []
+      for (const raw of values) if (raw !== undefined) out.push(JSON.parse(raw) as BranchRow)
+      return out
+    }, raws)
+  } else {
+    const rows: Array<BranchRow> = []
+    let after = input.after === undefined ? undefined : `${prefix}${input.after}`
+    for (;;) {
+      const page = MetadataStore.scan(NS_BRANCH, { prefix, after, limit: 1_000 })
+      sync((list, out, least) => {
+        for (const item of list) {
+          const row = JSON.parse(item.valueJson) as BranchRow
+          if (row.revision > least) out.push(row)
+        }
+      }, page, rows, since)
+      if (page.length < 1_000 || rows.length > most) break
+      after = page[page.length - 1]!.key
+    }
+    hasMore = rows.length > most
+    shown = rows.slice(0, most)
   }
-  const shown = rows.slice(0, most)
   const bases = sync((list) => [...new Set(list.flatMap((row) => (row.baseBranch === null ? [] : [row.baseBranch])))], shown)
-  const baseRaws = MetadataStore.getMany(NS_BRANCH, bases.map((name) => branchKey(project, name)))
+  const baseRaws = bases.length === 0 ? [] : MetadataStore.getMany(NS_BRANCH, bases.map((name) => branchKey(project, name)))
   const heads = sync((names, raws) => new Map(names.flatMap((name, i) => (raws[i] === undefined ? [] : [[name, (JSON.parse(raws[i]!) as BranchRow).head] as const]))), bases, baseRaws)
   const gone: Array<string> = []
-  if (since >= 0 && input.after === undefined) {
+  if (since >= 0 && since < state.revision && input.after === undefined) {
     scanAll(NS_TRASH, prefix, (page) => {
       sync((list, out, least) => {
         for (const item of list) {
@@ -799,14 +880,14 @@ function listBranches(caller: FsCaller, project: string, input: FsPage & { since
       }, page, gone, since)
     })
   }
-  const back = MetadataStore.getMany(NS_BRANCH, gone.map((name) => branchKey(project, name)))
+  const back = gone.length === 0 ? [] : MetadataStore.getMany(NS_BRANCH, gone.map((name) => branchKey(project, name)))
   return {
     project,
     revision: state.revision,
     reset,
     deleted: gone.filter((_, i) => back[i] === undefined),
     branches: shown.map((row) => present(row, row.baseBranch === null ? undefined : heads.get(row.baseBranch))),
-    next: rows.length > most ? encodeURIComponent(shown[shown.length - 1]!.name) : null
+    next: hasMore ? encodeURIComponent(shown[shown.length - 1]!.name) : null
   }
 }
 
@@ -873,7 +954,7 @@ function createBranch(
     }
     return {
       state: { ...state, revision: row.revision, branches: state.branches + 1 },
-      writes: [branchWrite(project, row), ...commitWrites(project, rows)],
+      writes: [branchWrite(project, row), ...(state.revIndex === true ? [branchRevWrite(project, row)] : []), ...commitWrites(project, rows)],
       result: { created: true, branch: present(row, baseBranch === null ? undefined : (baseBranch === main || "branch" in from) ? (loadBranch(project, baseBranch)?.head) : undefined) }
     }
   })
@@ -939,9 +1020,11 @@ function push(
       state: { ...state, revision: next.revision, branches: state.branches + (row === undefined ? 1 : 0) },
       writes: [
         branchWrite(project, next),
+        ...(state.revIndex === true ? [branchRevWrite(project, next)] : []),
         ...commitWrites(project, rows),
         ...(forward || row === undefined ? [] : [trashWrite(project, trashRow(row, "replaced", next.revision, now, limits.trashDays))])
       ],
+      deletes: state.revIndex === true && row !== undefined ? [branchRevDelete(project, row)] : [],
       result: { applied: true, previousHead: current, branch: present(next, base?.head) }
     }
   })
@@ -1029,7 +1112,8 @@ function update(
     const next: BranchRow = { ...row, head, tree: treeAt(project, rows, head), baseCommit: onto, updatedAt: now, revision: state.revision + 1 }
     return {
       state: { ...state, revision: next.revision },
-      writes: [branchWrite(project, next), ...commitWrites(project, rows)],
+      writes: [branchWrite(project, next), ...(state.revIndex === true ? [branchRevWrite(project, next)] : []), ...commitWrites(project, rows)],
+      deletes: state.revIndex === true ? [branchRevDelete(project, row)] : [],
       result: { status, previousHead: row.head, branch: present(next, onto) }
     }
   })
@@ -1065,7 +1149,7 @@ function deleteBranch(caller: FsCaller, project: string, name: string, expectedH
     return {
       state: { ...state, revision, branches: state.branches - 1 },
       writes: [trashWrite(project, entry)],
-      deletes: [{ namespace: NS_BRANCH, key: branchKey(project, name) }],
+      deletes: [{ namespace: NS_BRANCH, key: branchKey(project, name) }, ...(state.revIndex === true ? [branchRevDelete(project, row)] : [])],
       result: presentTrash(entry)
     }
   })
@@ -1109,7 +1193,7 @@ function restoreBranch(caller: FsCaller, project: string, id: string, as: string
     const row: BranchRow = { ...entry.branch, name, updatedAt: now, revision: state.revision + 1, restoredFrom: id }
     return {
       state: { ...state, revision: row.revision, branches: state.branches + 1, deletionsSince: name === entry.branch.name ? state.deletionsSince : state.revision + 1 },
-      writes: [branchWrite(project, row)],
+      writes: [branchWrite(project, row), ...(state.revIndex === true ? [branchRevWrite(project, row)] : [])],
       deletes: [{ namespace: NS_TRASH, key: `${project}:${id}` }],
       result: presentBranch(project, row)
     }
@@ -1216,9 +1300,26 @@ function listTrash(caller: FsCaller, project: string, page: FsPage, limits: FsLi
 
 function readTree(caller: FsCaller, project: string, oid: string, input: FsPage & { depth: "1" | "all" }, limits: FsLimits): Uint8Array!FsFailure!FsStores {
   const { place } = openGit(caller, project)
-  const page = sync((most, bytes) => new Page<ListedEntry>(most, bytes), clampLimit(input.limit, limits.pageEntries), limits.pageBytes)
-  listInto(place, treeOf(place, oid), "", input.after === undefined ? [] : input.after.split("/"), input.depth === "all", page)
-  return sync(encodeListing, page.rows, page.more)
+  const page = sync((most, bytes) => new Page<PendingListedEntry>(most, bytes), clampLimit(input.limit, limits.pageEntries), limits.pageBytes)
+  const treeCache = sync(() => new Map<string, ReadonlyArray<TreeItem>>())
+  listInto(place, treeOf(place, oid), "", input.after === undefined ? [] : input.after.split("/"), input.depth === "all", page, treeCache)
+  const blobOids = sync((list, isDir, isSub) => {
+    const seen = new Set<string>()
+    for (const item of list) {
+      if (!isDir(item.mode) && !isSub(item.mode)) seen.add(item.oid)
+    }
+    return [...seen]
+  }, page.rows, isTreeMode, isSubmoduleMode)
+  const rows = blobOids.length === 0 ? sync(() => new Map<string, ObjectRow>()) : loadRows(place, blobOids)
+  return sync((pending, r, more, encode) => {
+    const entries: Array<ListedEntry> = new Array(pending.length)
+    for (let i = 0; i < pending.length; i++) {
+      const item = pending[i]!
+      const row = r.get(item.oid)
+      entries[i] = { path: item.path, mode: item.mode, oid: item.oid, size: row?.size ?? 0, sha256: row?.sha256 }
+    }
+    return encode(entries, more)
+  }, page.rows, rows, page.more, encodeListing)
 }
 
 function readBlobs(caller: FsCaller, project: string, oids: ReadonlyArray<string>, limits: FsLimits): ReadonlyArray<FsBlob>!FsFailure!FsStores {
@@ -1388,18 +1489,56 @@ interface PackItems {
   large: ReadonlyArray<{ oid: string; size: number; parts: ReadonlyArray<FilePart> }>
 }
 
+const PACK_TYPE: Readonly<Record<GitKind, number>> = { commit: 1, tree: 2, blob: 3, tag: 4 }
+
 /** A complete Git pack: stored zlib streams are checked and copied, never inflated. */
 function* packStream(place: Place, items: PackItems) {
   const hash = sync(() => createHash("sha1"))
   yield sync((h, make, n) => { const b = make(n); h.update(b); return b }, hash, packHeader, items.small.length + items.large.length)
   for (const range of coalesce(items.small)) {
     const bytes = PackStore.read(place.account, range.pack, range.offset, range.length)
-    for (const item of range.items) checkStream(item.oid, item.crc, bytes.subarray(item.offset - range.offset, item.offset - range.offset + item.length))
-    yield sync((h, b, r, header) => {
-      const out = Buffer.concat(r.items.flatMap((item) => [header(item.kind, item.size), b.subarray(item.offset - r.offset, item.offset - r.offset + item.length)]))
-      h.update(out)
-      return out as Uint8Array
-    }, hash, bytes, range, entryHeader)
+    yield try(
+      (h, b, r, types, checksum) => {
+        const list = r.items
+        let total = 0
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i]!
+          let hlen = 1
+          let rest = Math.floor(item.size / 16)
+          while (rest > 0) {
+            hlen++
+            rest = Math.floor(rest / 128)
+          }
+          total += hlen + item.length
+        }
+        const out = Buffer.allocUnsafe(total)
+        let pos = 0
+        for (let i = 0; i < list.length; i++) {
+          const item = list[i]!
+          const start = item.offset - r.offset
+          const slice = b.subarray(start, start + item.length)
+          if (checksum(slice) !== item.crc) throw new Error(item.oid)
+          let rest = Math.floor(item.size / 16)
+          let byte = (types[item.kind] << 4) | (item.size % 16)
+          while (rest > 0) {
+            out[pos++] = byte | 0x80
+            byte = rest % 128
+            rest = Math.floor(rest / 128)
+          }
+          out[pos++] = byte
+          out.set(slice, pos)
+          pos += item.length
+        }
+        h.update(out)
+        return out as Uint8Array
+      },
+      (cause) => new HubCorruptionError({ expectedSha256: "", actualSha256: "", message: `stored object ${cause instanceof Error ? cause.message : String(cause)} is damaged` }),
+      hash,
+      bytes,
+      range,
+      PACK_TYPE,
+      crc32
+    )
   }
   for (const file of items.large) {
     yield sync((h, header, size) => { const b = header("blob", size); h.update(b); return b }, hash, entryHeader, file.size)

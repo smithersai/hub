@@ -83,48 +83,96 @@ export function compareBytes(a: string, b: string): number {
   return a.length - b.length
 }
 
+/** Compare two raw UTF-8 tree entry keys in `buf` directly, treating directories as ending in '/'. */
+function compareRawTreeKey(
+  buf: Uint8Array,
+  aStart: number,
+  aEnd: number,
+  aDir: boolean,
+  bStart: number,
+  bEnd: number,
+  bDir: boolean
+): number {
+  const aLen = aEnd - aStart
+  const bLen = bEnd - bStart
+  const n = aLen < bLen ? aLen : bLen
+  for (let i = 0; i < n; i++) {
+    const diff = buf[aStart + i]! - buf[bStart + i]!
+    if (diff !== 0) return diff
+  }
+  if (aLen === bLen) return (aDir ? 1 : 0) - (bDir ? 1 : 0)
+  if (aLen < bLen) return (aDir ? 0x2f : -1) - buf[bStart + n]!
+  return buf[aStart + n]! - (bDir ? 0x2f : -1)
+}
+
 export function parseTree(bytes: Uint8Array): ReadonlyArray<TreeItem> {
+  const buf = Buffer.isBuffer(bytes) ? bytes : Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const len = buf.byteLength
   const items: Array<TreeItem> = []
-  const names = new Set<string>()
-  let previous: string | undefined
+  // A non-directory and directory with the same name can only collide when the tree has a directory;
+  // defer allocating the duplicate-name Set until a directory entry actually appears.
+  let names: Set<string> | undefined
+  let prevStart = -1
+  let prevEnd = 0
+  let prevDir = false
   let at = 0
-  while (at < bytes.byteLength) {
+  while (at < len) {
     let mode = 0
     const modeStart = at
-    while (at < bytes.byteLength && bytes[at] !== 0x20) {
-      const digit = bytes[at]! - 0x30
+    while (at < len && buf[at] !== 0x20) {
+      const digit = buf[at]! - 0x30
       if (digit < 0 || digit > 7 || at - modeStart > 6) throw new GitDataError("invalid_object", "tree entry has an invalid mode")
       mode = mode * 8 + digit
       at++
     }
     const nameStart = at + 1
-    const nul = bytes.indexOf(0, nameStart)
-    if (at === modeStart || nul < 0 || nul + 21 > bytes.byteLength) throw new GitDataError("invalid_object", "tree is truncated")
-    const raw = bytes.subarray(nameStart, nul)
-    let name: string
-    try {
-      name = strictUtf8.decode(raw)
-    } catch {
-      throw new GitDataError("unsupported_path", "A file name is not valid UTF-8.", { path: lossyUtf8.decode(raw) })
+    const nul = buf.indexOf(0, nameStart)
+    if (at === modeStart || nul < 0 || nul + 21 > len) throw new GitDataError("invalid_object", "tree is truncated")
+    const nameLen = nul - nameStart
+    if (nameLen === 0) throw new GitDataError("invalid_object", "tree entry has an invalid name")
+    let nonAscii = false
+    for (let i = nameStart; i < nul; i++) {
+      const b = buf[i]!
+      if (b === 0x2f) throw new GitDataError("invalid_object", "tree entry has an invalid name")
+      if (b >= 0x80) nonAscii = true
     }
-    if (name === "" || name.includes("/")) throw new GitDataError("invalid_object", "tree entry has an invalid name")
+    let name: string
+    if (!nonAscii) {
+      name = buf.toString("latin1", nameStart, nul)
+    } else {
+      const raw = buf.subarray(nameStart, nul)
+      try {
+        name = strictUtf8.decode(raw)
+      } catch {
+        throw new GitDataError("unsupported_path", "A file name is not valid UTF-8.", { path: lossyUtf8.decode(raw) })
+      }
+    }
     const type = mode & 0o170000
-    if (raw.byteLength > MAX_NAME_BYTES) {
+    if (nameLen > MAX_NAME_BYTES) {
       throw new GitDataError("unsupported_path", `A file name can be at most ${MAX_NAME_BYTES} bytes.`, { path: `${name.slice(0, 100)}…`, limit: MAX_NAME_BYTES })
     }
     if (isRefusedName(name, type === MODE_SYMLINK)) {
       throw new GitDataError("unsupported_path", `"${name}" cannot be a file name in a commit.`, { path: name })
     }
-    if (type !== MODE_TREE && type !== 0o100000 && type !== MODE_SYMLINK && type !== MODE_SUBMODULE) {
+    const isDir = type === MODE_TREE
+    if (!isDir && type !== 0o100000 && type !== MODE_SYMLINK && type !== MODE_SUBMODULE) {
       throw new GitDataError("invalid_object", `tree entry "${name}" has unknown mode ${mode.toString(8)}`)
     }
-    const key = treeKey({ name, mode })
-    if ((previous !== undefined && compareBytes(previous, key) >= 0) || names.has(name)) {
+    if (prevStart >= 0 && compareRawTreeKey(buf, prevStart, prevEnd, prevDir, nameStart, nul, isDir) >= 0) {
       throw new GitDataError("invalid_object", `tree entries are unsorted or repeated at "${name}"`)
     }
-    names.add(name)
-    previous = key
-    items.push({ name, mode, oid: hexOf(bytes.subarray(nul + 1, nul + 21)) })
+    if (isDir && names === undefined) {
+      names = new Set<string>()
+      for (let i = 0; i < items.length; i++) names.add(items[i]!.name)
+    }
+    if (names !== undefined) {
+      if (names.has(name)) throw new GitDataError("invalid_object", `tree entries are unsorted or repeated at "${name}"`)
+      names.add(name)
+    }
+    prevStart = nameStart
+    prevEnd = nul
+    prevDir = isDir
+    items.push({ name, mode, oid: buf.toString("hex", nul + 1, nul + 21) })
     at = nul + 21
   }
   return items
@@ -132,7 +180,22 @@ export function parseTree(bytes: Uint8Array): ReadonlyArray<TreeItem> {
 
 export function encodeTree(items: ReadonlyArray<TreeItem>): Uint8Array {
   const sorted = [...items].sort((a, b) => compareBytes(treeKey(a), treeKey(b)))
-  return Buffer.concat(sorted.flatMap((item) => [Buffer.from(`${item.mode.toString(8)} ${item.name}\0`), Buffer.from(item.oid, "hex")]))
+  let total = 0
+  const headers: Array<string> = new Array(sorted.length)
+  for (let i = 0; i < sorted.length; i++) {
+    const item = sorted[i]!
+    const head = `${item.mode.toString(8)} ${item.name}\0`
+    headers[i] = head
+    total += Buffer.byteLength(head) + 20
+  }
+  const out = Buffer.allocUnsafe(total)
+  let at = 0
+  for (let i = 0; i < sorted.length; i++) {
+    at += out.write(headers[i]!, at, "utf8")
+    out.write(sorted[i]!.oid, at, 20, "hex")
+    at += 20
+  }
+  return out
 }
 
 function parsePerson(line: string): GitPerson {
