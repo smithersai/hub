@@ -19,6 +19,8 @@ import {
   type ConflictReason,
   type FsLimits,
   fileOf,
+  groupBySize,
+  isCarried,
   folderOf,
   mergeStep,
   NO_USAGE,
@@ -30,9 +32,12 @@ import {
   type ObjectRow,
   INLINE_BYTES,
   type PackRow,
+  PARENTS_PER_COMMIT,
   pairTrees,
   UNSAVED_GRACE_MS,
-  type UsageRow
+  type UsageRow,
+  WALK_BYTES,
+  WALK_FOLDERS
 } from "./fsModel.ts"
 import {
   encodeTree,
@@ -128,7 +133,10 @@ export function readObjects(place: Place, wanted: ReadonlyArray<{ oid: string; r
 
 /** Parsed trees by oid. Fails if any is absent from the project or is not a tree. */
 export function loadTrees(place: Place, oids: ReadonlyArray<string>): Map<string, ReadonlyArray<TreeItem>>!FsFailure!FsStores {
-  const rows = loadRows(place, oids)
+  return parseTrees(place, loadRows(place, oids), oids)
+}
+
+function parseTrees(place: Place, rows: ReadonlyMap<string, ObjectRow>, oids: ReadonlyArray<string>): Map<string, ReadonlyArray<TreeItem>>!FsFailure!FsStores {
   const wanted: Array<{ oid: string; row: ObjectRow }> = []
   for (const oid of oids) {
     const row = rows.get(oid)
@@ -138,6 +146,31 @@ export function loadTrees(place: Place, oids: ReadonlyArray<string>): Map<string
   }
   const bytes = readObjects(place, wanted)
   return try((map, parse) => new Map([...map].map(([oid, b]) => [oid, parse(b)])), gitData, bytes, parseTree)
+}
+
+export interface TreePair {
+  tree: string
+  /** A tree whose contents are already accounted for. Its unchanged entries are skipped. */
+  old: string | undefined
+}
+
+/**
+ * Visit pairs of trees, at most a thousand rows and `WALK_BYTES` at a time. However large a
+ * hostile history is, one group is all that is in memory.
+ */
+export function eachTreePair<E, R>(place: Place, pairs: ReadonlyArray<TreePair>, visit: (pairs: ReadonlyArray<TreePair>, trees: ReadonlyMap<string, ReadonlyArray<TreeItem>>) => void!E!R): void!(E | FsFailure)!(R | FsStores) {
+  for (let at = 0; at < pairs.length; at += BATCH / 2) {
+    const part = pairs.slice(at, at + BATCH / 2)
+    const rows = loadRows(place, sync((list) => [...new Set(list.flatMap((p) => (p.old === undefined ? [p.tree] : [p.tree, p.old])))], part))
+    // An old tree that is not here proves nothing, so its pair is walked in full.
+    const groups = sync((split, list, r, most) => {
+      const usable = list.map((p) => (p.old !== undefined && r.get(p.old)?.kind !== "tree" ? { tree: p.tree, old: undefined } : p))
+      return split(usable, (p) => (r.get(p.tree)?.size ?? 0) + (p.old === undefined ? 0 : r.get(p.old)!.size), most)
+    }, groupBySize, part, rows, WALK_BYTES)
+    for (const group of groups) {
+      visit(group, parseTrees(place, rows, sync((list) => [...new Set(list.flatMap((p) => (p.old === undefined ? [p.tree] : [p.tree, p.old])))], group)))
+    }
+  }
 }
 
 export function missing(oids: ReadonlyArray<string>): FsError {
@@ -295,30 +328,43 @@ export function verifyHead(
   limits: FsLimits
 ): Map<string, CommitRow>!FsFailure!FsStores {
   const known = sync(() => new Map<string, CommitRow>())
-  const parsed = sync(() => new Map<string, ParsedCommit>())
+  const parsed = sync(() => new Map<string, Pick<ParsedCommit, "tree" | "parents">>())
   const absent = sync(() => new Set<string>())
+  const tooLarge = new FsError({ code: "push_too_large", message: `A push can add at most ${limits.pushCommits} commits. Push an earlier commit first.`, details: { limit: limits.pushCommits } })
+  let links = 0
   let frontier: ReadonlyArray<string> = [head]
   while (frontier.length > 0) {
-    const closed = loadCommits(place.project, frontier)
-    const open = frontier.filter((oid) => !closed.has(oid))
-    sync((k, c) => { for (const [oid, row] of c) k.set(oid, row) }, known, closed)
-    const rows = loadRows(place, open)
-    const gone = open.filter((oid) => !rows.has(oid))
-    if (gone.length > 0 && (!allowShallow || gone.includes(head))) throw missing(gone)
-    sync((set, ids) => { for (const oid of ids) set.add(oid) }, absent, gone)
-    const here = open.filter((oid) => rows.has(oid)).map((oid) => ({ oid, row: rows.get(oid)! }))
-    const wrong = here.find((c) => c.row.kind !== "commit")
-    if (wrong !== undefined) throw new FsError({ code: "invalid_object", message: `${wrong.oid} is a ${wrong.row.kind}, not a commit.`, details: { oid: wrong.oid } })
-    const bytes = readObjects(place, here)
-    frontier = try((found, all, k, gones, parse) => {
-      const next = new Set<string>()
-      for (const [oid, b] of found) all.set(oid, parse(b))
-      for (const oid of found.keys()) for (const p of all.get(oid)!.parents) if (!all.has(p) && !k.has(p) && !gones.has(p)) next.add(p)
-      return [...next]
-    }, gitData, bytes, parsed, known, absent, parseCommit)
-    if (parsed.size > limits.pushCommits) {
-      throw new FsError({ code: "push_too_large", message: `A push can add at most ${limits.pushCommits} commits. Push an earlier commit first.`, details: { limit: limits.pushCommits } })
+    const next = sync(() => new Set<string>())
+    for (let at = 0; at < frontier.length; at += BATCH / 4) {
+      const part = frontier.slice(at, at + BATCH / 4)
+      const closed = loadCommits(place.project, part)
+      const open = part.filter((oid) => !closed.has(oid))
+      sync((k, c) => { for (const [oid, row] of c) k.set(oid, row) }, known, closed)
+      const rows = loadRows(place, open)
+      const gone = open.filter((oid) => !rows.has(oid))
+      if (gone.length > 0 && (!allowShallow || gone.includes(head))) throw missing(gone)
+      sync((set, ids) => { for (const oid of ids) set.add(oid) }, absent, gone)
+      const here = open.filter((oid) => rows.has(oid)).map((oid) => ({ oid, row: rows.get(oid)! }))
+      const wrong = here.find((c) => c.row.kind !== "commit")
+      if (wrong !== undefined) throw new FsError({ code: "invalid_object", message: `${wrong.oid} is a ${wrong.row.kind}, not a commit.`, details: { oid: wrong.oid } })
+      if (parsed.size + here.length > limits.pushCommits) throw tooLarge
+      for (const group of sync((split, list, most) => split(list, (c) => c.row.size, most), groupBySize, here, WALK_BYTES)) {
+        const bytes = readObjects(place, group)
+        // Messages are dropped: only the shape of the history is kept.
+        links += try((found, all, more, parse) => {
+          let count = 0
+          for (const [oid, b] of found) {
+            const { tree, parents } = parse(b)
+            all.set(oid, { tree, parents: [...new Set(parents)] })
+            count += parents.length
+            for (const p of parents) more.add(p)
+          }
+          return count
+        }, gitData, bytes, parsed, next, parseCommit)
+        if (links > limits.pushCommits * PARENTS_PER_COMMIT) throw tooLarge
+      }
     }
+    frontier = sync((ids, all, k, gones) => [...ids].filter((p) => !all.has(p) && !k.has(p) && !gones.has(p)), next, parsed, known, absent)
   }
   const fresh = sync((all, k, gones) => {
     const rows = new Map<string, CommitRow>()
@@ -348,50 +394,46 @@ export function verifyHead(
   return fresh
 }
 
-function verifyTrees(place: Place, start: ReadonlyArray<{ tree: string; old: string | undefined }>, limits: FsLimits): void!FsFailure!FsStores {
-  const seen = sync(() => new Set<string>())
+function verifyTrees(place: Place, start: ReadonlyArray<TreePair>, limits: FsLimits): void!FsFailure!FsStores {
+  // Kept apart: an ID used as both a folder and a file is wrong in one of them, and must be looked at as each.
+  const trees = sync(() => new Set<string>())
+  const files = sync(() => new Set<string>())
   const lost = sync(() => new Set<string>())
   let frontier = start
   while (frontier.length > 0) {
-    const next: Array<{ tree: string; old: string | undefined }> = []
-    for (let at = 0; at < frontier.length; at += BATCH) {
-      const part = sync((list, done) => list.filter((p) => p.tree !== p.old && !done.has(p.tree) && done.add(p.tree)), frontier.slice(at, at + BATCH), seen)
-      const oids = sync((list) => [...new Set(list.flatMap((p) => (p.old === undefined ? [p.tree] : [p.tree, p.old])))], part)
-      const rows = loadRows(place, oids)
-      const present = oids.filter((oid) => rows.get(oid)?.kind === "tree").map((oid) => ({ oid, row: rows.get(oid)! }))
-      const bytes = readObjects(place, present)
-      const files = try((list, found, r, all, gone, more, parse, pair, dir, submodule) => {
-        const blobs = new Set<string>()
-        for (const { tree, old } of list) {
-          const mine = found.get(tree)
-          if (mine === undefined) {
-            if (r.has(tree)) throw new Error("not a tree")
-            gone.add(tree)
-            continue
-          }
-          const theirs = old === undefined ? undefined : found.get(old)
-          for (const { from, to } of pair(theirs === undefined ? [] : parse(theirs), parse(mine))) {
-            if (to === undefined || from?.oid === to.oid || submodule(to.mode)) continue
-            if (dir(to.mode)) more.push({ tree: to.oid, old: from?.oid })
-            else if (!all.has(to.oid)) {
-              all.add(to.oid)
-              blobs.add(to.oid)
+    const next: Array<TreePair> = []
+    const part = sync((list, done) => list.filter((p) => p.tree !== p.old && !done.has(p.tree) && done.add(p.tree)), frontier, trees)
+    for (let at = 0; at < part.length; at += BATCH) {
+      const some = part.slice(at, at + BATCH)
+      const rows = loadRows(place, some.map((p) => p.tree))
+      sync((list, r, gone) => { for (const p of list) if (!r.has(p.tree)) gone.add(p.tree) }, some, rows, lost)
+      eachTreePair(place, some.filter((p) => rows.has(p.tree)), (pairs, found) => {
+        const blobs = sync((list, parsed, all, more, pair, carried, dir, submodule) => {
+          const fresh: Array<string> = []
+          for (const { tree, old } of list) {
+            for (const entry of pair(old === undefined ? [] : parsed.get(old)!, parsed.get(tree)!)) {
+              const { from, to } = entry
+              if (to === undefined || carried(entry) || submodule(to.mode)) continue
+              if (dir(to.mode)) more.push({ tree: to.oid, old: from?.oid })
+              else if (!all.has(to.oid)) {
+                all.add(to.oid)
+                fresh.push(to.oid)
+              }
             }
           }
+          return fresh
+        }, pairs, found, files, next, pairTrees, isCarried, isTreeMode, isSubmoduleMode)
+        for (let i = 0; i < blobs.length; i += BATCH) {
+          const ids = blobs.slice(i, i + BATCH)
+          const blobRows = loadRows(place, ids)
+          const wrong = ids.find((oid) => blobRows.has(oid) && blobRows.get(oid)!.kind !== "blob")
+          if (wrong !== undefined) throw new FsError({ code: "invalid_object", message: `A folder lists ${wrong} as a file, and it is a ${blobRows.get(wrong)!.kind}.`, details: { oid: wrong } })
+          sync((list, r, gone) => { for (const oid of list) if (!r.has(oid)) gone.add(oid) }, ids, blobRows, lost)
         }
-        return [...blobs]
-      }, gitData, part, bytes, rows, seen, lost, next, parseTree, pairTrees, isTreeMode, isSubmoduleMode)
-      const blobRows = loadRows(place, files)
-      try((ids, r, gone) => {
-        for (const oid of ids) {
-          const row = r.get(oid)
-          if (row === undefined) gone.add(oid)
-          else if (row.kind !== "blob") throw new Error("not a blob")
+        if (trees.size + files.size > limits.pushObjects) {
+          throw new FsError({ code: "push_too_large", message: `A push can add at most ${limits.pushObjects} objects. Push an earlier commit first.`, details: { limit: limits.pushObjects } })
         }
-      }, gitData, files, blobRows, lost)
-      if (seen.size > limits.pushObjects) {
-        throw new FsError({ code: "push_too_large", message: `A push can add at most ${limits.pushObjects} objects. Push an earlier commit first.`, details: { limit: limits.pushObjects } })
-      }
+      })
     }
     frontier = next
   }
@@ -476,8 +518,11 @@ export function mergeTrees(
   theirs: string | undefined,
   prefix: string,
   made: Array<RawObject>,
-  conflicts: Array<Conflict>
+  conflicts: Array<Conflict>,
+  opened: { mutable count: number }
 ): string | undefined!FsFailure!FsStores {
+  opened.count += 1
+  if (opened.count > WALK_FOLDERS) throw new FsError({ code: "push_too_large", message: "Too many folders changed on both sides. Merge it with Git.", details: { limit: WALK_FOLDERS } })
   const present = sync((ids) => [...new Set(ids.filter((id) => id !== undefined))], [base, ours, theirs])
   const trees = loadTrees(place, present)
   const names = sync((map, ids) => {
@@ -494,7 +539,7 @@ export function mergeTrees(
     let filled = child !== undefined
     if (!("item" in folder)) {
       const before = conflicts.length
-      const oid = mergeTrees(place, folderOf(at.base)?.oid, folderOf(at.ours)?.oid, folderOf(at.theirs)?.oid, `${path}/`, made, conflicts)
+      const oid = mergeTrees(place, folderOf(at.base)?.oid, folderOf(at.ours)?.oid, folderOf(at.theirs)?.oid, `${path}/`, made, conflicts, opened)
       if (oid !== undefined) child = { name: at.name, mode: 0o040000, oid }
       filled = oid !== undefined || conflicts.length > before
     }

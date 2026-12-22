@@ -30,6 +30,7 @@ import {
   type EntryKindName,
   entryKind,
   type FsLimits,
+  isCarried,
   type ListedEntry,
   memberKey,
   NO_USAGE,
@@ -53,10 +54,12 @@ import {
   trashPrefix,
   type TrashRow,
   UNSAVED_GRACE_MS,
-  type UsageRow
+  type UsageRow,
+  WALK_FOLDERS
 } from "./internal/fsModel.ts"
 import {
   type Conflict,
+  eachTreePair,
   type FsFailure,
   type FsStores,
   isAncestor,
@@ -71,6 +74,7 @@ import {
   readObjects,
   storeObjects,
   storePack,
+  type TreePair,
   verifyHead
 } from "./internal/fsObjects.vibe"
 import {
@@ -462,9 +466,12 @@ function compareInto(
   prefix: string,
   after: ReadonlyArray<string>,
   most: number,
-  out: Array<{ path: string; from: TreeItem | undefined; to: TreeItem | undefined }>
+  out: Array<{ path: string; from: TreeItem | undefined; to: TreeItem | undefined }>,
+  opened: { mutable count: number }
 ): void!FsFailure!FsStores {
   if (from === to) return
+  opened.count += 1
+  if (opened.count > WALK_FOLDERS) throw new FsError({ code: "batch_too_large", message: "These differ in too many folders to compare here.", details: { limit: WALK_FOLDERS } })
   const trees = loadTrees(place, [from, to].filter((oid) => oid !== undefined))
   const pairs = pairTrees(from === undefined ? [] : trees.get(from)!, to === undefined ? [] : trees.get(to)!)
   for (const pair of pairs) {
@@ -478,7 +485,7 @@ function compareInto(
       if (order === 0) rest = after.slice(1)
     }
     if (pair.from?.oid === pair.to?.oid && pair.from?.mode === pair.to?.mode) continue
-    if (folder) compareInto(place, pair.from?.oid, pair.to?.oid, `${prefix}${pair.name}/`, rest, most, out)
+    if (folder) compareInto(place, pair.from?.oid, pair.to?.oid, `${prefix}${pair.name}/`, rest, most, out, opened)
     else out.push({ path: `${prefix}${pair.name}`, from: pair.from, to: pair.to })
   }
 }
@@ -510,22 +517,20 @@ function markFrom(place: Place, heads: ReadonlyArray<string>, marked: Set<string
 }
 
 function markTrees(place: Place, start: ReadonlyArray<string>, marked: Set<string>): void!FsFailure!FsStores {
-  let folders = start
+  let folders = sync((list, set) => list.filter((oid) => !set.has(oid) && set.add(oid)), start, marked)
   while (folders.length > 0) {
     const next: Array<string> = []
-    for (let at = 0; at < folders.length; at += 1_000) {
-      const part = sync((list, set) => list.filter((oid) => !set.has(oid) && set.add(oid)), folders.slice(at, at + 1_000), marked)
-      const trees = loadTrees(place, part)
+    eachTreePair(place, folders.map((tree) => ({ tree, old: undefined })), (_, trees) => {
       sync((found, set, more, dir, submodule) => {
         for (const items of found.values()) {
           for (const item of items) {
             if (submodule(item.mode) || set.has(item.oid)) continue
+            set.add(item.oid)
             if (dir(item.mode)) more.push(item.oid)
-            else set.add(item.oid)
           }
         }
       }, trees, marked, next, isTreeMode, isSubmoduleMode)
-    }
+    })
     folders = next
   }
 }
@@ -839,7 +844,7 @@ function update(
         if (bases.length !== 1) throw conflictError(name, onto, null, [], bases.length === 0 ? "no_shared_history" : "ambiguous_merge_base")
         const made: Array<RawObject> = []
         const conflicts: Array<Conflict> = []
-        const root = mergeTrees(place, treeAt(project, NO_COMMITS, bases[0]!), row.tree, treeAt(project, NO_COMMITS, onto), "", made, conflicts)
+        const root = mergeTrees(place, treeAt(project, NO_COMMITS, bases[0]!), row.tree, treeAt(project, NO_COMMITS, onto), "", made, conflicts, { count: 0 })
         if (conflicts.length > 0 || root === undefined) throw conflictError(name, onto, bases[0]!, conflicts)
         if (input.dryRun === true) return { result: { status, previousHead: row.head, branch: present(row, onto) } }
         const bytes = sync(encodeCommit, {
@@ -1004,7 +1009,7 @@ function compare(caller: FsCaller, project: string, from: string, to: string, pa
   const { place } = openGit(caller, project)
   const most = clampLimit(page.limit, limits.pageRows)
   const out: Array<{ path: string; from: TreeItem | undefined; to: TreeItem | undefined }> = []
-  compareInto(place, treeOf(place, from), treeOf(place, to), "", page.after === undefined ? [] : page.after.split("/"), most, out)
+  compareInto(place, treeOf(place, from), treeOf(place, to), "", page.after === undefined ? [] : page.after.split("/"), most, out, { count: 0 })
   const shown = out.slice(0, most)
   const rows = loadRows(place, shown.flatMap((c) => [c.from, c.to].filter((item) => item !== undefined).map((item) => item.oid)))
   return {
@@ -1060,7 +1065,7 @@ function exportPack(
   }
   // Every tree of a commit the receiver holds is held too; only differences from a sent commit's parent travel.
   const marked = sync(() => new Set<string>())
-  const list: Array<{ tree: string; old: string | undefined }> = []
+  const list: Array<TreePair> = []
   const parents = loadCommitsAll(project, sync((all) => [...new Set([...all.values()].flatMap((row) => row.parents.slice(0, 1)))], send))
   sync((all, up, have, out) => {
     for (const row of all.values()) {
@@ -1097,23 +1102,23 @@ function loadCommitsAll(project: string, oids: ReadonlyArray<string>): Map<strin
 }
 
 /** Trees and blobs in `tree` that `old` lacks at the same path. */
-function walkNew(place: Place, start: ReadonlyArray<{ tree: string; old: string | undefined }>, marked: Set<string>): void!FsFailure!FsStores {
+function walkNew(place: Place, start: ReadonlyArray<TreePair>, marked: Set<string>): void!FsFailure!FsStores {
   let frontier = start
   while (frontier.length > 0) {
-    const next: Array<{ tree: string; old: string | undefined }> = []
-    for (let at = 0; at < frontier.length; at += 1_000) {
-      const part = sync((list, set) => list.filter((p) => p.tree !== p.old && !set.has(p.tree) && set.add(p.tree)), frontier.slice(at, at + 1_000), marked)
-      const trees = loadTrees(place, sync((list) => [...new Set(list.flatMap((p) => (p.old === undefined ? [p.tree] : [p.tree, p.old])))], part))
-      sync((list, found, set, more, pair, dir, submodule) => {
+    const next: Array<TreePair> = []
+    const part = sync((list, set) => list.filter((p) => p.tree !== p.old && !set.has(p.tree) && set.add(p.tree)), frontier, marked)
+    eachTreePair(place, part, (pairs, trees) => {
+      sync((list, found, set, more, pair, carried, dir, submodule) => {
         for (const p of list) {
-          for (const { from, to } of pair(p.old === undefined ? [] : found.get(p.old)!, found.get(p.tree)!)) {
-            if (to === undefined || from?.oid === to.oid || submodule(to.mode)) continue
+          for (const entry of pair(p.old === undefined ? [] : found.get(p.old)!, found.get(p.tree)!)) {
+            const { from, to } = entry
+            if (to === undefined || carried(entry) || submodule(to.mode)) continue
             if (dir(to.mode)) more.push({ tree: to.oid, old: from?.oid })
             else set.add(to.oid)
           }
         }
-      }, part, trees, marked, next, pairTrees, isTreeMode, isSubmoduleMode)
-    }
+      }, pairs, trees, marked, next, pairTrees, isCarried, isTreeMode, isSubmoduleMode)
+    })
     frontier = next
   }
 }

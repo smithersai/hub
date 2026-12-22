@@ -8,7 +8,7 @@ import * as Layer from "effect/Layer"
 import { type FsLimits, HubFs, HubFsLive, HubStorageError, MetadataStore, PackStore } from "../../src/index.ts"
 import type { BranchRow, CommitRow, ObjectRow, PackRow, ProjectState, TrashRow, UsageRow } from "../../src/internal/fsModel.ts"
 import { hashObject, parseTree } from "../../src/internal/gitObject.ts"
-export { Client, type Files } from "./fsClient.ts"
+export { Client, type Files, submodule } from "./fsClient.ts"
 import { inflateExact } from "../../src/internal/gitPack.ts"
 
 export interface Snapshot {
@@ -151,11 +151,14 @@ export function checkStores(stores: Stores): ReadonlyArray<string> {
     return objects.get(`${account}/${oid}`)?.in.includes(name) ? contents.get(`${account}/${oid}`) : undefined
   }
   const walk = (project: string, oid: string, kind: "commit" | "tree" | "blob"): void => {
-    if (done.has(`${project} ${oid}`)) return
-    done.add(`${project} ${oid}`)
+    // By kind, so one ID used as both a file and a folder is looked at as each.
+    if (done.has(`${project} ${oid} ${kind}`)) return
+    done.add(`${project} ${oid} ${kind}`)
     const bytes = holds(project, oid)
     if (bytes === undefined) return void bad.push(`${project} lost ${kind} ${oid}`)
-    if (kind === "tree") for (const item of parseTree(bytes)) walk(project, item.oid, item.mode === 0o040000 ? "tree" : "blob")
+    if (objects.get(`${project.split("/")[0]}/${oid}`)!.kind !== kind) return void bad.push(`${project} uses ${oid} as a ${kind}`)
+    // A submodule names a commit of another repository, which is never stored here.
+    if (kind === "tree") for (const item of parseTree(bytes)) if (item.mode !== 0o160000) walk(project, item.oid, item.mode === 0o040000 ? "tree" : "blob")
   }
   const commits = new Map(stores.parsed<CommitRow>("fs_commit"))
   for (const [key, row] of commits) {

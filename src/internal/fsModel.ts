@@ -51,8 +51,17 @@ export const DEFAULT_FS_LIMITS: FsLimits = {
   trashDays: 30
 }
 
-/** Trees and commits up to this size are kept beside their row; larger ones are read from the pack. */
-export const INLINE_BYTES = 1024 * 1024
+/**
+ * Trees and commits up to this size are kept beside their row; larger ones are read from the pack.
+ * Rows are read a thousand at a time, so this also bounds what one read can hold.
+ */
+export const INLINE_BYTES = 16 * 1024
+/** Trees and commits inflated together while walking a history. */
+export const WALK_BYTES = 16 * 1024 * 1024
+/** Folders one comparison or merge may open. Only trees that repeat themselves to look endless reach it. */
+export const WALK_FOLDERS = 100_000
+/** Parent links one push may add, so commits that name thousands of parents cannot fill memory. */
+export const PARENTS_PER_COMMIT = 4
 export const DAY_MS = 86_400_000
 export const UNSAVED_GRACE_MS = DAY_MS
 
@@ -211,6 +220,29 @@ export function pairTrees(from: ReadonlyArray<TreeItem>, to: ReadonlyArray<TreeI
     if (order >= 0) j++
   }
   return pairs
+}
+
+/**
+ * An entry the old tree already proves stored. A submodule names a commit that is never stored,
+ * so it proves nothing about a file with the same ID.
+ */
+export const isCarried = (pair: NamePair): boolean =>
+  pair.from !== undefined && pair.from.oid === pair.to?.oid && !isSubmoduleMode(pair.from.mode)
+
+/** Split a list so that no group weighs more than `most`, unless one item alone does. */
+export function groupBySize<A>(items: ReadonlyArray<A>, sizeOf: (item: A) => number, most: number): ReadonlyArray<ReadonlyArray<A>> {
+  const groups: Array<Array<A>> = []
+  let weight = Infinity
+  for (const item of items) {
+    const size = sizeOf(item)
+    if (weight + size > most) {
+      groups.push([])
+      weight = 0
+    }
+    groups[groups.length - 1]!.push(item)
+    weight += size
+  }
+  return groups
 }
 
 export type ConflictReason = "both_modified" | "both_added" | "deleted_by_us" | "deleted_by_them" | "type_changed"
