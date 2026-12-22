@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect"
 import * as Stream from "effect/Stream"
 import { afterAll, describe, expect, it } from "vitest"
 import { type FsBranch, FsError, type FsLimits } from "../src/index.ts"
-import { checkStores, Client, type Files, openFs, recoverable, Stores } from "./support/fsWorld.ts"
+import { checkStores, Client, type Files, openFs, recoverable, Stores, submodule } from "./support/fsWorld.ts"
 import { type Random, rng } from "./support/random.ts"
 import type { ObjectRow } from "../src/internal/fsModel.ts"
 import { encodeTree, hashObject } from "../src/internal/gitObject.ts"
@@ -358,20 +358,44 @@ interface Moved {
   readonly revision: number
 }
 
+/** Uploads that must be refused whole, whoever is asking. */
+const HOSTILE: ReadonlyArray<Uint8Array> = (() => {
+  const oid = hashObject("blob", Buffer.from("1"))
+  const named = (name: string, mode = 0o100644) => writePack([{ kind: "blob", bytes: Buffer.from("1") }, { kind: "tree", bytes: encodeTree([{ name, mode, oid }]) }])
+  const zeros = (kind: "tree" | "blob" | "commit", count: number, size: number) => writePack(Array.from({ length: count }, () => ({ kind, bytes: new Uint8Array(size) })))
+  return [
+    ...[".git", ".GIT ", "git~1", ".g\u200cit", ".git::$INDEX_ALLOCATION", "a\\b", "..", "n".repeat(4_097)].map((name) => named(name)),
+    named(".gitmodules", 0o120000),
+    named("fifo", 0o010644),
+    zeros("tree", 4, 100_000),
+    zeros("blob", 11, 100_000),
+    zeros("blob", 1, 100_001),
+    zeros("commit", 1, 2_000),
+    Buffer.from("PACK"),
+    new Uint8Array(40)
+  ]
+})()
+const FUZZ_LIMITS = { treeBytes: 100_000, objectBytes: 100_000, deltaPackInflatedBytes: 300_000, packInflatedBytes: 1_000_000 }
+
 /** One daemon doing plausible and careless things. */
-function actorStep(w: World, random: Random, seen: Map<string, FsBranch>, acked: Set<string>, moves: Array<Moved>, faulty: boolean): Effect.Effect<void> {
+function actorStep(w: World, random: Random, seen: Map<string, FsBranch>, acked: Set<string>, given: Set<string>, moves: Array<Moved>, faulty: boolean): Effect.Effect<void> {
   const { fs, git } = w
   const project = random.pick(["ada/p", "ada/q"])
   const name = random.pick(["main", "b", "c", "x/y"])
   const key = `${project}:${name}`
   const known = seen.get(key)
-  const files = (): Files => Object.fromEntries(Array.from({ length: random.int(4) }, () => [random.pick(["a", "b", "d/a", "d/e/f", "z"]), random.pick(["1", "2", "3", "long".repeat(50)])]))
+  const files = (): Files => Object.fromEntries(Array.from({ length: random.int(4) }, () => {
+      const path = random.pick(["a", "b", "d/a", "d/e/f", "z"])
+      const content = random.pick(["1", "2", "3", "long".repeat(50)])
+      // A submodule with a file's ID, at paths where that file also appears, is the case a careless check skips.
+      return [path, random.int(5) === 0 ? submodule(hashObject("blob", Buffer.from(content))) : content]
+    }))
   const moved = (from: string | null, branch: FsBranch) => {
     seen.set(key, branch)
     acked.add(`${project} ${branch.head}`)
     if (from !== branch.head) moves.push({ key, from, to: branch.head, revision: branch.revision })
   }
-  const op = random.int(12)
+  const op = random.int(16)
   const action: Effect.Effect<unknown, unknown> = Effect.suspend((): Effect.Effect<unknown, unknown> => {
     if (op <= 4) {
       const parent = known === undefined || random.int(8) === 0 ? [] : [known.head]
@@ -396,6 +420,36 @@ function actorStep(w: World, random: Random, seen: Map<string, FsBranch>, acked:
         return entry === undefined ? Effect.void : Effect.map(fs.restoreBranch(ada, project, entry.id), (b) => seen.set(`${project}:${b.name}`, b))
       })
     if (op === 9) return fs.collect(project)
+    if (op === 12)
+      return Effect.flatMap(fs.listTrash(ada, project, {}), (t) => {
+        const entry = t.entries[random.int(Math.max(1, t.entries.length))]
+        if (entry === undefined) return Effect.void
+        for (const oid of git.reach(entry.head)) given.add(`${project} ${oid}`)
+        return fs.purgeTrash(ada, project, entry.id)
+      })
+    if (op === 13) {
+      // Something is left out of the pack. If the Hub lacks it, the push must fail; `checkStores` sees it if not.
+      const head = git.commit(files(), known === undefined ? [] : [known.head])
+      const leave = random.pick([...git.reach(head)])
+      return Effect.andThen(fs.uploadPack(ada, project, git.pack(head, [], [leave])), fs.push(ada, project, name, { expectedHead: known?.head ?? null, head, force: true })).pipe(
+        Effect.map((r) => (moved(known?.head ?? null, r.branch), undefined))
+      )
+    }
+    if (op === 14) return Effect.flatMap(Effect.flip(fs.uploadPack(ada, project, random.pick(HOSTILE))), (e) => (faulty || e instanceof FsError ? Effect.void : Effect.die(e)))
+    if (op === 15) {
+      const content = "big ".repeat(500 + random.int(2))
+      const oid = git.put({ kind: "blob", bytes: Buffer.from(content) })
+      const stream = deflateSync(content)
+      const at = 1 + random.int(stream.length - 1)
+      const head = git.commit({ ...files(), big: content }, known === undefined ? [] : [known.head])
+      return Effect.gen(function* () {
+        const parts = [yield* fs.uploadPart(ada, project, stream.subarray(0, at)), yield* fs.uploadPart(ada, project, stream.subarray(at))].map((p) => p.part)
+        yield* fs.storeFile(ada, project, { oid, size: content.length, parts: random.int(4) === 0 ? parts.reverse() : parts })
+        yield* fs.uploadPack(ada, project, git.pack(head, known === undefined ? [] : [known.head], [oid]))
+        const r = yield* fs.push(ada, project, name, { expectedHead: known?.head ?? null, head })
+        moved(r.previousHead, r.branch)
+      })
+    }
     return Effect.matchEffect(fs.getBranch(ada, project, name), { onSuccess: (b) => Effect.sync(() => seen.set(key, b)), onFailure: () => Effect.sync(() => seen.delete(key)) })
   })
   return Effect.matchEffect(action, {
@@ -409,16 +463,18 @@ function actorStep(w: World, random: Random, seen: Map<string, FsBranch>, acked:
 
 async function concurrent(seed: number, faulty: boolean) {
   const random = rng(seed)
-  const w = await world()
+  const w = await world(FUZZ_LIMITS)
   await w.time.run(w.fs.createProject(ada, { project: "ada/q", requestId: "q" }))
   const acked = new Set<string>()
+  /** Whatever a purge gave up on purpose. It may still be held some other way. */
+  const given = new Set<string>()
   const moves: Array<Moved> = []
   w.stores.pause = () => (random.int(4) === 0 ? Effect.yieldNow : Effect.void)
   for (let round = 0; round < 6; round++) {
     if (faulty) w.stores.fuse = { n: w.stores.writes + 1 + random.int(12), when: random.pick(["before", "after"] as const) }
     const actors = Array.from({ length: 4 }, () => {
       const seen = new Map<string, FsBranch>()
-      return Effect.forEach([1, 2, 3, 4, 5, 6], () => Effect.suspend(() => actorStep(w, random, seen, acked, moves, faulty)), { discard: true })
+      return Effect.forEach([1, 2, 3, 4, 5, 6], () => Effect.suspend(() => actorStep(w, random, seen, acked, given, moves, faulty)), { discard: true })
     })
     await w.time.run(Effect.all(actors, { concurrency: "unbounded", discard: true }))
     w.stores.fuse = undefined
@@ -427,11 +483,54 @@ async function concurrent(seed: number, faulty: boolean) {
   // Whatever was acknowledged is still on a branch, in history, or in trash.
   for (const project of ["ada/p", "ada/q"]) {
     const kept = recoverable(w.stores, project)
-    const lost = [...acked].filter((a) => a.startsWith(`${project} `) && !kept.has(a.slice(project.length + 1)))
+    const lost = [...acked].filter((a) => a.startsWith(`${project} `) && !given.has(a) && !kept.has(a.slice(project.length + 1)))
     expect([seed, project, lost]).toEqual([seed, project, []])
   }
   return { w, moves }
 }
+
+describe("a day's pause at any point of a request, with collection in it", () => {
+  const requests: Record<string, (w: World) => Promise<() => Effect.Effect<unknown, unknown>>> = {
+    upload: async (w) => {
+      const pack = w.git.pack(w.git.commit({ a: "1", "d/b": "2" }, []))
+      return () => w.fs.uploadPack(ada, "ada/p", pack)
+    },
+    push: async (w) => {
+      const head = w.git.commit({ a: "1", "d/b": "2" }, [])
+      await w.time.run(w.fs.uploadPack(ada, "ada/p", w.git.pack(head)))
+      return () => w.fs.push(ada, "ada/p", "main", { expectedHead: null, head })
+    },
+    "large file": async (w) => {
+      const content = randomBytes(3_000).toString("hex")
+      const oid = w.git.put({ kind: "blob", bytes: Buffer.from(content) })
+      const { part } = await w.time.run(w.fs.uploadPart(ada, "ada/p", deflateSync(content)))
+      return () => w.fs.storeFile(ada, "ada/p", { oid, size: content.length, parts: [part] })
+    }
+  }
+  // An upload has its bytes and must succeed. Parts that go between two reads are storage that did not answer, and a repeat says which.
+  it.each([["upload", ["ok"]], ["push", ["ok", "objects_missing"]], ["large file", ["ok", "parts_missing", "HubStorageError"]]] as const)("%s", async (name, allowed) => {
+    const seen = new Set<string>()
+    for (let n = 1, reached = true; reached; n++) {
+      const w = await world()
+      const request = await requests[name]!(w)
+      let step = 0
+      reached = false
+      w.stores.pause = () => {
+        if (++step !== n) return Effect.void
+        reached = true
+        // Two days in which another request collects. The request goes on where it was.
+        w.time.now += 2 * DAY
+        return Effect.orDie(w.fs.collect("ada/p")).pipe(Effect.asVoid)
+      }
+      const outcome = await w.time.run(Effect.match(request(), { onSuccess: () => "ok", onFailure: (e) => (e instanceof FsError ? e.code : String((e as { _tag: string })._tag)) }))
+      expect([name, n, checkStores(w.stores)]).toEqual([name, n, []])
+      expect(allowed).toContain(outcome)
+      seen.add(outcome)
+    }
+    // Every outcome was met, so the pauses did reach the points that matter.
+    expect([...seen].sort()).toEqual([...allowed].sort())
+  })
+})
 
 describe("damage", () => {
   it("is noticed when a row leads to another file's bytes, which are whole", async () => {
@@ -495,6 +594,11 @@ describe("usage", () => {
 })
 
 describe("four daemons at once", () => {
+  it("are given only uploads that a quiet Hub refuses too, and it stores nothing of them", async () => {
+    const w = await world(FUZZ_LIMITS)
+    for (const pack of HOSTILE) expect(["invalid_pack", "invalid_object", "unsupported_path", "object_too_large", "pack_too_large"]).toContain(await w.time.run(tag(w.fs.uploadPack(ada, "ada/p", pack))))
+    expect([w.stores.packs.size, w.stores.rows("fs_object"), w.stores.rows("fs_pack")]).toEqual([0, [], []])
+  })
   const seeds = Number(process.env["FS_FUZZ_SEEDS"] ?? 60)
   it(`keeps every invariant and every acknowledged commit (${seeds} seeds)`, { timeout: 600_000 }, async () => {
     for (let seed = 1; seed <= seeds; seed++) {

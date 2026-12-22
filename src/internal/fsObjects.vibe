@@ -300,6 +300,8 @@ function storeScanned(place: Place, bytes: Uint8Array, scanned: ReadonlyArray<Pa
       const wanted = plan.fresh.map((i) => objects[i]!)
       const row = ours === undefined ? undefined : MetadataStore.get(NS_PACK, objectKey(place.account, ours.id))
       if (ours === undefined || row !== ours.row || !wanted.every((o) => ours!.at.has(o.oid))) {
+        // Collection took the pending row, maybe before the bytes were there. No row will lead to them again.
+        if (ours !== undefined && row !== ours.row) PackStore.remove(place.account, ours.id)
         ours = writeStoredPack(place.account, bytes, wanted, now)
       }
     }
