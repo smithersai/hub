@@ -113,6 +113,55 @@ describe("members", () => {
   })
 })
 
+describe("what a stranger can learn", () => {
+  it("is the same from every route for a hidden project and an absent one", async () => {
+    await newProject(hub, "ada", "ada/secret")
+    const oid = "a".repeat(40)
+    const routes: Array<[string, string, unknown?]> = [
+      ["GET", "/v1/repos/ada/NAME/refs/main"],
+      ["GET", `/v1/repos/ada/NAME/commits/${oid}`],
+      ["GET", `/v1/repos/ada/NAME/commits/${oid}/tree.sfs1`],
+      ["POST", "/v1/repos/ada/NAME/commits", { targetRef: "main", message: "m", delta: [] }],
+      ["POST", "/v1/repos/ada/NAME/stacks", { name: "s" }],
+      ["POST", "/v1/repos/ada/NAME/stacks/s/rebase", {}],
+      ["POST", "/v1/repos/ada/NAME/stacks/s/land", {}],
+      ["POST", "/v1/sandboxes", { mounts: [{ repoId: "ada/NAME" }] }],
+      ["GET", "/v1/git/ada/NAME.git/info/refs?service=git-upload-pack"],
+      ["GET", "/v1/fs/projects/ada/NAME/members"],
+      ["PUT", "/v1/fs/projects/ada/NAME/members/eve", { role: "viewer" }],
+      ["DELETE", "/v1/fs/projects/ada/NAME/members/eve"],
+      ["POST", "/v1/fs/projects/ada/NAME/parts", "x"],
+      ["POST", "/v1/fs/projects/ada/NAME/files", { oid, size: 1, parts: [oid] }],
+      ["GET", "/v1/fs/projects/ada/NAME/trash"],
+      ["GET", `/v1/fs/projects/ada/NAME/blobs/${oid}`]
+    ]
+    for (const [method, path, body] of routes) {
+      const seen: Array<unknown> = []
+      for (const name of ["secret", "never9"]) {
+        const r = await legacyCall("eve", method, path.replace("NAME", name), body === undefined ? undefined : JSON.parse(JSON.stringify(body).replace("NAME", name)))
+        seen.push([r.status, (await r.text()).replaceAll(name, "NAME")])
+      }
+      expect([path, seen[0]]).toEqual([path, seen[1]])
+      expect([path, (seen[0] as [number])[0]]).toEqual([path, 404])
+    }
+  })
+  it("does not include another account's object, asked for by ID", async () => {
+    await newProject(hub, "ada", "ada/a")
+    await newProject(hub, "eve", "eve/e")
+    const repo = new Repo()
+    const head = repo.commit({ secret: "only ada" })
+    await save(hub, "ada", "ada/a", "main", repo, null, head)
+    const blob = repo.git("rev-parse", `${head}:secret`)
+    expect([
+      (await call(hub, "eve", "POST", "/projects/eve/e/objects/missing", { oids: [blob, head] })).json.missing.length,
+      (await call(hub, "eve", "GET", `/projects/eve/e/blobs/${blob}`)).status,
+      (await call(hub, "eve", "GET", `/projects/eve/e/trees/${head}`)).status,
+      (await call(hub, "eve", "POST", "/projects/eve/e/pack", { want: [head], have: [] })).status,
+      (await call(hub, "eve", "PUT", "/projects/eve/e/branches/x", { requestId: "r", from: { commit: head } })).json.code
+    ]).toEqual([2, 404, 404, 404, "objects_missing"])
+  })
+})
+
 describe("trash", () => {
   it("is given up only by a maintainer or whoever owns the branch", async () => {
     await newProject(hub, "ada", "ada/team")

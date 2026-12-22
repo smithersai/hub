@@ -314,10 +314,12 @@ export const HubLive = Layer.effect(Hub) {
 
   function loadRepo(repoId: string): RepoRecord!HubError {
     const raw = meta.get(NS_REPO, repoId)
-    if (raw === undefined) {
-      throw new HubNotFoundError({ kind: "repo", id: repoId, message: `repo ${repoId} not found` })
-    }
+    if (raw === undefined) throw noRepo(repoId)
     return sync((r) => JSON.parse(r) as RepoRecord, raw)
+  }
+
+  function noRepo(repoId: string): HubNotFoundError {
+    return new HubNotFoundError({ kind: "repo", id: repoId, message: `repo ${repoId} not found` })
   }
 
   function resolveActorRole(actor: string, repo: RepoRecord): RepoRole | undefined!HubError {
@@ -355,23 +357,22 @@ export const HubLive = Layer.effect(Hub) {
     meta.put(NS_ACL, aclKey(repoId, actor), sync((r) => JSON.stringify({ role: r }), role))
   }
 
-  /** Snapshot commits, stacks and sandboxes don't apply to a Git project; `HubFs` serves those. */
-  function requireSnapshot(repo: RepoRecord): void!HubInvalidInputError {
+  /**
+   * Snapshot commits, stacks and sandboxes don't apply to a Git project; `HubFs` serves those.
+   * Only someone who can open it is told that. To anyone else it does not exist.
+   */
+  function requireSnapshot(repo: RepoRecord, role: RepoRole | undefined): void!HubError {
     if (repo.format === "git") {
+      if (role === undefined) throw noRepo(repo.id)
       throw new HubInvalidInputError({ field: "format", message: `${repo.id} is a Git project. Open it through /v1/fs.` })
     }
   }
 
   function requireRead(actor: string, repoId: string, allowedRepos?: ReadonlyArray<string>): { repo: RepoRecord; role: RepoRole }!HubError {
-    const found = requireMember(actor, repoId, allowedRepos)
-    requireSnapshot(found.repo)
-    return found
-  }
-
-  function requireMember(actor: string, repoId: string, allowedRepos?: ReadonlyArray<string>): { repo: RepoRecord; role: RepoRole }!HubError {
     assertRepoInTokenScope(actor, repoId, allowedRepos)
     const repo = loadRepo(repoId)
     const role = resolveActorRole(actor, repo)
+    requireSnapshot(repo, role)
     if (role === undefined) {
       throw new HubPermissionError({
         actor,
@@ -786,7 +787,7 @@ export const HubLive = Layer.effect(Hub) {
       return withSpan("Hub.grantRole") {
         validateActorName("targetActor", input.targetActor)
         validateRepoRole("role", input.role)
-        const { role } = requireMember(input.actor, input.repoId)
+        const { role } = requireRead(input.actor, input.repoId)
         if (role !== "maintainer") {
           throw new HubPermissionError({
             actor: input.actor,
@@ -1272,7 +1273,7 @@ export const HubLive = Layer.effect(Hub) {
             throw new HubInvalidInputError({ field: "mounts", message: `duplicate mount for repo ${req.repoId}` })
           }
           const repo = loadRepo(req.repoId)
-          requireSnapshot(repo)
+          requireSnapshot(repo, resolveActorRole(input.actor, repo))
           const ref = req.ref ?? repo.defaultBranch
           const resolved = resolveRefInternal(input.actor, req.repoId, ref)
           sync(
