@@ -1,14 +1,38 @@
-/** What the server does on its own: flush what it saved. */
+/** What the server does on its own: answer for its own bugs, and flush what it saved. */
 import * as nodeFs from "node:fs"
 import { createRequire, syncBuiltinESMExports } from "node:module"
 import * as nodePath from "node:path"
 import * as Effect from "effect/Effect"
 import { afterAll, describe, expect, it } from "vitest"
-import { PackStore, PackStoreDisk } from "../src/index.ts"
+import { Hub, HubFs, PackStore, PackStoreDisk, startNodeHubServer } from "../src/index.ts"
 import { openHubSqlite } from "../src/internal/sqlite.ts"
-import { removeTempDirs, tempDir } from "./support/fsHarness.ts"
+import { call, removeTempDirs, SECRET, startHub, tempDir, token } from "./support/fsHarness.ts"
 
 afterAll(removeTempDirs)
+
+describe("a bug inside", () => {
+  it("is answered in fixed words, and its own words stay inside", async () => {
+    const real = await startHub({ dir: tempDir() })
+    const bug = Effect.die(new TypeError("cannot read /srv/hub/secret-path of ada"))
+    const server = await Effect.runPromise(
+      startNodeHubServer(0, "127.0.0.1", { authSecret: SECRET }).pipe(
+        Effect.provideService(HubFs, Object.assign({}, real.fs, { getProject: () => bug })),
+        Effect.provideService(Hub, Object.assign({}, real.vcs, { listRepos: () => bug }))
+      )
+    )
+    const ask = async (path: string) => {
+      const r = await fetch(`${server.url}${path}`, { headers: { authorization: `Bearer ${token("ada")}` } })
+      return [r.status, r.headers.get("x-sfs-protocol"), await r.json()]
+    }
+    const error = "The Hub could not answer this request."
+    for (const path of ["/v1/fs/projects/ada/p", "/v1/git/ada/p.git/info/refs?service=git-upload-pack"]) {
+      expect([path, ...(await ask(path))]).toEqual([path, 500, "1", { error, tag: "FsError", code: "internal", retryable: false, details: {} }])
+    }
+    expect(await ask("/v1/repos")).toEqual([500, null, { error }])
+    await server.close()
+    await real.close()
+  })
+})
 
 describe("a power loss after an answer", () => {
   it("finds the pack: its file is flushed before its name, and every new folder up to an old one", async () => {

@@ -64,7 +64,7 @@ export type FsErrorCode =
   | "project_exists" | "branch_exists" | "head_moved" | "not_fast_forward" | "objects_missing"
   | "merge_conflict" | "default_branch" | "snapshot_project" | "object_collision"
   | "pack_too_large" | "object_too_large" | "push_too_large" | "batch_too_large"
-  | "range_not_satisfiable" | "corrupt_object" | "busy"
+  | "internal" | "range_not_satisfiable" | "corrupt_object" | "busy"
 
 export error FsError {
   code: FsErrorCode

@@ -207,3 +207,53 @@ describe("a push of objects that do not fit together", () => {
     expect((await call(hub, "ada", "GET", `/projects/ada/mods/trees/${pushed.json.branch.head}`)).status).toBe(200)
   })
 })
+
+describe("hostile input", () => {
+  it("answers 400 to names that are not valid Unicode, wherever a branch is named", async () => {
+    await newProject(hub, "ada", "ada/names")
+    const repo = new Repo()
+    const head = repo.commit({ a: "1" })
+    await save(hub, "ada", "ada/names", "main", repo, null, head)
+    const at = "/v1/fs/projects/ada/names"
+    const send = async (method: string, path: string, body?: string) => {
+      const r = await fetch(`${hub.url}${path}`, { method, headers: { authorization: `Bearer ${token("ada")}` }, ...(body === undefined ? {} : { body }) })
+      return [r.status, ((await r.json()) as { code: string }).code]
+    }
+    expect(await send("PUT", `${at}/branches/x`, '{"requestId":"r","from":{"branch":"\\ud800"}}')).toEqual([400, "invalid_request"])
+    expect(await send("POST", "/v1/fs/projects", '{"project":"ada/z","requestId":"r","defaultBranch":"\\udc00"}')).toEqual([400, "invalid_request"])
+    await call(hub, "ada", "PUT", "/projects/ada/names/branches/b", { requestId: "b" })
+    const { id } = (await call(hub, "ada", "DELETE", `/projects/ada/names/branches/b?expectedHead=${head}`)).json
+    expect(await send("POST", `${at}/trash/${id}/restore`, '{"as":"\\ud800"}')).toEqual([400, "invalid_request"])
+    expect(await send("GET", `${at}/branches/%ff`)).toEqual([400, "invalid_request"])
+  })
+  it("refuses a name over 4,096 bytes at upload, and lists one of exactly that", async () => {
+    await newProject(hub, "ada", "ada/long")
+    const upload = async (name: string) => {
+      const objects: Array<RawObject> = []
+      const tree = put(objects, { kind: "tree", bytes: encodeTree([{ name, mode: 0o100644, oid: put(objects, { kind: "blob", bytes: Buffer.from("x") }) }]) })
+      const head = put(objects, { kind: "commit", bytes: encodeCommit({ tree, parents: [], ...person }) })
+      return { head, up: await call(hub, "ada", "POST", "/projects/ada/long/packs", writePack(objects)) }
+    }
+    for (const name of ["n".repeat(4_097), "n".repeat(70_000), `${"é".repeat(2_048)}n`]) expect((await upload(name)).up.json.code).toBe("unsupported_path")
+    const { head } = await upload("é".repeat(2_048))
+    expect((await call(hub, "ada", "GET", `/projects/ada/long/trees/${head}`)).status).toBe(200)
+  })
+  it("answers a path too long to list with its own error, and lists the folder itself", async () => {
+    await newProject(hub, "ada", "ada/deep")
+    const objects: Array<RawObject> = []
+    let tree = put(objects, { kind: "tree", bytes: encodeTree([{ name: "f", mode: 0o100644, oid: put(objects, { kind: "blob", bytes: Buffer.from("x") }) }]) })
+    for (let i = 0; i < 17; i++) tree = put(objects, { kind: "tree", bytes: encodeTree([{ name: "d".repeat(4_000), mode: 0o040000, oid: tree }]) })
+    const head = put(objects, { kind: "commit", bytes: encodeCommit({ tree, parents: [], ...person }) })
+    await call(hub, "ada", "POST", "/projects/ada/deep/packs", writePack(objects))
+    expect((await call(hub, "ada", "POST", "/projects/ada/deep/branches/main/push", { expectedHead: null, head })).status).toBe(200)
+    expect((await call(hub, "ada", "GET", `/projects/ada/deep/trees/${head}?depth=all`)).json.code).toBe("unsupported_path")
+    expect((await call(hub, "ada", "GET", `/projects/ada/deep/trees/${head}`)).status).toBe(200)
+  })
+  it("tells nobody what broke inside, on either kind of route", async () => {
+    // `%` alone is a malformed escape, which older code let through as an exception.
+    for (const path of ["/v1/fs/projects/ada/%/branches", "/v1/repos/%/x/refs/main", "/v1/git/%/x.git/info/refs"]) {
+      const text = await (await legacyCall("ada", "GET", path)).text()
+      expect([path, /URIError|TypeError|at \S+:\d+/.test(text)]).toEqual([path, false])
+    }
+  })
+})

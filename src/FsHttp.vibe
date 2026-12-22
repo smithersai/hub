@@ -34,6 +34,7 @@ const STATUS: Readonly<Record<FsErrorCode, number>> = {
   batch_too_large: 413,
   range_not_satisfiable: 416,
   corrupt_object: 500,
+  internal: 500,
   busy: 503
 }
 
@@ -59,7 +60,11 @@ export function fsFailureResponse(error: FsFailure | HubAuthError): Response {
 }
 
 export function handleFsRequest(request: Request, options: HubHttpOptions): Response!!HubFs {
-  const response = route(request, options) catch (e) => fsFailureResponse(e)
+  // A bug's message can hold a path or a person's text, so it goes nowhere: only its kind is logged.
+  const response = Effect.catchDefect(() => { return route(request, options) catch (e) => fsFailureResponse(e) }, (defect) => {
+    logError("request failed", { route: "fs", defect: defect instanceof Error ? defect.name : typeof defect })
+    return failure(500, "internal", "The Hub could not answer this request.")
+  })
   sync((r, v) => { r.headers.set("x-sfs-protocol", v) }, response, String(FS_PROTOCOL))
   return response
 }

@@ -253,6 +253,8 @@ export service HubFs {
 }
 
 const STATE_ATTEMPTS = 1_000
+/** What `path_len` in a listing can say. */
+const MAX_LISTED_PATH = 65_535
 const NO_COMMITS: ReadonlyMap<string, CommitRow> = new Map()
 
 function notFound(code: "project_not_found" | "branch_not_found" | "object_not_found" | "trash_not_found", message: string): FsError {
@@ -471,6 +473,9 @@ function listInto(place: Place, tree: string, prefix: string, after: ReadonlyArr
     const onCursor = i === 0 && found >= 0
     if (!onCursor) {
       const row = rows.get(item.oid)
+      if (path.length > MAX_LISTED_PATH / 4 && sync((p) => Buffer.byteLength(p), path) > MAX_LISTED_PATH) {
+        throw new FsError({ code: "unsupported_path", message: "A path below this folder is too long to list. List it one folder at a time.", details: { path: `${path.slice(0, 200)}…`, limit: MAX_LISTED_PATH } })
+      }
       out.push({ path, mode: item.mode, oid: item.oid, size: row?.size ?? 0, sha256: row?.sha256 })
     }
     if (deep && isTreeMode(item.mode)) listInto(place, item.oid, `${path}/`, onCursor ? after.slice(1) : [], deep, most, out)
@@ -802,6 +807,7 @@ function createBranch(
   const main = opened.repo.defaultBranch
   const from = input.from ?? { branch: main }
   if ("commit" in from) requireOid("from.commit", from.commit)
+  else requireBranchName(from.branch)
   const verify = verifier(opened.place, limits)
   return change(project, (state, now) => {
     const existing = loadBranch(project, name)

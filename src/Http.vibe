@@ -568,7 +568,7 @@ export function startNodeHubServer(
           }
           res.statusCode = 500
           res.setHeader("content-type", "application/json")
-          res.end(JSON.stringify({ error: String(err) }))
+          res.end(JSON.stringify({ error: "The Hub could not answer this request." }))
         }
       })
 
