@@ -182,7 +182,7 @@ export function loadTrees(place: Place, oids: ReadonlyArray<string>): Map<string
   return parseTrees(place, loadRows(place, oids), oids)
 }
 
-function parseTrees(place: Place, rows: ReadonlyMap<string, ObjectRow>, oids: ReadonlyArray<string>): Map<string, ReadonlyArray<TreeItem>>!FsFailure!FsStores {
+export function parseTrees(place: Place, rows: ReadonlyMap<string, ObjectRow>, oids: ReadonlyArray<string>): Map<string, ReadonlyArray<TreeItem>>!FsFailure!FsStores {
   const wanted: Array<{ oid: string; row: ObjectRow }> = []
   for (const oid of oids) {
     const row = rows.get(oid)

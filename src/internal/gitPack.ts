@@ -92,6 +92,13 @@ function tooInflated(limit: number, deltas: boolean): GitDataError {
   )
 }
 
+/** The most bytes an object of this kind may have, and what to call it. A delta's own kind is not known. */
+function limitOf(kind: GitKind | undefined, limits: PackLimits): readonly [number, string] {
+  if (kind === "tree") return [limits.treeBytes, "folder"]
+  if (kind === "commit" || kind === "tag") return [limits.commitBytes, "commit or tag"]
+  return [limits.objectBytes, "file in a pack"]
+}
+
 export function scanPack(pack: Uint8Array, limits: PackLimits): ScannedPack {
   if (pack.byteLength < HEADER + TRAILER || Buffer.from(pack.subarray(0, 4)).toString("latin1") !== "PACK") {
     throw invalid("body is not a Git packfile")
@@ -124,7 +131,7 @@ export function scanPack(pack: Uint8Array, limits: PackLimits): ScannedPack {
       size += (byte & 0x7f) * scale
       scale *= 128
     }
-    const [most, what] = type === 2 ? [limits.treeBytes, "folder"] : type === 1 || type === 4 ? [limits.commitBytes, "commit or tag"] : [limits.objectBytes, "file in a pack"]
+    const [most, what] = limitOf(KIND_OF[type], limits)
     if (size > most) throw tooBig(most, size, what)
     let baseAt: number | undefined
     let baseOid: string | undefined
@@ -173,7 +180,7 @@ export function scanPack(pack: Uint8Array, limits: PackLimits): ScannedPack {
   return { pack, objects, deltas }
 }
 
-export function applyDelta(base: Uint8Array, delta: Uint8Array, limit: number): Uint8Array {
+export function applyDelta(base: Uint8Array, delta: Uint8Array, limit: number, what = "file in a pack"): Uint8Array {
   let at = 0
   const varint = (): number => {
     let value = 0
@@ -188,7 +195,7 @@ export function applyDelta(base: Uint8Array, delta: Uint8Array, limit: number): 
   }
   if (varint() !== base.byteLength) throw invalid("delta does not match its base")
   const size = varint()
-  if (size > limit) throw tooBig(limit, size, "file in a pack")
+  if (size > limit) throw tooBig(limit, size, what)
   const out = new Uint8Array(size)
   let written = 0
   while (at < delta.byteLength) {
@@ -251,7 +258,9 @@ export function resolveDeltas(scan: ScannedPack, external: ReadonlyMap<string, R
     if (list === undefined) continue
     waiting.delete(key)
     for (const entry of list) {
-      const bytes = applyDelta(base.bytes, entry.delta, limits.objectBytes)
+      // The result is of its base's kind, and nothing after this looks at its size again.
+      const [most, what] = limitOf(base.kind, limits)
+      const bytes = applyDelta(base.bytes, entry.delta, most, what)
       total += bytes.byteLength
       if (total > limits.deltaPackInflatedBytes) throw tooInflated(limits.deltaPackInflatedBytes, true)
       if (beside + total > 2 * limits.deltaPackInflatedBytes) {
@@ -371,7 +380,9 @@ function resolveForPack(
     if (list === undefined) continue
     waiting.delete(key)
     for (const entry of list) {
-      const bytes = applyDelta(base.bytes, entry.delta, limits.objectBytes)
+      // The result is of its base's kind, and nothing after this looks at its size again.
+      const [most, what] = limitOf(base.kind, limits)
+      const bytes = applyDelta(base.bytes, entry.delta, most, what)
       total += bytes.byteLength
       if (total > limits.deltaPackInflatedBytes) throw tooInflated(limits.deltaPackInflatedBytes, true)
       if (beside + total > 2 * limits.deltaPackInflatedBytes) {

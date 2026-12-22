@@ -6,6 +6,7 @@ import * as Stream from "effect/Stream"
 import { afterAll, describe, expect, it } from "vitest"
 import { type FsBranch, FsError, type FsLimits } from "../src/index.ts"
 import { checkStores, Client, type Files, openFs, recoverable, Stores, strays, submodule } from "./support/fsWorld.ts"
+import { deltaPack } from "./support/deltaPack.ts"
 import { type Random, rng } from "./support/random.ts"
 import type { ObjectRow } from "../src/internal/fsModel.ts"
 import { encodeTree, hashObject } from "../src/internal/gitObject.ts"
@@ -717,5 +718,59 @@ describe("creating a branch", () => {
     const small = await cost(10)
     expect(small.writes).toBe(1)
     expect(await cost(5_000)).toEqual(small)
+  })
+})
+
+describe("shortcuts for speed", () => {
+  it("lists changed branches while one of them is deleted", async () => {
+    const w = await world()
+    const head = w.git.commit({ a: "1" }, [])
+    for (const name of ["a", "b", "c"]) await w.time.run(w.save("ada/p", name, null, head))
+    let scanned = false
+    w.stores.scanning = (ns) => Effect.sync(() => void (scanned ||= ns === "fs_branch_rev"))
+    // The first read after the index was scanned is the one that fetches the branches it named.
+    w.stores.pause = () => {
+      if (!scanned) return Effect.void
+      w.stores.pause = undefined
+      return Effect.asVoid(Effect.orDie(w.fs.deleteBranch(ada, "ada/p", "a", head)))
+    }
+    const first = await w.time.run(w.fs.listBranches(ada, "ada/p", { since: 0, limit: 1 }))
+    expect(w.stores.pause).toBeUndefined()
+    expect(first.branches).toEqual([])
+    expect(first.next).toBe("a")
+    const second = await w.time.run(w.fs.listBranches(ada, "ada/p", { since: 0, limit: 5, after: first.next! }))
+    expect(second.branches.map((b) => b.name)).toEqual(["b", "c"])
+    // Whoever goes on from the revision of the first page hears of the deletion.
+    expect((await w.time.run(w.fs.listBranches(ada, "ada/p", { since: first.revision }))).deleted).toEqual(["a"])
+  })
+  it("reads ahead in a deep listing by bytes, not by folders", async () => {
+    const w = await world()
+    const each = 1 << 20
+    const folders = Array.from({ length: 12 }, () => {
+      const count = Math.floor(each / 36)
+      const oids = randomBytes(20 * count)
+      return encodeTree(Array.from({ length: count }, (_, i) => ({ name: `f${String(i).padStart(7, "0")}`, mode: 0o100644, oid: oids.toString("hex", i * 20, i * 20 + 20) })))
+    })
+    for (const bytes of folders) await w.time.run(w.fs.uploadPack(ada, "ada/p", writePack([{ kind: "tree", bytes }])))
+    const root = encodeTree(folders.map((bytes, i) => ({ name: `d${String(i).padStart(2, "0")}`, mode: 0o040000, oid: hashObject("tree", bytes) })))
+    await w.time.run(w.fs.uploadPack(ada, "ada/p", writePack([{ kind: "tree", bytes: root }])))
+    let read = 0
+    for (const [key, pack] of w.stores.packs) {
+      const slice = pack.slice.bind(pack)
+      w.stores.packs.set(key, Object.assign(pack, { slice: (from: number, to: number) => { read += to - from; return slice(from, to) } }))
+    }
+    const page = Buffer.from(await w.time.run(w.fs.readTree(ada, "ada/p", hashObject("tree", root), { depth: "all", limit: 256 })))
+    expect(page.readUInt32LE(8)).toBe(256)
+    expect(read).toBeGreaterThan(0)
+    expect(read).toBeLessThan(6 * each)
+  })
+  it("limits a commit or folder that a delta makes as it limits any other", async () => {
+    const w = await world({ commitBytes: 2_000, treeBytes: 2_000 })
+    const commit = Buffer.from(`tree ${"0".repeat(40)}\nauthor a <a@example.invalid> 1 +0000\ncommitter a <a@example.invalid> 1 +0000\n\n${"m".repeat(1_500)}`)
+    await w.time.run(w.fs.uploadPack(ada, "ada/p", writePack([{ kind: "commit", bytes: commit }])))
+    const grow = (added: number) => w.fs.uploadPack(ada, "ada/p", deltaPack({ kind: "commit", base: commit, copied: commit.byteLength, added: Buffer.alloc(added, "n") }))
+    expect(commit.byteLength + 100).toBeLessThan(2_000)
+    await w.time.run(grow(100))
+    expect(await w.time.run(tag(grow(1_000)))).toBe("object_too_large")
   })
 })

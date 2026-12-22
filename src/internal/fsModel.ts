@@ -79,6 +79,20 @@ export const INLINE_BYTES = 16 * 1024
 export const INLINE_PACK_BYTES = 8 * 1024 * 1024
 /** Trees and commits inflated together while walking a history. */
 export const WALK_BYTES = 16 * 1024 * 1024
+/** Folders one deep listing may read before it is sure to need them. */
+export const PREFETCH_BYTES = 4 * 1024 * 1024
+/** Bytes that one request may still spend. */
+export class Allowance {
+  #left: number
+  constructor(bytes: number) {
+    this.#left = bytes
+  }
+  take(bytes: number): boolean {
+    if (bytes > this.#left) return false
+    this.#left -= bytes
+    return true
+  }
+}
 /** Folders one comparison or merge may open. Only trees that repeat themselves to look endless reach it. */
 export const WALK_FOLDERS = 100_000
 /** Parent links one push may add, so commits that name thousands of parents cannot fill memory. */

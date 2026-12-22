@@ -25,18 +25,20 @@ function delta(base: Uint8Array, copied: number, added: Uint8Array): Uint8Array 
 }
 
 export interface Change {
+  /** What the base is, a file if nothing is said. */
+  readonly kind?: "blob" | "tree" | "commit"
   readonly base: Uint8Array
   readonly copied: number
   readonly added: Uint8Array
 }
 
-/** Deltas against files the project must already have. */
+/** Deltas against objects the project must already have. */
 export function deltaPack(...changes: ReadonlyArray<Change>): Uint8Array {
   const parts: Array<Uint8Array> = [packHeader(changes.length)]
-  for (const { base, copied, added } of changes) {
+  for (const { kind = "blob", base, copied, added } of changes) {
     const bytes = delta(base, copied, added)
     const header = [(7 << 4) | (bytes.byteLength % 16) | 0x80, ...varint(Math.floor(bytes.byteLength / 16))]
-    parts.push(Uint8Array.from(header), Buffer.from(hashObject("blob", base), "hex"), deflateSync(bytes))
+    parts.push(Uint8Array.from(header), Buffer.from(hashObject(kind, base), "hex"), deflateSync(bytes))
   }
   const body = Buffer.concat(parts)
   return Buffer.concat([body, createHash("sha1").update(body).digest()])

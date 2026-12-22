@@ -19,6 +19,7 @@ import { PackStore } from "./PackStore.vibe"
 import { canWriteRef } from "./internal/refPolicy.ts"
 import {
   addUsage,
+  Allowance,
   branchKey,
   branchRevAfter,
   branchRevKey,
@@ -51,6 +52,7 @@ import {
   NS_REPO,
   NS_STATE,
   NS_TRASH,
+  PREFETCH_BYTES,
   NS_USAGE,
   objectKey,
   type ObjectRow,
@@ -77,6 +79,7 @@ import {
   loadCommits,
   loadRows,
   loadTrees,
+  parseTrees,
   mergeBases,
   mergeTrees,
   missing,
@@ -517,7 +520,8 @@ function listInto(
   after: ReadonlyArray<string>,
   deep: boolean,
   page: Page<PendingListedEntry>,
-  treeCache: Map<string, ReadonlyArray<TreeItem>>
+  treeCache: Map<string, ReadonlyArray<TreeItem>>,
+  ahead: Allowance
 ): void!FsFailure!FsStores {
   let all = treeCache.get(tree)
   if (all === undefined) {
@@ -528,7 +532,8 @@ function listInto(
   const found = after.length === 0 ? -1 : all.findIndex((item) => item.name === after[0])
   if (after.length > 0 && found < 0) throw invalidRequest("after", "The page cursor is not a path in this folder.")
   const start = found < 0 ? 0 : found
-  // Prefetch a bounded wave of immediate child trees when deep-listing a large page.
+  // Read a few child folders at once when a deep listing has much room. A folder can be large, and
+  // all of them stay in memory, so the whole request shares one allowance of bytes.
   if (deep) {
     const remaining = page.most - page.rows.length
     const prefetchCap = Math.min(64, Math.floor(remaining / 4))
@@ -546,7 +551,17 @@ function listInto(
         return out
       }, all, start, prefetchCap, treeCache, isTreeMode)
       if (subOids.length > 1) {
-        const batch = loadTrees(place, subOids) catch () => undefined
+        const rows = loadRows(place, subOids)
+        const some = sync((ids, r, room) => {
+          const out: Array<string> = []
+          for (const id of ids) {
+            const size = r.get(id)?.size
+            if (size === undefined || !room.take(size)) break
+            out.push(id)
+          }
+          return out
+        }, subOids, rows, ahead)
+        const batch = some.length === 0 ? undefined : (parseTrees(place, rows, some) catch () => undefined)
         if (batch !== undefined) sync((c, m) => { for (const [k, v] of m) c.set(k, v) }, treeCache, batch)
       }
     }
@@ -560,7 +575,7 @@ function listInto(
       page.add({ path, mode: item.mode, oid: item.oid }, entryBytes(path))
     }
     if (page.more) return
-    if (deep && isTreeMode(item.mode)) listInto(place, item.oid, `${path}/`, onCursor ? after.slice(1) : [], deep, page, treeCache)
+    if (deep && isTreeMode(item.mode)) listInto(place, item.oid, `${path}/`, onCursor ? after.slice(1) : [], deep, page, treeCache, ahead)
     if (page.more) return
   }
 }
@@ -822,7 +837,7 @@ function listBranches(caller: FsCaller, project: string, input: FsPage & { since
   const most = clampLimit(input.limit, limits.pageRows)
   const prefix = `${project}:`
   let shown: Array<BranchRow>
-  let hasMore = false
+  let next: string | null = null
   if (since >= 0 && state.revIndex === true && state.revision - since <= 10_000) {
     // O(changed) scan via the revision secondary index instead of scanning every branch in the project.
     const changedEnc: Array<string> = []
@@ -840,9 +855,12 @@ function listBranches(caller: FsCaller, project: string, input: FsPage & { since
         revAfter = page[page.length - 1]!.key
       }
     }
-    const ordered = sync((list) => list.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), changedEnc)
-    hasMore = ordered.length > most
+    // A branch that moved during the scan is in it twice.
+    const ordered = sync((list) => [...new Set(list)].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0)), changedEnc)
+    const hasMore = ordered.length > most
     const wanted = ordered.slice(0, most)
+    // By the index, not by the rows: any of them may be deleted by now.
+    if (hasMore) next = wanted[wanted.length - 1]!
     const raws = wanted.length === 0 ? [] : MetadataStore.getMany(NS_BRANCH, wanted.map((enc) => `${prefix}${enc}`))
     shown = sync((values) => {
       const out: Array<BranchRow> = []
@@ -863,8 +881,8 @@ function listBranches(caller: FsCaller, project: string, input: FsPage & { since
       if (page.length < 1_000 || rows.length > most) break
       after = page[page.length - 1]!.key
     }
-    hasMore = rows.length > most
     shown = rows.slice(0, most)
+    if (rows.length > most) next = encodeURIComponent(shown[shown.length - 1]!.name)
   }
   const bases = sync((list) => [...new Set(list.flatMap((row) => (row.baseBranch === null ? [] : [row.baseBranch])))], shown)
   const baseRaws = bases.length === 0 ? [] : MetadataStore.getMany(NS_BRANCH, bases.map((name) => branchKey(project, name)))
@@ -887,7 +905,7 @@ function listBranches(caller: FsCaller, project: string, input: FsPage & { since
     reset,
     deleted: gone.filter((_, i) => back[i] === undefined),
     branches: shown.map((row) => present(row, row.baseBranch === null ? undefined : heads.get(row.baseBranch))),
-    next: hasMore ? encodeURIComponent(shown[shown.length - 1]!.name) : null
+    next
   }
 }
 
@@ -1302,7 +1320,7 @@ function readTree(caller: FsCaller, project: string, oid: string, input: FsPage 
   const { place } = openGit(caller, project)
   const page = sync((most, bytes) => new Page<PendingListedEntry>(most, bytes), clampLimit(input.limit, limits.pageEntries), limits.pageBytes)
   const treeCache = sync(() => new Map<string, ReadonlyArray<TreeItem>>())
-  listInto(place, treeOf(place, oid), "", input.after === undefined ? [] : input.after.split("/"), input.depth === "all", page, treeCache)
+  listInto(place, treeOf(place, oid), "", input.after === undefined ? [] : input.after.split("/"), input.depth === "all", page, treeCache, sync((most) => new Allowance(most), PREFETCH_BYTES))
   const blobOids = sync((list, isDir, isSub) => {
     const seen = new Set<string>()
     for (const item of list) {
