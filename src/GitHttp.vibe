@@ -11,7 +11,7 @@ import { concat, DELIM, FLUSH, packet, readUntilFlush, sideband, withBearer } fr
 
 const ZERO = "0".repeat(40)
 const AGENT = "agent=smithers-hub"
-/** Ref commands and negotiation lines beside a pack. */
+/** What a fetch may say it wants and has. */
 const COMMAND_BYTES = 4 * 1024 * 1024
 const HEADS = "refs/heads/"
 
@@ -170,11 +170,14 @@ interface RefCommand {
 }
 
 function receivePack(request: Request, caller: FsCaller, project: string): Response!FsFailure!HubFs {
-  const limit = HubFs().limits.packBytes + COMMAND_BYTES
-  const declared = Number(request.headers.get("content-length") ?? limit)
-  // A gzipped body can be as large as the limit once unpacked, whatever it declares.
-  const size = request.headers.get("content-encoding") === "gzip" || !(declared <= limit) ? limit : declared
-  return HubFs.reserve(caller, project, size, receive(request, caller, project, limit))
+  // What one person can always reserve, so the budget covers the whole request, its commands included.
+  const { packBytes } = HubFs().limits
+  // Git does not compress a push. A client that does has the body here twice while it is unpacked.
+  if (request.headers.get("content-encoding") === "gzip") {
+    return HubFs.reserve(caller, project, packBytes, receive(request, caller, project, Math.floor(packBytes / 2)))
+  }
+  const declared = Number(request.headers.get("content-length") ?? packBytes)
+  return HubFs.reserve(caller, project, declared <= packBytes ? declared : packBytes, receive(request, caller, project, packBytes))
 }
 
 function receive(request: Request, caller: FsCaller, project: string, limit: number): Response!FsFailure!HubFs {

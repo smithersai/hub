@@ -71,6 +71,7 @@ export interface MemoryWatch {
   /**
    * Stop, and answer the bytes in use at the start and at the highest sample. Garbage not yet
    * collected counts, so the truth is lower.
+   * A sample is taken only while the isolate waits for something: a peak inside one computation is not seen.
    */
   stop(): Promise<{ readonly idle: number; readonly peak: number; readonly samples: number }>
 }

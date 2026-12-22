@@ -1,14 +1,20 @@
 /** What the server does on its own: hold a bounded amount of memory, collect on a schedule, and flush what it saved. */
+import { randomBytes } from "node:crypto"
 import * as nodeFs from "node:fs"
 import * as nodeHttp from "node:http"
 import { createRequire, syncBuiltinESMExports } from "node:module"
 import * as nodePath from "node:path"
 import { DatabaseSync } from "node:sqlite"
+import { gzipSync } from "node:zlib"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
+import * as Exit from "effect/Exit"
 import * as Fiber from "effect/Fiber"
 import { afterAll, describe, expect, it } from "vitest"
-import { DEFAULT_FS_LIMITS, Hub, HubFs, PackStore, PackStoreDisk, startNodeHubServer, WORKER_FS_LIMITS, workerFsLimits } from "../src/index.ts"
+import { DEFAULT_FS_LIMITS, type FsBlob, handleFsRequest, Hub, HubFs, PackStore, PackStoreDisk, startNodeHubServer, WORKER_FS_LIMITS, workerFsLimits } from "../src/index.ts"
+import { encodeTree, hashObject } from "../src/internal/gitObject.ts"
+import { writePack } from "../src/internal/gitPack.ts"
+import { FLUSH, packet } from "../src/internal/gitWire.ts"
 import { openHubSqlite } from "../src/internal/sqlite.ts"
 import { call, newProject, removeTempDirs, Repo, save, SECRET, startHub, tempDir, token } from "./support/fsHarness.ts"
 import { openFs, Stores } from "./support/fsWorld.ts"
@@ -21,6 +27,69 @@ const until = async (done: () => Promise<boolean>): Promise<void> => {
   }
   throw new Error("it never happened")
 }
+
+describe("unpacking at once", () => {
+  /** How many uploads were between storing their bytes and naming them, at most. */
+  const most = async (packs: ReadonlyArray<Uint8Array>) => {
+    const stores = new Stores()
+    const fs = await openFs(stores, { bytesAtOnce: 3_000_000, deltaPackInflatedBytes: 1_000_000 })
+    await Effect.runPromise(fs.createProject({ actor: "ada" }, { project: "ada/p", requestId: "p" }))
+    let seen = 0
+    stores.pause = () => Effect.andThen(Effect.sync(() => { seen = Math.max(seen, stores.parsed<{ state: string }>("fs_pack").filter(([, p]) => p.state === "pending").length) }), Effect.yieldNow)
+    const stored = await Effect.runPromise(Effect.all(packs.map((pack) => fs.uploadPack({ actor: "ada" }, "ada/p", pack)), { concurrency: "unbounded" }))
+    expect(stored.map((s) => s.objects)).toEqual(packs.map(() => 1))
+    return seen
+  }
+  // Folders, which are kept in memory, that compress to nearly nothing: a small body says little about what it needs.
+  const oid = "a".repeat(40)
+  const folder = (n: number, entries: number) => writePack([{ kind: "tree", bytes: encodeTree(Array.from({ length: entries }, (_, i) => ({ name: `f${n}-${String(i).padStart(6, "0")}`, mode: 0o100644, oid }))) }])
+  it("is one upload at a time when each needs the most a pack may, and many when each needs little", async () => {
+    const large = Array.from({ length: 6 }, (_, n) => folder(n, 20_000))
+    expect(large[0]!.byteLength).toBeLessThan(150_000)
+    expect(await most(large)).toBe(1)
+    expect(await most(Array.from({ length: 6 }, (_, n) => folder(n, 10)))).toBeGreaterThan(2)
+  })
+  it("keeps a batch's room until its reply is made", async () => {
+    const fs = await openFs(new Stores(), { bytesAtOnce: 1_500, batchBytes: 500 })
+    await Effect.runPromise(fs.createProject({ actor: "ada" }, { project: "ada/p", requestId: "p" }))
+    const bytes = Buffer.from("content")
+    await Effect.runPromise(fs.uploadPack({ actor: "ada" }, "ada/p", writePack([{ kind: "blob", bytes }])))
+    const read = <A>(use: (files: ReadonlyArray<FsBlob>) => A) => fs.readBlobs({ actor: "ada" }, "ada/p", [hashObject("blob", bytes)], use)
+    const inside = await Effect.runPromise(read(() => Exit.isSuccess(Effect.runSyncExit(read((files) => files.length)))))
+    expect(inside).toBe(false)
+    expect(Effect.runSync(read((files) => files.length))).toBe(1)
+  })
+  it("has room reserved for all a Git push holds, unpacked or not", async () => {
+    const hub = await startHub({ limits: { packBytes: 10_000 } })
+    await newProject(hub, "ada", "ada/p")
+    const repo = new Repo()
+    const pushed = (head: string, pack: Uint8Array) => Buffer.concat([...[`${"0".repeat(40)} ${head} refs/heads/${head.slice(0, 7)}\0report-status`].map(packet), FLUSH, pack])
+    const head = repo.commit({ a: "1" })
+    const reserved: Array<number> = []
+    const reserve: typeof hub.fs.reserve = (caller, project, bytes, work) => {
+      reserved.push(bytes)
+      return hub.fs.reserve(caller, project, bytes, work)
+    }
+    const fs = new Proxy(hub.fs, { get: (target, name) => (name === "reserve" ? reserve : Reflect.get(target, name)) })
+    const send = async (body: Uint8Array, headers: Record<string, string> = {}) => {
+      const request = new Request("http://hub/v1/git/ada/p.git/git-receive-pack", { method: "POST", headers: { authorization: `Bearer ${token("ada")}`, ...headers }, body: body as Uint8Array<ArrayBuffer> })
+      const response = await hub.run(Effect.provideService(handleFsRequest(request, { authSecret: SECRET }), HubFs, fs))
+      return [response.status, response.status === 200 ? /unpack ok/.test(await response.text()) : ((await response.json()) as { code: string }).code]
+    }
+    const body = pushed(head, repo.pack(head))
+    expect(await send(body, { "content-length": String(body.byteLength) })).toEqual([200, true])
+    expect(await send(pushed(repo.commit({ a: "2" }), repo.pack(repo.git("rev-parse", "HEAD"))))).toEqual([200, true])
+    const third = repo.commit({ a: "3" })
+    const zipped = gzipSync(pushed(third, repo.pack(third)))
+    expect(await send(zipped, { "content-encoding": "gzip" })).toEqual([200, true])
+    expect(reserved).toEqual([body.byteLength, 10_000, 10_000])
+    // Both forms are here at once, so each may take half.
+    expect((await send(gzipSync(Buffer.alloc(5_001)), { "content-encoding": "gzip" }))[0]).toBe(400)
+    expect(await send(randomBytes(5_001), { "content-encoding": "gzip" })).toEqual([413, "pack_too_large"])
+    expect(await send(new Uint8Array(10_001))).toEqual([413, "pack_too_large"])
+    await hub.close()
+  })
+})
 
 describe("uploads at once", () => {
   const setup = async () => {

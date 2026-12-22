@@ -193,8 +193,7 @@ function projectRoute(request: Request, call: Call, caller: FsCaller, project: s
     }
     case "POST blobs/:id": {
       if (id !== "batch") return unknownRoute()
-      const blobs = HubFs.readBlobs(caller, project, list(readJson(request), "oids"))
-      return binary(sync(encodeBatchResponse, blobs))
+      return binary(HubFs.readBlobs(caller, project, list(readJson(request), "oids"), encodeBatchResponse))
     }
     case "GET blobs/:id": {
       const file = HubFs.openFile(caller, project, id!)

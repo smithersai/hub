@@ -5,7 +5,7 @@ import * as Effect from "effect/Effect"
 import * as Stream from "effect/Stream"
 import { afterAll, describe, expect, it } from "vitest"
 import { type FsBranch, FsError, type FsLimits } from "../src/index.ts"
-import { checkStores, Client, type Files, openFs, recoverable, Stores, submodule } from "./support/fsWorld.ts"
+import { checkStores, Client, type Files, openFs, recoverable, Stores, strays, submodule } from "./support/fsWorld.ts"
 import { type Random, rng } from "./support/random.ts"
 import type { ObjectRow } from "../src/internal/fsModel.ts"
 import { encodeTree, hashObject } from "../src/internal/gitObject.ts"
@@ -18,9 +18,10 @@ const HOUR = 3_600_000
 const DAY = 24 * HOUR
 const ada = { actor: "ada" }
 
+const START = 1_800_000_000_000
 /** A clock the test moves by hand. */
 class Time {
-  now = 1_800_000_000_000
+  now = START
   readonly clock: Clock.Clock = {
     currentTimeMillisUnsafe: () => this.now,
     currentTimeMillis: Effect.sync(() => this.now),
@@ -327,6 +328,16 @@ describe("collection", () => {
     expect((await w.time.run(w.fs.getBranch(ada, "ada/p", "c"))).base).toBeNull()
     expect(checkStores(w.stores)).toEqual([])
   })
+  it("answers a repeated delete the same way, however often the branch was replaced before", async () => {
+    const w = await world()
+    await w.time.run(w.save("ada/p", "main", null, w.git.commit({ a: "0" }, [])))
+    const heads = [w.git.commit({ a: "1" }, []), w.git.commit({ a: "2" }, [])]
+    for (const head of heads) await w.time.run(w.fs.uploadPack(ada, "ada/p", w.git.pack(head)))
+    await w.time.run(w.fs.push(ada, "ada/p", "b", { expectedHead: null, head: heads[0]! }))
+    for (let i = 0; i < 1_002; i++) await w.time.run(w.fs.push(ada, "ada/p", "b", { expectedHead: heads[i % 2]!, head: heads[(i + 1) % 2]!, force: true }))
+    const gone = await w.time.run(w.fs.deleteBranch(ada, "ada/p", "b", heads[0]!))
+    expect(await w.time.run(w.fs.deleteBranch(ada, "ada/p", "b", heads[0]!))).toEqual(gone)
+  }, 60_000)
   it("keeps showing where a branch left its base after the base is gone, while that is still beneath it", async () => {
     const w = await world()
     const first = w.git.commit({ a: "1" }, [])
@@ -412,8 +423,19 @@ const HOSTILE: ReadonlyArray<Uint8Array> = (() => {
 })()
 const FUZZ_LIMITS = { treeBytes: 100_000, objectBytes: 100_000, deltaPackInflatedBytes: 300_000, packInflatedBytes: 1_000_000 }
 
+/** Trash lasts 30 days, and nothing acknowledged may leave it during a run. */
+function later(w: World, random: Random): void {
+  if (w.time.now < START + 27 * DAY) w.time.now += random.pick([HOUR, 25 * HOUR, 2 * DAY])
+}
+
+/** What collection removed while daemons were at work. */
+interface Swept {
+  objects: number
+  packs: number
+}
+
 /** One daemon doing plausible and careless things. */
-function actorStep(w: World, random: Random, seen: Map<string, FsBranch>, acked: Set<string>, given: Set<string>, moves: Array<Moved>, faulty: boolean): Effect.Effect<void> {
+function actorStep(w: World, random: Random, seen: Map<string, FsBranch>, acked: Set<string>, given: Set<string>, moves: Array<Moved>, swept: Swept, faulty: boolean): Effect.Effect<void> {
   const { fs, git } = w
   const project = random.pick(["ada/p", "ada/q"])
   const name = random.pick(["main", "b", "c", "x/y"])
@@ -430,7 +452,7 @@ function actorStep(w: World, random: Random, seen: Map<string, FsBranch>, acked:
     acked.add(`${project} ${branch.head}`)
     if (from !== branch.head) moves.push({ key, from, to: branch.head, revision: branch.revision })
   }
-  const op = random.int(16)
+  const op = random.int(18)
   const action: Effect.Effect<unknown, unknown> = Effect.suspend((): Effect.Effect<unknown, unknown> => {
     if (op <= 4) {
       const parent = known === undefined || random.int(8) === 0 ? [] : [known.head]
@@ -446,7 +468,12 @@ function actorStep(w: World, random: Random, seen: Map<string, FsBranch>, acked:
         seen.set(key, r.branch)
       })
     }
-    if (op === 5) return Effect.map(fs.createBranch(ada, project, name, { requestId: String(random.int(1e9)) }), (r) => moved(null, r.branch))
+    // An unrelated history: a branch leaves the one it started from, which someone may have deleted.
+    if (op === 10 && known !== undefined) {
+      const head = git.commit(files(), [])
+      return Effect.map(Effect.andThen(fs.uploadPack(ada, project, git.pack(head)), fs.push(ada, project, name, { expectedHead: known.head, head, force: true })), (r) => moved(known.head, r.branch))
+    }
+    if (op === 5 || op === 11) return Effect.map(fs.createBranch(ada, project, name, { requestId: String(random.int(1e9)), from: { branch: random.pick(["main", "b", "c", "x/y"]) } }), (r) => moved(null, r.branch))
     if (op === 6 && known !== undefined) return Effect.map(fs.update(ada, project, name, { expectedHead: known.head }), (r) => (r.status === "current" ? seen.set(key, r.branch) : moved(r.previousHead, r.branch)))
     if (op === 7 && known !== undefined) return Effect.map(fs.deleteBranch(ada, project, name, known.head), () => seen.delete(key))
     if (op === 8)
@@ -454,7 +481,13 @@ function actorStep(w: World, random: Random, seen: Map<string, FsBranch>, acked:
         const entry = t.entries[random.int(Math.max(1, t.entries.length))]
         return entry === undefined ? Effect.void : Effect.map(fs.restoreBranch(ada, project, entry.id), (b) => seen.set(`${project}:${b.name}`, b))
       })
-    if (op === 9) return fs.collect(project)
+    if (op === 9) return Effect.map(fs.collect(project), (r) => {
+      swept.objects += r.objects
+      swept.packs += r.packs
+    })
+    // Time passes in the middle of everyone's requests. With faults it waits for the end of the round: a request
+    // that stops for a day and then crashes can leave bytes no row names.
+    if (op >= 16) return faulty ? Effect.void : Effect.sync(() => later(w, random))
     if (op === 12)
       return Effect.flatMap(fs.listTrash(ada, project, {}), (t) => {
         const entry = t.entries[random.int(Math.max(1, t.entries.length))]
@@ -504,15 +537,17 @@ async function concurrent(seed: number, faulty: boolean) {
   /** Whatever a purge gave up on purpose. It may still be held some other way. */
   const given = new Set<string>()
   const moves: Array<Moved> = []
+  const swept: Swept = { objects: 0, packs: 0 }
   w.stores.pause = () => (random.int(4) === 0 ? Effect.yieldNow : Effect.void)
   for (let round = 0; round < 6; round++) {
     if (faulty) w.stores.fuse = { n: w.stores.writes + 1 + random.int(12), when: random.pick(["before", "after"] as const) }
     const actors = Array.from({ length: 4 }, () => {
       const seen = new Map<string, FsBranch>()
-      return Effect.forEach([1, 2, 3, 4, 5, 6], () => Effect.suspend(() => actorStep(w, random, seen, acked, given, moves, faulty)), { discard: true })
+      return Effect.forEach([1, 2, 3, 4, 5, 6], () => Effect.suspend(() => actorStep(w, random, seen, acked, given, moves, swept, faulty)), { discard: true })
     })
     await w.time.run(Effect.all(actors, { concurrency: "unbounded", discard: true }))
     w.stores.fuse = undefined
+    if (faulty) later(w, random)
     expect([seed, round, checkStores(w.stores)]).toEqual([seed, round, []])
   }
   // Whatever was acknowledged is still on a branch, in history, or in trash.
@@ -521,7 +556,7 @@ async function concurrent(seed: number, faulty: boolean) {
     const lost = [...acked].filter((a) => a.startsWith(`${project} `) && !given.has(a) && !kept.has(a.slice(project.length + 1)))
     expect([seed, project, lost]).toEqual([seed, project, []])
   }
-  return { w, moves }
+  return { w, moves, swept }
 }
 
 describe("a day's pause at any point of a request, with collection in it", () => {
@@ -530,6 +565,7 @@ describe("a day's pause at any point of a request, with collection in it", () =>
       const pack = w.git.pack(w.git.commit({ a: "1", "d/b": "2" }, []))
       return () => w.fs.uploadPack(ada, "ada/p", pack)
     },
+    part: async (w) => () => w.fs.uploadPart(ada, "ada/p", Buffer.from("piece")),
     push: async (w) => {
       const head = w.git.commit({ a: "1", "d/b": "2" }, [])
       await w.time.run(w.fs.uploadPack(ada, "ada/p", w.git.pack(head)))
@@ -542,8 +578,8 @@ describe("a day's pause at any point of a request, with collection in it", () =>
       return () => w.fs.storeFile(ada, "ada/p", { oid, size: content.length, parts: [part] })
     }
   }
-  // An upload has its bytes and must succeed. Parts that go between two reads are storage that did not answer, and a repeat says which.
-  it.each([["upload", ["ok"]], ["push", ["ok", "objects_missing"]], ["large file", ["ok", "parts_missing", "HubStorageError"]]] as const)("%s", async (name, allowed) => {
+  // An upload has its bytes and must succeed. The others may have to say what is gone.
+  it.each([["upload", ["ok"]], ["part", ["ok"]], ["push", ["ok", "objects_missing"]], ["large file", ["ok", "parts_missing"]]] as const)("%s", async (name, allowed) => {
     const seen = new Set<string>()
     for (let n = 1, reached = true; reached; n++) {
       const w = await world()
@@ -636,8 +672,11 @@ describe("four daemons at once", () => {
   })
   const seeds = Number(process.env["FS_FUZZ_SEEDS"] ?? 60)
   it(`keeps every invariant and every acknowledged commit (${seeds} seeds)`, { timeout: 600_000 }, async () => {
+    const total: Swept = { objects: 0, packs: 0 }
     for (let seed = 1; seed <= seeds; seed++) {
-      const { w, moves } = await concurrent(seed, false)
+      const { w, moves, swept } = await concurrent(seed, false)
+      total.objects += swept.objects
+      total.packs += swept.packs
       // Compare-and-swap: no two moves of a branch started from the same revision of it.
       const byRevision = new Map<string, Moved>()
       for (const move of moves) {
@@ -651,16 +690,16 @@ describe("four daemons at once", () => {
       w.time.now += 60 * DAY
       for (const project of ["ada/p", "ada/q", "ada/p"]) await w.time.run(w.fs.collect(project))
       expect([seed, checkStores(w.stores)]).toEqual([seed, []])
-      const want = new Set<string>()
-      for (const project of ["ada/p", "ada/q"]) {
-        for (const oid of recoverable(w.stores, project)) want.add(oid)
-      }
-      const commits = w.stores.parsed<{ kind: string }>("fs_object").filter(([, o]) => o.kind === "commit").map(([k]) => k.slice(4))
-      expect([seed, commits.filter((oid) => !want.has(oid))]).toEqual([seed, []])
+      for (const project of ["ada/p", "ada/q"]) expect([seed, project, strays(w.stores, project)]).toEqual([seed, project, []])
     }
+    // Without this, a clock that stands still would let collection pass by doing nothing.
+    expect(total.objects).toBeGreaterThan(10 * seeds)
+    expect(total.packs).toBeGreaterThan(5 * seeds)
   })
   it(`survives a failed or unanswered write in every round (${seeds} seeds)`, { timeout: 600_000 }, async () => {
-    for (let seed = 1_001; seed <= 1_000 + seeds; seed++) await concurrent(seed, true)
+    let objects = 0
+    for (let seed = 1_001; seed <= 1_000 + seeds; seed++) objects += (await concurrent(seed, true)).swept.objects
+    expect(objects).toBeGreaterThan(5 * seeds)
   })
 })
 

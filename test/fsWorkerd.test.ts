@@ -47,6 +47,13 @@ describe("inside workerd", () => {
     expect((await call(hub, "ada", "GET", "/projects/ada/w/branches")).json.branches).toHaveLength(1)
     expect((await call(hub, "ada", "POST", `/projects/ada/w/trash/${gone.json.id}/restore`)).json.head).toBe(head)
     expect((await call(hub, "eve", "GET", at)).json.code).toBe("project_not_found")
+    // The old routes run in the directory object, which has no Git project to refuse. A member is told what a stranger is.
+    for (const actor of ["ada", "eve"]) {
+      for (const path of ["ada/w", "ada/never"]) {
+        const old = await fetch(`${hub.url}/v1/repos/${path}/refs/main`, { headers: { authorization: `Bearer ${token(actor)}` } })
+        expect([actor, path, old.status]).toEqual([actor, path, 404])
+      }
+    }
   }, 60_000)
   it("keeps two accounts in separate objects, and only the catalog in the directory", async () => {
     const rows = async (path: string) => (await (await fetch(`${hub.url}/test/rows/${path}`)).json()) as Array<string>

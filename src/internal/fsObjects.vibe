@@ -22,6 +22,8 @@ import {
   fileOf,
   groupBySize,
   isCarried,
+  isPathTooLong,
+  MAX_PATH_BYTES,
   folderOf,
   mergeStep,
   NO_USAGE,
@@ -32,6 +34,7 @@ import {
   objectKey,
   type ObjectRow,
   INLINE_BYTES,
+  INLINE_PACK_BYTES,
   type PackRow,
   PARENTS_PER_COMMIT,
   pairTrees,
@@ -51,10 +54,10 @@ import {
   parseTree,
   type TreeItem
 } from "./gitObject.ts"
-import { hashFile } from "./gitFile.ts"
+import { hashFile, readFileRange } from "./gitFile.ts"
 import { randomBytes } from "node:crypto"
 import { crc32 } from "node:zlib"
-import { copyEntries, externalBases, inflateExact, type PackedObject, type RawObject, resolveDeltas, scanPack, writePack } from "./gitPack.ts"
+import { copyEntries, externalBases, inflateExact, type PackedObject, packWithoutDeltas, type RawObject, scanPack, writePack } from "./gitPack.ts"
 
 export type FsFailure = FsError | HubStorageError | HubCorruptionError
 export type FsStores = MetadataStore | PackStore
@@ -128,14 +131,33 @@ function verified(oid: string, row: ObjectRow, stream: Uint8Array): Uint8Array!H
   )
 }
 
-/** Verified contents, in the order asked. Nearby objects of a pack come from one read. */
+/** A file stored in parts, whole. Its parts can be much larger than it is, so they are read one at a time. */
+function joinParts(account: string, oid: string, row: ObjectRow, parts: ReadonlyArray<FilePart>): Uint8Array!FsFailure!PackStore {
+  const source = Stream.toAsyncIterable(Stream.provideContext(streamParts(account, oid, parts), Effect.context<PackStore>()))
+  const length = parts.reduce((sum, part) => sum + part.length, 0)
+  return try(async (from, n, size, id, read) => {
+    const out = new Uint8Array(size)
+    let at = 0
+    for await (const chunk of read(from, n, size, id, 0, size)) {
+      out.set(chunk, at)
+      at += chunk.byteLength
+    }
+    return out
+  }, (cause) => fileFailure(cause), source, length, row.size, oid, readFileRange)
+}
+
+/** Verified contents, all in memory: the caller has bounded what they add up to. Nearby objects of a pack come from one read. */
 export function readObjects(place: Place, wanted: ReadonlyArray<{ oid: string; row: ObjectRow }>): Map<string, Uint8Array>!FsFailure!PackStore {
   const out = sync(() => new Map<string, Uint8Array>())
-  const large = wanted.find((item) => item.row.parts !== undefined)
-  if (large !== undefined) throw new FsError({ code: "batch_too_large", message: `File ${large.oid} is too large to read with others. Read it alone.`, details: { oid: large.oid, actual: large.row.size } })
+  for (const { oid, row } of wanted) {
+    if (row.parts === undefined || out.has(oid)) continue
+    const bytes = joinParts(place.account, oid, row, row.parts)
+    sync((map, id, b) => { map.set(id, b) }, out, oid, bytes)
+  }
   const packed = try((items, map, order, join, hash) => {
     const rest: Array<{ oid: string; row: ObjectRow; pack: string; offset: number; length: number }> = []
     for (const item of items) {
+      if (item.row.parts !== undefined) continue
       if (item.row.data !== undefined) {
         const bytes = Buffer.from(item.row.data, "base64")
         if (hash(item.row.kind, bytes) !== item.oid) throw new Error(item.oid)
@@ -197,6 +219,10 @@ export function eachTreePair<E, R>(place: Place, pairs: ReadonlyArray<TreePair>,
   }
 }
 
+export function pathTooLong(path: string): FsError {
+  return new FsError({ code: "unsupported_path", message: "A path below this folder is too long to list. List it one folder at a time.", details: { path: `${path.slice(0, 200)}…`, limit: MAX_PATH_BYTES } })
+}
+
 export function missing(oids: ReadonlyArray<string>): FsError {
   const n = oids.length
   return new FsError({
@@ -208,22 +234,27 @@ export function missing(oids: ReadonlyArray<string>): FsError {
 
 /** Verify and store a pack. Safe to repeat: rows, charge and pack name depend only on the bytes. */
 export function storePack(place: Place, upload: Uint8Array, limits: FsLimits): { pack: string; objects: number }!FsFailure!FsStores {
-  let bytes = upload
-  let scan = try(scanPack, gitData, bytes, limits)
-  if (scan.deltas.length > 0) {
-    const external = externalBases(scan)
-    const rows = loadRows(place, external)
-    const inflated = sync((r) => [...r.values()].reduce((sum, row) => sum + row.size, 0), rows)
-    if (inflated > limits.deltaPackInflatedBytes) {
-      throw new FsError({ code: "pack_too_large", message: "This pack has deltas against files too large to rebuild here. Send it without deltas.", details: { limit: limits.deltaPackInflatedBytes, actual: inflated } })
-    }
-    const bases = readObjects(place, [...rows].map(([oid, row]) => ({ oid, row })))
-    const raw = sync((map, r) => new Map([...map].map(([oid, b]) => [oid, { kind: r.get(oid)!.kind, bytes: b } as RawObject])), bases, rows)
-    const whole = try(resolveDeltas, gitData, scan, raw, limits)
-    bytes = sync(writePack, whole)
-    scan = try(scanPack, gitData, bytes, limits)
+  const pack = sync(sha256Hex, upload)
+  const scan = try(scanPack, gitData, upload, limits)
+  if (scan.deltas.length === 0) return { pack, objects: storeScanned(place, upload, scan.objects) }
+  const bases = loadBases(place, sync(externalBases, scan), limits)
+  const whole = try(packWithoutDeltas, gitData, scan, bases, limits)
+  return { pack, objects: storeScanned(place, whole, try(scanPack, gitData, whole, limits).objects) }
+}
+
+/** Stored objects that a pack's deltas build on. */
+function loadBases(place: Place, oids: ReadonlyArray<string>, limits: FsLimits): Map<string, RawObject>!FsFailure!FsStores {
+  const rows = loadRows(place, oids)
+  const inflated = sync((r) => [...r.values()].reduce((sum, row) => sum + row.size, 0), rows)
+  if (inflated > limits.deltaPackInflatedBytes) {
+    throw new FsError({ code: "pack_too_large", message: "This pack has deltas against files too large to rebuild here. Send it without deltas.", details: { limit: limits.deltaPackInflatedBytes, actual: inflated } })
   }
-  return storeScanned(place, bytes, scan.objects)
+  const found = readObjects(place, [...rows].map(([oid, row]) => ({ oid, row })))
+  return sync((map, r) => {
+    const bases = new Map([...map].map(([oid, bytes]) => [oid, { kind: r.get(oid)!.kind, bytes } as RawObject]))
+    map.clear()
+    return bases
+  }, found, rows)
 }
 
 interface StoredPack {
@@ -247,7 +278,8 @@ function writeStoredPack(account: string, bytes: Uint8Array, wanted: ReadonlyArr
   return { id, row, bytes: kept.pack.byteLength, at: kept.at }
 }
 
-function storeScanned(place: Place, bytes: Uint8Array, scanned: ReadonlyArray<PackedObject>): { pack: string; objects: number }!FsFailure!FsStores {
+/** Returns how many different objects there are. Those already stored gain the project and a new day of grace. */
+function storeScanned(place: Place, bytes: Uint8Array, scanned: ReadonlyArray<PackedObject>): number!FsFailure!FsStores {
   const objects = sync((list) => [...new Map(list.map((o) => [o.oid, o])).values()], scanned)
   // A malformed tree or commit is refused here, before anything is stored.
   try((list, tree, commit) => {
@@ -259,25 +291,29 @@ function storeScanned(place: Place, bytes: Uint8Array, scanned: ReadonlyArray<Pa
   let ours: StoredPack | undefined
   for (let attempt = 0; attempt < TRANSACTION_ATTEMPTS; attempt++) {
     const now = Clock.currentTimeMillis()
-    const keys = objects.map((o) => objectKey(place.account, o.oid))
-    const before: Array<string | undefined> = []
-    for (let at = 0; at < keys.length; at += BATCH) before.push(...MetadataStore.getMany(NS_OBJECT, keys.slice(at, at + BATCH)))
-    const plan = sync((list, raws, name, at, grace, inline) => {
-      const fresh: Array<number> = []
-      const touched: Array<{ index: number; row: ObjectRow }> = []
-      let collision: string | undefined
-      raws.forEach((raw, i) => {
-        const object = list[i]!
-        if (raw === undefined) return void fresh.push(i)
-        const row = JSON.parse(raw) as ObjectRow
-        if (row.kind !== object.kind || row.size !== object.size || row.sha256 !== object.sha256) collision = object.oid
-        const joins = !row.in.includes(name)
-        if (joins || at - row.at > grace / 2) touched.push({ index: i, row: { ...row, at, in: joins ? [...row.in, name] : row.in } })
-      })
-      const rowFor = (i: number, pack: StoredPack): ObjectRow => {
-        const o = list[i]!
+    const fresh = findFresh(place, objects, now)
+    if (fresh === undefined) {
+      yieldNow()
+      continue
+    }
+    if (fresh.length === 0) return objects.length
+    const row = ours === undefined ? undefined : MetadataStore.get(NS_PACK, objectKey(place.account, ours.id))
+    if (ours === undefined || row !== ours.row || !fresh.every((o) => ours!.at.has(o.oid))) {
+      // Collection took the pending row, maybe before the bytes were there. No row will lead to them again.
+      if (ours !== undefined && row !== ours.row) PackStore.remove(place.account, ours.id)
+      ours = writeStoredPack(place.account, bytes, fresh, now)
+    }
+    const usageRaw = MetadataStore.get(NS_USAGE, place.account)
+    const transaction = sync((list, usage, pack, account, name, at, inline, ns, add, none, keyFor) => {
+      let next: UsageRow = usage === undefined ? none : JSON.parse(usage)
+      let room = inline.pack
+      const checks = list.map((o) => ({ namespace: ns.object, key: keyFor(account, o.oid), expectedJson: undefined as string | undefined }))
+      const writes = list.map((o) => {
+        next = add(next, o, 1)
         const range = pack.at.get(o.oid)!
-        return {
+        const beside = o.bytes !== undefined && o.size <= inline.object && o.size <= room
+        if (beside) room -= o.size
+        const row: ObjectRow = {
           kind: o.kind,
           size: o.size,
           ...(o.sha256 !== undefined ? { sha256: o.sha256 } : {}),
@@ -287,52 +323,69 @@ function storeScanned(place: Place, bytes: Uint8Array, scanned: ReadonlyArray<Pa
           crc: o.crc,
           in: [name],
           at,
-          ...(o.bytes !== undefined && o.size <= inline ? { data: Buffer.from(o.bytes).toString("base64") } : {})
+          ...(beside ? { data: Buffer.from(o.bytes!).toString("base64") } : {})
         }
-      }
-      return { fresh, touched, collision, rowFor }
-    }, objects, before, place.name, now, UNSAVED_GRACE_MS, INLINE_BYTES)
-    if (plan.collision !== undefined) {
-      throw new FsError({ code: "object_collision", message: `Two different files share the Git ID ${plan.collision}. Nothing was stored.`, details: { oid: plan.collision } })
-    }
-    if (plan.fresh.length === 0 && plan.touched.length === 0) return { pack: sha256Hex(bytes), objects: objects.length }
-    if (plan.fresh.length > 0) {
-      const wanted = plan.fresh.map((i) => objects[i]!)
-      const row = ours === undefined ? undefined : MetadataStore.get(NS_PACK, objectKey(place.account, ours.id))
-      if (ours === undefined || row !== ours.row || !wanted.every((o) => ours!.at.has(o.oid))) {
-        // Collection took the pending row, maybe before the bytes were there. No row will lead to them again.
-        if (ours !== undefined && row !== ours.row) PackStore.remove(place.account, ours.id)
-        ours = writeStoredPack(place.account, bytes, wanted, now)
-      }
-    }
-    const usageRaw = MetadataStore.get(NS_USAGE, place.account)
-    const transaction = sync((p, list, ks, raws, usage, pack, account, at, ns, add, none, keyFor) => {
-      let next: UsageRow = usage === undefined ? none : JSON.parse(usage)
-      const checks = [...p.fresh, ...p.touched.map((t) => t.index)].map((i) => ({ namespace: ns.object, key: ks[i]!, expectedJson: raws[i] }))
-      const writes = p.touched.map((t) => ({ namespace: ns.object, key: ks[t.index]!, valueJson: JSON.stringify(t.row) }))
-      if (p.fresh.length === 0 || pack === undefined) return { checks, writes }
-      for (const i of p.fresh) {
-        next = add(next, list[i]!, 1)
-        writes.push({ namespace: ns.object, key: ks[i]!, valueJson: JSON.stringify(p.rowFor(i, pack)) })
-      }
-      const packRow: PackRow = { state: "stored", bytes: pack.bytes, live: p.fresh.length, at }
+        return { namespace: ns.object, key: keyFor(account, o.oid), valueJson: JSON.stringify(row) }
+      })
+      const packRow: PackRow = { state: "stored", bytes: pack.bytes, live: list.length, at }
       checks.push({ namespace: ns.usage, key: account, expectedJson: usage }, { namespace: ns.pack, key: keyFor(account, pack.id), expectedJson: pack.row })
       writes.push({ namespace: ns.usage, key: account, valueJson: JSON.stringify(next) }, { namespace: ns.pack, key: keyFor(account, pack.id), valueJson: JSON.stringify(packRow) })
       return { checks, writes }
-    }, plan, objects, keys, before, usageRaw, ours, place.account, now, { object: NS_OBJECT, usage: NS_USAGE, pack: NS_PACK }, addUsage, NO_USAGE, objectKey)
-    if (MetadataStore.atomic(transaction)) return { pack: sha256Hex(bytes), objects: objects.length }
+    }, fresh, usageRaw, ours, place.account, place.name, now, { object: INLINE_BYTES, pack: INLINE_PACK_BYTES }, { object: NS_OBJECT, usage: NS_USAGE, pack: NS_PACK }, addUsage, NO_USAGE, objectKey)
+    if (MetadataStore.atomic(transaction)) return objects.length
     yieldNow()
   }
   throw new FsError({ code: "busy", message: "Too many uploads at once. Try again." })
 }
 
+/**
+ * The objects that have no row. The rows of the others are updated on the way, a few hundred in a
+ * transaction, because a row carries a small folder's contents. Nothing when one changed meanwhile.
+ */
+function findFresh(place: Place, objects: ReadonlyArray<PackedObject>, now: number): ReadonlyArray<PackedObject> | undefined!FsFailure!MetadataStore {
+  const fresh: Array<PackedObject> = []
+  for (let at = 0; at < objects.length; at += BATCH / 4) {
+    const part = objects.slice(at, at + BATCH / 4)
+    const raws = MetadataStore.getMany(NS_OBJECT, part.map((o) => objectKey(place.account, o.oid)))
+    const plan = sync((list, values, name, time, grace, ns, account, keyFor, out) => {
+      const checks: Array<{ namespace: string; key: string; expectedJson: string }> = []
+      const writes: Array<{ namespace: string; key: string; valueJson: string }> = []
+      let collision: string | undefined
+      values.forEach((raw, i) => {
+        const object = list[i]!
+        if (raw === undefined) return void out.push(object)
+        const row = JSON.parse(raw) as ObjectRow
+        if (row.kind !== object.kind || row.size !== object.size || row.sha256 !== object.sha256) collision = object.oid
+        const joins = !row.in.includes(name)
+        if (!joins && time - row.at <= grace / 2) return
+        const key = keyFor(account, object.oid)
+        checks.push({ namespace: ns, key, expectedJson: raw })
+        writes.push({ namespace: ns, key, valueJson: JSON.stringify({ ...row, at: time, in: joins ? [...row.in, name] : row.in }) })
+      })
+      return { checks, writes, collision }
+    }, part, raws, place.name, now, UNSAVED_GRACE_MS, NS_OBJECT, place.account, objectKey, fresh)
+    if (plan.collision !== undefined) {
+      throw new FsError({ code: "object_collision", message: `Two different files share the Git ID ${plan.collision}. Nothing was stored.`, details: { oid: plan.collision } })
+    }
+    if (plan.writes.length > 0 && !MetadataStore.atomic({ checks: plan.checks, writes: plan.writes })) return undefined
+  }
+  return fresh
+}
+
 /** Store a piece of a large file. It belongs to no file, is charged to nobody, and is collected after a day unless `storeFile` uses it. */
 export function storePart(place: Place, bytes: Uint8Array): { part: string }!FsFailure!FsStores {
-  const id = sync((random) => Buffer.from(random(32)).toString("hex"), randomBytes)
-  const row: PackRow = { state: "pending", bytes: bytes.byteLength, live: 0, at: Clock.currentTimeMillis(), part: { project: place.project, crc: sync(crc32, bytes) } }
-  MetadataStore.put(NS_PACK, objectKey(place.account, id), sync((r) => JSON.stringify(r), row))
-  PackStore.put(place.account, id, bytes)
-  return { part: id }
+  const crc = sync(crc32, bytes)
+  for (let attempt = 0; attempt < TRANSACTION_ATTEMPTS; attempt++) {
+    const id = sync((random) => Buffer.from(random(32)).toString("hex"), randomBytes)
+    const key = objectKey(place.account, id)
+    const row: PackRow = { state: "pending", bytes: bytes.byteLength, live: 0, at: Clock.currentTimeMillis(), part: { project: place.project, crc } }
+    MetadataStore.put(NS_PACK, key, sync((r) => JSON.stringify(r), row))
+    PackStore.put(place.account, id, bytes)
+    if (MetadataStore.get(NS_PACK, key) !== undefined) return { part: id }
+    // Collection took the row before the bytes were there. No row will lead to them again.
+    PackStore.remove(place.account, id)
+  }
+  throw new FsError({ code: "busy", message: "Too many uploads at once. Try again." })
 }
 
 /** The stored pieces of one file, each read whole and checked before it is passed on. */
@@ -361,8 +414,9 @@ export function storeFile(place: Place, input: { oid: string; size: number; part
     const now = Clock.currentTimeMillis()
     const raw = MetadataStore.get(NS_OBJECT, key)
     const held = raw === undefined ? undefined : sync((r) => JSON.parse(r) as ObjectRow, raw)
-    if (held !== undefined && held.kind !== "blob") throw new FsError({ code: "invalid_object", message: `${input.oid} is a ${held.kind}, not a file.`, details: { oid: input.oid } })
+    // What only a sibling project holds must look as unknown as what nobody does.
     if (held !== undefined && raw !== undefined && held.in.includes(place.name)) {
+      if (held.kind !== "blob") throw new FsError({ code: "invalid_object", message: `${input.oid} is a ${held.kind}, not a file.`, details: { oid: input.oid } })
       // Already here, by a request whose reply was lost. Its day of grace starts again.
       if (MetadataStore.compareAndSwap(NS_OBJECT, key, raw, sync((r) => JSON.stringify(r), { ...held, at: now }))) return
       yieldNow()
@@ -376,12 +430,18 @@ export function storeFile(place: Place, input: { oid: string; size: number; part
       parts = input.parts.map((pack, i) => ({ pack, length: rows[i]!.bytes, crc: rows[i]!.part!.crc }))
       const length = parts.reduce((sum, part) => sum + part.length, 0)
       const source = Stream.toAsyncIterable(Stream.provideContext(streamParts(place.account, input.oid, parts), Effect.context<PackStore>()))
-      const found = try(async (from, n, size, hash) => hash(from, n, size), (cause) => fileFailure(cause), source, length, input.size, hashFile)
+      const found = try(async (from, n, size, hash) => hash(from, n, size), (cause) => fileFailure(cause), source, length, input.size, hashFile) catch (e) => {
+        // Collection may have taken a part that was a day old when this began. Then the rows say so.
+        const still = MetadataStore.getMany(NS_PACK, partKeys)
+        if (!(e is HubStorageError) || still.every((r, i) => r === raws[i])) throw e
+        return undefined
+      }
+      if (found === undefined) continue
       if (found.oid !== input.oid) throw new FsError({ code: "invalid_object", message: `The parts are file ${found.oid}, not ${input.oid}.`, details: { oid: input.oid, actual: found.oid } })
       sha256 = found.sha256
     }
     if (held !== undefined && raw !== undefined) {
-      if (held.size !== input.size || held.sha256 !== sha256) {
+      if (held.kind !== "blob" || held.size !== input.size || held.sha256 !== sha256) {
         throw new FsError({ code: "object_collision", message: `Two different files share the Git ID ${input.oid}. Nothing was stored.`, details: { oid: input.oid } })
       }
       if (MetadataStore.compareAndSwap(NS_OBJECT, key, raw, sync((r) => JSON.stringify(r), { ...held, at: now, in: [...held.in, place.name] }))) return
@@ -648,6 +708,7 @@ export function mergeTrees(
   const merged: Array<TreeItem> = []
   for (const at of names) {
     const path = `${prefix}${at.name}`
+    if (isPathTooLong(path)) throw pathTooLong(path)
     const file = mergeStep(fileOf(at.base), fileOf(at.ours), fileOf(at.theirs))
     const folder = mergeStep(folderOf(at.base), folderOf(at.ours), folderOf(at.theirs))
     let child = "item" in folder ? folder.item : undefined

@@ -50,8 +50,8 @@ interface DeltaEntry {
 /** File contents are not kept: a pack is much larger inflated than a Worker's memory. */
 export interface ScannedPack {
   readonly pack: Uint8Array
-  readonly objects: ReadonlyArray<PackedObject & { readonly start: number }>
-  readonly deltas: ReadonlyArray<DeltaEntry>
+  readonly objects: Array<PackedObject & { readonly start: number }>
+  readonly deltas: Array<DeltaEntry>
 }
 
 const TYPE_OF: Readonly<Record<GitKind, number>> = { commit: 1, tree: 2, blob: 3, tag: 4 }
@@ -61,12 +61,14 @@ const TRAILER = 20
 
 const invalid = (message: string): GitDataError => new GitDataError("invalid_pack", message)
 
+/** `size` was declared, so the caller has checked it: a buffer that large is made before anything proves it. */
 export function inflateExact(bytes: Uint8Array, size: number): { readonly data: Uint8Array; readonly consumed: number } {
   try {
     const result = nodeZlib.inflateSync(bytes, {
       info: true,
       maxOutputLength: Math.max(1, size),
-      chunkSize: Math.min(Math.max(size + 1, 64), 1 << 20)
+      // One buffer. Smaller ones are joined at the end, which holds the object twice.
+      chunkSize: Math.max(size + 1, 64)
     } as nodeZlib.ZlibOptions) as unknown as { readonly buffer: Uint8Array; readonly engine: { readonly bytesWritten: number } }
     if (result.buffer.byteLength !== size) throw invalid("object size does not match its header")
     return { data: result.buffer, consumed: result.engine.bytesWritten }
@@ -217,11 +219,15 @@ export function externalBases(scan: ScannedPack): ReadonlyArray<string> {
   return [...new Set(scan.deltas.flatMap((d) => (d.baseOid !== undefined && !inside.has(d.baseOid) ? [d.baseOid] : [])))]
 }
 
-/** Resolve every delta. `external` may lack IDs that turn out to be deltas inside this pack. */
+/**
+ * Resolve every delta. `external` may lack IDs that turn out to be deltas inside this pack.
+ * Bases, deltas and results are all in memory together, and may be twice what a pack may inflate to.
+ */
 export function resolveDeltas(scan: ScannedPack, external: ReadonlyMap<string, RawObject>, limits: PackLimits): ReadonlyArray<RawObject> {
   const byAt = new Map<number, RawObject>()
   const byOid = new Map(external)
   let total = 0
+  const beside = [...external.values()].reduce((sum, base) => sum + base.bytes.byteLength, 0) + scan.deltas.reduce((sum, entry) => sum + entry.delta.byteLength, 0)
   for (const entry of scan.objects) {
     const bytes = entry.bytes ?? inflateExact(scan.pack.subarray(entry.offset, entry.offset + entry.length), entry.size).data
     const object = { kind: entry.kind, bytes }
@@ -248,6 +254,9 @@ export function resolveDeltas(scan: ScannedPack, external: ReadonlyMap<string, R
       const bytes = applyDelta(base.bytes, entry.delta, limits.objectBytes)
       total += bytes.byteLength
       if (total > limits.deltaPackInflatedBytes) throw tooInflated(limits.deltaPackInflatedBytes, true)
+      if (beside + total > 2 * limits.deltaPackInflatedBytes) {
+        throw new GitDataError("pack_too_large", "The deltas in this pack and the files they build on are too large to hold together. Send smaller packs, or packs without deltas.", { limit: 2 * limits.deltaPackInflatedBytes, actual: beside + total })
+      }
       left -= 1
       const object = { kind: base.kind, bytes }
       byAt.set(entry.at, object)
@@ -282,12 +291,36 @@ export function entryHeader(kind: GitKind, size: number): Uint8Array {
   return Uint8Array.from(out)
 }
 
+/** The most that `deflateSync` makes of this many bytes, with room for an entry's header. */
+const deflateBound = (size: number): number => size + (size >>> 12) + (size >>> 14) + (size >>> 25) + 64
+
 export function writePack(objects: ReadonlyArray<RawObject>): Uint8Array {
-  const parts: Array<Uint8Array> = [packHeader(objects.length)]
-  for (const object of objects) parts.push(entryHeader(object.kind, object.bytes.byteLength), nodeZlib.deflateSync(object.bytes))
-  const hash = nodeCrypto.createHash("sha1")
-  for (const part of parts) hash.update(part)
-  return Buffer.concat([...parts, hash.digest()])
+  // Written where it stays: joining finished pieces would hold the pack twice.
+  const out = Buffer.allocUnsafe(HEADER + TRAILER + objects.reduce((sum, object) => sum + deflateBound(object.bytes.byteLength), 0))
+  let at = 0
+  const put = (bytes: Uint8Array): void => {
+    out.set(bytes, at)
+    at += bytes.byteLength
+  }
+  put(packHeader(objects.length))
+  for (const object of objects) {
+    put(entryHeader(object.kind, object.bytes.byteLength))
+    put(nodeZlib.deflateSync(object.bytes, { chunkSize: deflateBound(object.bytes.byteLength) }))
+  }
+  put(nodeCrypto.createHash("sha1").update(out.subarray(0, at)).digest())
+  return out.subarray(0, at)
+}
+
+/**
+ * The objects of `scan` as a pack without deltas. Empties `scan` and `external` on the way, so that
+ * neither this nor a caller that still names them keeps their bytes in memory with the new pack.
+ */
+export function packWithoutDeltas(scan: ScannedPack, external: Map<string, RawObject>, limits: PackLimits): Uint8Array {
+  const whole = resolveDeltas(scan, external, limits)
+  external.clear()
+  scan.objects.length = 0
+  scan.deltas.length = 0
+  return writePack(whole)
 }
 
 /** A pack of some of another's whole entries, copied without inflating. All of them is the source itself. */

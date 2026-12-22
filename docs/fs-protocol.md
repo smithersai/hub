@@ -39,6 +39,9 @@ stay on the machine.
 - Times are integers, milliseconds since 1970 UTC.
 - `next` is an opaque cursor or `null`. Send it back as `after`. `limit` above
   the maximum is lowered to the maximum, not refused.
+- **Any page can be shorter than `limit` and not be the last.** Listings and `compare` end a
+  page before it passes `pageBytes`. Only `next: null`, or bit 0 of a listing clear, means the end.
+  Never decide by counting rows. A page that is not the last has at least one row.
 
 ### Versions
 
@@ -49,7 +52,7 @@ the same header; missing means 1.
 | --- | --- | --- |
 | Daemon newer than the Hub | `426`, code `protocol_unsupported`, `details: {min, max}` | Use a version in the range, or stop and say so |
 | Hub without this protocol | `GET /v1/fs` answers `401` or `404` **without** `x-sfs-protocol` | Say "this Hub does not support branches as folders". Do not guess other routes |
-| Old daemon, new Hub | The old routes (`/v1/repos`, `/v1/sandboxes`, `/v1/blobs`) behave as before for `snapshot` projects. Git projects are absent from `GET /v1/repos`. Every old route refuses them with `400 HubInvalidInputError`, field `format`, or with the `404` of an absent project if the caller has no role in them | Nothing is corrupted. Update the daemon |
+| Old daemon, new Hub | The old routes (`/v1/repos`, `/v1/sandboxes`, `/v1/blobs`) behave as before for `snapshot` projects. Git projects are absent from `GET /v1/repos`. Every old route refuses them. On Node a member gets `400 HubInvalidInputError`, field `format`, and anyone else the `404` of an absent project. On Cloudflare everyone gets that `404`: the old routes run in the directory object, which holds no Git project | Nothing is corrupted. Update the daemon |
 
 A change that an existing version 1 daemon cannot ignore gets a new number.
 New routes, optional request fields and response fields do not.
@@ -64,7 +67,7 @@ No authentication. No project data.
     "treeBytes": 33554432, "commitBytes": 1048576, "packInflatedBytes": 268435456,
     "deltaPackInflatedBytes": 50331648, "fileBytes": 104857600, "partBytes": 8388608,
     "fileParts": 64, "bytesAtOnce": 536870912, "batchBlobs": 512, "batchBytes": 16777216,
-    "missingOids": 10000, "pageEntries": 10000, "pageRows": 1000,
+    "missingOids": 10000, "pageEntries": 10000, "pageRows": 1000, "pageBytes": 4194304,
     "pushCommits": 5000, "pushObjects": 1000000, "trashDays": 30 } }
 ```
 
@@ -78,13 +81,13 @@ Cloudflare the defaults that differ are:
 | `objectBytes` | one file inside a pack | 32 MiB | 16 MiB |
 | `treeBytes` | one folder's Git tree | 32 MiB | 8 MiB |
 | `packInflatedBytes` | all objects of a pack, inflated | 256 MiB | 128 MiB |
-| `deltaPackInflatedBytes` | what the Hub keeps inflated while it reads a pack: trees, commits, tags, and every object of a pack with deltas | 48 MiB | 24 MiB |
+| `deltaPackInflatedBytes` | what the Hub keeps inflated while it reads a pack: trees, commits, tags, and every object of a pack with deltas. The files outside the pack that its deltas build on are bounded by it too, and those files, the deltas and the results together by twice that | 48 MiB | 24 MiB |
 | `partBytes` | one `POST …/parts` | 8 MiB | 4 MiB |
 | `batchBytes` | one batch read | 16 MiB | 8 MiB |
-| `bytesAtOnce` | uploads and batch reads held in memory together | 512 MiB | 24 MiB |
+| `bytesAtOnce` | upload bodies held in memory together, and again for unpacking them and for batch reads | 512 MiB | 24 MiB |
 
 `commitBytes` bounds one commit or tag object, message included. `fileBytes` bounds
-one file sent in parts. Uploads past `bytesAtOnce` wait for a turn
+one file sent in parts. Requests past `bytesAtOnce` wait for a turn
 and are not refused. One person's uploads use at most a quarter of it, or one full pack if that is more.
 
 ### Errors
@@ -105,7 +108,7 @@ safe to repeat unchanged.**
 | --- | --- | --- |
 | 400 | `invalid_request` | `field` |
 | 400 | `invalid_pack`, `invalid_object` | `oid` when known |
-| 400 | `unsupported_path` | `path` (lossy UTF-8) |
+| 400 | `unsupported_path` | `path` (lossy UTF-8, cut short when it is too long), `limit` |
 | 401 | `unauthenticated` | |
 | 403 | `read_only` | caller can read but not make this write |
 | 403 | `account_forbidden` | caller does not own the account |
@@ -118,7 +121,7 @@ safe to repeat unchanged.**
 | 409 | `parts_missing` | `missing` part IDs. Upload the file again |
 | 409 | `merge_conflict` | section 6 |
 | 409 | `default_branch` | |
-| 409 | `snapshot_project` | project predates Git storage |
+| 409 | `snapshot_project` | project predates Git storage. On Cloudflare such a project is not in any account object, and the answer is `404 project_not_found` |
 | 409 | `object_collision` | two contents with one oid; nothing stored |
 | 413 | `pack_too_large`, `object_too_large`, `push_too_large`, `batch_too_large` | `limit`, `actual` when known |
 | 416 | `range_not_satisfiable` | `size` |
@@ -186,8 +189,8 @@ caller has no role in is not listed (that would list the whole site) but opens b
   and this is the full list: drop branches that are not in it.
 - Paging: keep the `revision` of the **first** page as the next `since`.
   A change made while you page is then reported again, never missed.
-- `base` is `null` for the default branch and for a branch with no shared
-  history. `base.commit` is the newest commit of the base branch already in this
+- `base` is `null` for the default branch, for a branch with no shared
+  history, and for a branch force-pushed off its base after that base was deleted. `base.commit` is the newest commit of the base branch already in this
   branch. `base.head` is `null`, and `behind` is `false`, when the base branch was
   deleted. Otherwise `behind` is `base.commit != base.head`. A base branch moving changes
   `behind` on its children without raising their own `revision`; when the base
@@ -244,10 +247,13 @@ entry, repeated count times
 - Order is Git's depth-first order: at each level names compare as bytes, with
   directories compared as if they ended in `/`. A directory precedes its contents.
   Version 1 used plain path order and carried symlink targets; version 2 does not.
-- If bit 0 is set, request again with `after=<percent-encoded path of the last entry>`.
+- If bit 0 is set, request again with `after=<percent-encoded path of the last entry>`. A page
+  ends at `limit` entries or before `pageBytes` bytes, whichever comes first.
 - A symlink's target is its blob. Fetch it on `readlink`.
 - `depth=all` answers `unsupported_path` if a path is over 65,535 bytes, which
-  `path_len` cannot hold. `depth=1` lists every folder.
+  `path_len` cannot hold. `depth=1` lists every folder. `compare` and `update` refuse such a path too.
+- `after` travels in the URL, and an HTTP server may refuse a URL over about 16 KB. Where paths are that
+  long, list one folder at a time.
 - `depth=1` lets `ls` cost one directory instead of one repository. Prefer it.
   A tree oid never changes meaning, so cache listings by oid forever.
 
@@ -256,8 +262,8 @@ entry, repeated count times
 `{ "oids": ["…"] }`, at most `batchBlobs`, together at most `batchBytes`.
 The response is `BCH1`: `"BCH1"`, u32 count, then per blob **in request order**
 64 hex characters of SHA-256, u32 length, bytes. Any blob missing fails the
-whole request with `object_not_found`. A file larger than `batchBytes` never fits:
-the answer is `batch_too_large`. Read it with `GET …/blobs/:oid`.
+whole request with `object_not_found`. A file larger than `batchBytes` never fits, even
+alone: the answer is `batch_too_large`. Read it with `GET …/blobs/:oid`. How a file was uploaded does not matter here.
 
 ### `GET …/blobs/:oid`
 
@@ -278,7 +284,8 @@ checked by CRC, and the whole file also by its Git ID.
 ### `GET …/compare?from=:oid&to=:oid&after=&limit=`
 
 What changed between two commits or trees. Cost follows the number of changed
-directories, not repository size.
+directories, not repository size. A page has at most `limit` changes, and fewer when their
+paths are long: follow `next` until it is `null`.
 
 ```json
 { "from": "1f0c…", "to": "c0de…", "next": null,
@@ -409,7 +416,7 @@ branch with `from: {"commit": head}`.
 `<hub>/v1/git/:account/:name.git`, with any user name and the token as password.
 Protocol version 2 is required to fetch (Git's default since 2.26). Pushing obeys
 the same rules and limits as above, and one `git push` is one pack: past
-`packBytes` Git reports only `HTTP 413` or a failed unpack. A file over `objectBytes`
+`packBytes`, its list of branches included, Git reports only `HTTP 413` or a failed unpack. A file over `objectBytes`
 therefore cannot be pushed with `git push`; use the daemon's calls above. Clones and fetches carry
 files of any stored size. A forced push or `--delete` goes to trash.
 Tags are refused, one line each, and branches in the same push still land.
@@ -445,7 +452,8 @@ A branch learns that its base moved from `base.behind` (section 3).
 
 - `ours` is the branch, `theirs` is the base branch, as in Git. An absent side is `null`.
 - `reason`: `both_modified`, `both_added`, `deleted_by_us`, `deleted_by_them`,
-  `type_changed`. At most 1,000 conflicts are listed; `total` counts all.
+  `type_changed`. At most 1,000 conflicts are listed, and fewer when they would pass `pageBytes`;
+  `total` counts all, so the list is whole only if it has `total` entries.
 - The Hub merges whole files. Two edits to different lines of one file are a
   conflict here. `git merge` on the machine may still merge them; push the result.
 - `details.reason: "ambiguous_merge_base"` or `"no_shared_history"` with an

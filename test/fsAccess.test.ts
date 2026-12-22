@@ -1,4 +1,5 @@
 /** Who may do what over real HTTP: accounts, members, trash, and what a stranger can learn. */
+import { deflateSync } from "node:zlib"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { encodeCommit, encodeTree, hashObject, type TreeItem } from "../src/internal/gitObject.ts"
 import { type RawObject, writePack } from "../src/internal/gitPack.ts"
@@ -162,6 +163,29 @@ describe("what a stranger can learn", () => {
   })
 })
 
+describe("what a member can learn", () => {
+  it("does not include what kind of object a hidden project of the same account holds", async () => {
+    for (const project of ["ada/hidden", "ada/shared"]) await newProject(hub, "ada", project)
+    await hub.grant("ada", "ada/shared", "bob", "contributor")
+    const repo = new Repo()
+    const head = repo.commit({ secret: "plans" })
+    await save(hub, "ada", "ada/hidden", "main", repo, null, head)
+    const { part } = (await call(hub, "bob", "POST", "/projects/ada/shared/parts", deflateSync("other"))).json
+    const ask = async (oid: string, id: string) => {
+      const r = await call(hub, "bob", "POST", "/projects/ada/shared/files", { oid, size: 5, parts: [id] })
+      return [r.status, Buffer.from(r.bytes).toString().replaceAll(oid, "OID")]
+    }
+    for (const id of ["f".repeat(64), part]) {
+      const absent = await ask("a".repeat(40), id)
+      expect(absent[0]).toBeGreaterThanOrEqual(400)
+      for (const name of [head, `${head}^{tree}`, `${head}:secret`]) expect([name, await ask(repo.git("rev-parse", name), id)]).toEqual([name, absent])
+    }
+    // What the project itself holds is said plainly.
+    await save(hub, "ada", "ada/shared", "main", repo, null, head)
+    expect((await call(hub, "bob", "POST", "/projects/ada/shared/files", { oid: head, size: 5, parts: [part] })).json.error).toBe(`${head} is a commit, not a file.`)
+  })
+})
+
 describe("trash", () => {
   it("is given up only by a maintainer or whoever owns the branch", async () => {
     await newProject(hub, "ada", "ada/team")
@@ -287,16 +311,27 @@ describe("hostile input", () => {
     const { head } = await upload("é".repeat(2_048))
     expect((await call(hub, "ada", "GET", `/projects/ada/long/trees/${head}`)).status).toBe(200)
   })
-  it("answers a path too long to list with its own error, and lists the folder itself", async () => {
+  it("answers a path too long to list, compare or merge with its own error, and lists the folder itself", async () => {
     await newProject(hub, "ada", "ada/deep")
-    const objects: Array<RawObject> = []
-    let tree = put(objects, { kind: "tree", bytes: encodeTree([{ name: "f", mode: 0o100644, oid: put(objects, { kind: "blob", bytes: Buffer.from("x") }) }]) })
-    for (let i = 0; i < 17; i++) tree = put(objects, { kind: "tree", bytes: encodeTree([{ name: "d".repeat(4_000), mode: 0o040000, oid: tree }]) })
-    const head = put(objects, { kind: "commit", bytes: encodeCommit({ tree, parents: [], ...person }) })
-    await call(hub, "ada", "POST", "/projects/ada/deep/packs", writePack(objects))
-    expect((await call(hub, "ada", "POST", "/projects/ada/deep/branches/main/push", { expectedHead: null, head })).status).toBe(200)
-    expect((await call(hub, "ada", "GET", `/projects/ada/deep/trees/${head}?depth=all`)).json.code).toBe("unsupported_path")
-    expect((await call(hub, "ada", "GET", `/projects/ada/deep/trees/${head}`)).status).toBe(200)
+    const at = "/projects/ada/deep"
+    const save = async (branch: string, names: ReadonlyArray<string>, expectedHead: string | null, parents: ReadonlyArray<string>) => {
+      const objects: Array<RawObject> = []
+      const oid = put(objects, { kind: "blob", bytes: Buffer.from("x") })
+      let tree = put(objects, { kind: "tree", bytes: encodeTree(names.map((name) => ({ name, mode: 0o100644, oid }))) })
+      for (let i = 0; i < 17; i++) tree = put(objects, { kind: "tree", bytes: encodeTree([{ name: "d".repeat(4_000), mode: 0o040000, oid: tree }]) })
+      const head = put(objects, { kind: "commit", bytes: encodeCommit({ tree, parents, ...person }) })
+      await call(hub, "ada", "POST", `${at}/packs`, writePack(objects))
+      expect((await call(hub, "ada", "POST", `${at}/branches/${branch}/push`, { expectedHead, head })).status).toBe(200)
+      return head
+    }
+    const head = await save("main", ["f"], null, [])
+    const refused = { code: "unsupported_path" }
+    expect((await call(hub, "ada", "GET", `${at}/trees/${head}?depth=all`)).json).toMatchObject(refused)
+    expect((await call(hub, "ada", "GET", `${at}/trees/${head}`)).status).toBe(200)
+    const mine = await save("mine", ["f", "g"], null, [head])
+    await save("main", ["e", "f"], head, [head])
+    expect((await call(hub, "ada", "GET", `${at}/compare?from=${head}&to=${mine}`)).json).toMatchObject(refused)
+    expect((await call(hub, "ada", "POST", `${at}/branches/mine/update`, { expectedHead: mine })).json).toMatchObject(refused)
   })
   it("tells nobody what broke inside, on either kind of route", async () => {
     // `%` alone is a malformed escape, which older code let through as an exception.

@@ -7,9 +7,10 @@ import { hashFile } from "../src/internal/gitFile.ts"
 import { encodeCommit, encodeTree, hashObject } from "../src/internal/gitObject.ts"
 import { writePack } from "../src/internal/gitPack.ts"
 import { call, newProject, removeTempDirs, type Reply, Repo, startHub, storeLarge, tempDir, type TestHub, token } from "./support/fsHarness.ts"
+import { deltaPack } from "./support/deltaPack.ts"
 import { fileId, pieces } from "./support/largeFile.ts"
 
-const LIMITS = { fileBytes: 400_000, partBytes: 50_000, fileParts: 12, objectBytes: 60_000, packBytes: 200_000 }
+const LIMITS = { fileBytes: 400_000, partBytes: 50_000, fileParts: 12, objectBytes: 60_000, packBytes: 200_000, batchBytes: 250_000 }
 let hub: TestHub
 beforeAll(async () => {
   hub = await startHub({ dir: tempDir(), limits: LIMITS })
@@ -63,6 +64,20 @@ describe("a large file", () => {
     expect(clone.gitBytes(["cat-file", "blob", oid]).equals(content)).toBe(true)
     expect(clone.try("fsck", "--full").status).toBe(0)
     expect(await hub.run(hub.fs.auditUsage("ada"))).toEqual(await hub.run(hub.fs.usage({ actor: "ada" }, "ada")))
+  })
+  it("is read in a batch and built on by deltas like any other when it is small", async () => {
+    const content = randomBytes(5_000)
+    const oid = fileId(content)
+    // Empty deflate blocks: a stream far longer than the file, which must not be held whole.
+    const stream = Buffer.concat([deflateSync(content, { level: 0 }).subarray(0, 2), Buffer.alloc(5 * 20_000, Buffer.from([0, 0, 0, 0xff, 0xff])), deflateSync(content, { level: 0 }).subarray(2)])
+    expect((await finish(oid, content.length, await upload(stream))).json).toEqual({ oid, size: 5_000 })
+    const batch = Buffer.from((await call(hub, "ada", "POST", `${at}/blobs/batch`, { oids: [oid, oid] })).bytes)
+    expect([batch.readUInt32LE(4), batch.byteLength]).toEqual([2, 8 + 2 * (68 + 5_000)])
+    for (const from of [8, 8 + 5_068]) expect(batch.subarray(from + 68, from + 5_068).equals(content)).toBe(true)
+    const added = randomBytes(100)
+    expect((await call(hub, "ada", "POST", `${at}/packs`, deltaPack({ base: content, copied: 5_000, added }))).status).toBe(200)
+    const grown = Buffer.concat([content, added])
+    expect(Buffer.from((await call(hub, "ada", "GET", `${at}/blobs/${fileId(grown)}`)).bytes).equals(grown)).toBe(true)
   })
   it("holds every limit at its bound", async () => {
     // Zeros compress to nothing, so the size declared is what is bounded, not the upload.

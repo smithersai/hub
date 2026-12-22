@@ -31,13 +31,15 @@ export interface FsLimits {
   readonly fileBytes: number
   readonly partBytes: number
   readonly fileParts: number
-  /** Request bodies and batch replies held in memory at once. Others wait. */
+  /** Request bodies held in memory at once. Unpacking and batch reads share as much again. Others wait. */
   readonly bytesAtOnce: number
   readonly batchBlobs: number
   readonly batchBytes: number
   readonly missingOids: number
   readonly pageEntries: number
   readonly pageRows: number
+  /** A page ends early rather than pass this, unless its first row alone does. */
+  readonly pageBytes: number
   readonly pushCommits: number
   readonly pushObjects: number
   readonly trashDays: number
@@ -60,6 +62,7 @@ export const DEFAULT_FS_LIMITS: FsLimits = {
   missingOids: 10_000,
   pageEntries: 10_000,
   pageRows: 1_000,
+  pageBytes: 4 * 1024 * 1024,
   pushCommits: 5_000,
   pushObjects: 1_000_000,
   trashDays: 30
@@ -70,6 +73,8 @@ export const DEFAULT_FS_LIMITS: FsLimits = {
  * Rows are read a thousand at a time, so this also bounds what one read can hold.
  */
 export const INLINE_BYTES = 16 * 1024
+/** What one upload may keep beside its rows. They are written together, so they are in memory together. */
+export const INLINE_PACK_BYTES = 8 * 1024 * 1024
 /** Trees and commits inflated together while walking a history. */
 export const WALK_BYTES = 16 * 1024 * 1024
 /** Folders one comparison or merge may open. Only trees that repeat themselves to look endless reach it. */
@@ -187,6 +192,39 @@ export function addUsage(usage: UsageRow, row: Pick<ObjectRow, "kind" | "size">,
     : { ...usage, uniqueBytes, metadataBytes: usage.metadataBytes + sign * row.size, metadataObjects: usage.metadataObjects + sign }
 }
 
+/** Rows for one reply: a number of them, and a number of bytes, whichever comes first. */
+export class Page<A> {
+  readonly rows: Array<A> = []
+  /** There was another row. The reply must say so, or a client would take this page for the last. */
+  more = false
+  readonly most: number
+  private readonly mostBytes: number
+  private bytes = 0
+  constructor(most: number, mostBytes: number) {
+    this.most = most
+    this.mostBytes = mostBytes
+  }
+  add(row: A, bytes: number): void {
+    // The first row always fits, or the next request would ask for the same page forever.
+    if (this.rows.length >= this.most || (this.rows.length > 0 && this.bytes + bytes > this.mostBytes)) {
+      this.more = true
+      return
+    }
+    this.bytes += bytes
+    this.rows.push(row)
+  }
+}
+
+/** What `path_len` in a listing can say. No path in a reply is longer. */
+export const MAX_PATH_BYTES = 65_535
+export const isPathTooLong = (path: string): boolean => path.length > MAX_PATH_BYTES || (path.length > MAX_PATH_BYTES / 4 && Buffer.byteLength(path) > MAX_PATH_BYTES)
+
+/** An entry in `encodeListing`, without its path and with it. */
+const ENTRY_BYTES = 67
+export const entryBytes = (path: string): number => ENTRY_BYTES + Buffer.byteLength(path)
+/** At most what a change or conflict takes in JSON: its path as written there, and up to three sides. */
+export const jsonRowBytes = (path: string): number => Buffer.byteLength(JSON.stringify(path)) + 512
+
 export type EntryKindName = "file" | "directory" | "symlink" | "submodule"
 export function entryKind(mode: number): EntryKindName {
   if (isTreeMode(mode)) return "directory"
@@ -207,7 +245,7 @@ const KIND_BYTE: Readonly<Record<EntryKindName, number>> = { file: 1, directory:
 /** `SFS1` version 2, laid out in `docs/fs-protocol.md` section 4. */
 export function encodeListing(entries: ReadonlyArray<ListedEntry>, more: boolean): Uint8Array {
   const paths = entries.map((entry) => Buffer.from(entry.path))
-  const out = Buffer.alloc(16 + paths.reduce((sum, path) => sum + 67 + path.byteLength, 0))
+  const out = Buffer.alloc(16 + paths.reduce((sum, path) => sum + ENTRY_BYTES + path.byteLength, 0))
   out.write("SFS1", 0, "latin1")
   out.writeUInt32LE(2, 4)
   out.writeUInt32LE(entries.length, 8)
@@ -221,8 +259,8 @@ export function encodeListing(entries: ReadonlyArray<ListedEntry>, more: boolean
     out.write(entry.oid, at + 13, "hex")
     if (entry.sha256 !== undefined) out.write(entry.sha256, at + 33, "hex")
     out.writeUInt16LE(path.byteLength, at + 65)
-    path.copy(out, at + 67)
-    at += 67 + path.byteLength
+    path.copy(out, at + ENTRY_BYTES)
+    at += ENTRY_BYTES + path.byteLength
   })
   return out
 }
