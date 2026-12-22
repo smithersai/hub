@@ -1,9 +1,16 @@
+import { randomBytes } from "node:crypto"
+import { deflateSync } from "node:zlib"
 import * as Clock from "effect/Clock"
 import * as Effect from "effect/Effect"
-import { describe, expect, it } from "vitest"
+import { afterAll, describe, expect, it } from "vitest"
 import { type FsBranch, FsError, type FsLimits } from "../src/index.ts"
 import { checkStores, Client, type Files, openFs, recoverable, Stores } from "./support/fsWorld.ts"
 import { type Random, rng } from "./support/random.ts"
+import { encodeTree, hashObject } from "../src/internal/gitObject.ts"
+import { writePack } from "../src/internal/gitPack.ts"
+import { removeTempDirs, Repo } from "./support/fsHarness.ts"
+
+afterAll(removeTempDirs)
 
 const HOUR = 3_600_000
 const DAY = 24 * HOUR
@@ -161,7 +168,8 @@ describe("collection", () => {
     expect(swept).toMatchObject({ trash: 1, objects: 3 })
     expect(checkStores(w.stores)).toEqual([])
     // "l" is still held by ada/q, so only "b" stops being charged.
-    expect((await w.time.run(w.fs.usage(ada, "ada"))).uniqueBytes).toBe(full.uniqueBytes - 1)
+    const left = await w.time.run(w.fs.usage(ada, "ada"))
+    expect([left.files, left.uniqueBytes - left.metadataBytes]).toEqual([full.files - 1, full.uniqueBytes - full.metadataBytes - 1])
     expect(await w.time.run(tag(w.fs.getCommit(ada, "ada/p", mine)))).toBe("object_not_found")
     const lonely = w.git.put({ kind: "blob", bytes: Buffer.from("l") })
     expect(await w.time.run(tag(w.fs.readBlob(ada, "ada/p", lonely)))).toBe("object_not_found")
@@ -282,6 +290,18 @@ async function concurrent(seed: number, faulty: boolean) {
   }
   return { w, moves }
 }
+
+describe("usage", () => {
+  it("charges for bytes kept in a commit message, and refuses a commit over 1 MiB", async () => {
+    const w = await world()
+    const size = 900_000
+    const head = w.git.commit({ a: "1" }, [], randomBytes(size / 2).toString("hex"))
+    await w.time.run(w.save("ada/p", "main", null, head))
+    expect((await w.time.run(w.fs.usage(ada, "ada"))).uniqueBytes).toBeGreaterThanOrEqual(size)
+    const big = w.git.commit({ a: "1" }, [], "m".repeat(1 << 20))
+    expect(await w.time.run(tag(w.fs.uploadPack(ada, "ada/p", w.git.pack(big))))).toBe("object_too_large")
+  })
+})
 
 describe("four daemons at once", () => {
   const seeds = Number(process.env["FS_FUZZ_SEEDS"] ?? 60)

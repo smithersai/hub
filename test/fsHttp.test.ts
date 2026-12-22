@@ -463,15 +463,19 @@ describe("usage", () => {
     const { at, repo, first, project } = await seeded({ one: "12345", copy: "12345", two: "123" }, actor)
     const usage = async () => (await call(hub, actor, "GET", `/accounts/${actor}/usage`)).json
     const start = await usage()
-    expect([start.uniqueBytes, start.files]).toEqual([8, 2])
+    // Everything stored counts, so nothing is free to keep in a commit message.
+    const metadata = ["HEAD", "HEAD^{tree}"].reduce((sum, name) => sum + Number(repo.git("cat-file", "-s", name)), 0)
+    expect(start).toMatchObject({ uniqueBytes: 8 + metadata, files: 2, metadataBytes: metadata, metadataObjects: 2 })
     for (let i = 0; i < 20; i++) await call(hub, actor, "PUT", `${at}/branches/b${i}`, { requestId: String(i) })
     await call(hub, actor, "POST", `${at}/packs`, repo.pack(first))
     expect(await usage()).toEqual(start)
     const again = await seeded({ elsewhere: "12345" }, actor)
-    expect((await usage()).uniqueBytes).toBe(8)
+    const both = await usage()
+    expect([both.files, both.uniqueBytes - both.metadataBytes]).toEqual([2, 8])
     const eve = await seeded({ x: "12345" }, "ulf")
     expect(eve.project).not.toBe(again.project)
-    expect((await call(hub, "ulf", "GET", "/accounts/ulf/usage")).json.uniqueBytes).toBe(5)
+    const other = (await call(hub, "ulf", "GET", "/accounts/ulf/usage")).json
+    expect([other.files, other.uniqueBytes - other.metadataBytes]).toEqual([1, 5])
     expect(await hub.run(hub.fs.auditUsage(actor))).toEqual(await usage())
     expect(project).toBeTruthy()
   })

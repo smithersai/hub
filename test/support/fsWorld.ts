@@ -130,7 +130,12 @@ export function checkStores(stores: Stores): ReadonlyArray<string> {
     contents.set(key, bytes)
     live.set(`${account}/${row.pack}`, (live.get(`${account}/${row.pack}`) ?? 0) + 1)
     const sum = usage.get(account) ?? { uniqueBytes: 0, files: 0, metadataBytes: 0, metadataObjects: 0 }
-    usage.set(account, row.kind === "blob" ? { ...sum, uniqueBytes: sum.uniqueBytes + row.size, files: sum.files + 1 } : { ...sum, metadataBytes: sum.metadataBytes + row.size, metadataObjects: sum.metadataObjects + 1 })
+    usage.set(account, {
+      uniqueBytes: sum.uniqueBytes + row.size,
+      files: sum.files + (row.kind === "blob" ? 1 : 0),
+      metadataBytes: sum.metadataBytes + (row.kind === "blob" ? 0 : row.size),
+      metadataObjects: sum.metadataObjects + (row.kind === "blob" ? 0 : 1)
+    })
   }
   const packRows = new Map(stores.parsed<PackRow>("fs_pack"))
   for (const [key, count] of live) if (packRows.get(key)?.live !== count || packRows.get(key)?.state !== "stored") bad.push(`pack ${key} says ${JSON.stringify(packRows.get(key))}, has ${count}`)

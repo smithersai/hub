@@ -121,6 +121,7 @@ export interface PackRow {
   readonly at: number
 }
 
+/** `uniqueBytes` counts everything stored and is what to charge; `metadataBytes` is the part in trees, commits and tags. */
 export interface UsageRow {
   readonly uniqueBytes: number
   readonly files: number
@@ -141,9 +142,10 @@ const shortHash = (value: string): string => nodeCrypto.createHash("sha256").upd
 export const digestOf = (value: string): string => nodeCrypto.createHash("sha256").update(value).digest("hex").slice(0, 32)
 
 export function addUsage(usage: UsageRow, row: Pick<ObjectRow, "kind" | "size">, sign: 1 | -1): UsageRow {
+  const uniqueBytes = usage.uniqueBytes + sign * row.size
   return row.kind === "blob"
-    ? { ...usage, uniqueBytes: usage.uniqueBytes + sign * row.size, files: usage.files + sign }
-    : { ...usage, metadataBytes: usage.metadataBytes + sign * row.size, metadataObjects: usage.metadataObjects + sign }
+    ? { ...usage, uniqueBytes, files: usage.files + sign }
+    : { ...usage, uniqueBytes, metadataBytes: usage.metadataBytes + sign * row.size, metadataObjects: usage.metadataObjects + sign }
 }
 
 export type EntryKindName = "file" | "directory" | "symlink" | "submodule"

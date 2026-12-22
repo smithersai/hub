@@ -167,8 +167,10 @@ export interface FsUpdate {
 
 export interface FsUsage {
   account: string
+  /** Everything stored, once. The number to charge for. */
   uniqueBytes: number
   files: number
+  /** The part of `uniqueBytes` in trees, commits and tags. */
   metadataBytes: number
   metadataObjects: number
 }
