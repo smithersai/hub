@@ -1,0 +1,5 @@
+# Both scripts only link a native program that the package manager has already installed. The tests
+# find it without them, so no dependency runs code at install time.
+allowBuilds:
+  esbuild: false
+  workerd: false
