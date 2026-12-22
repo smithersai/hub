@@ -1,21 +1,24 @@
 {
   "section": "workerd",
   "files": 10000,
+  "bytes": 0,
   "machine": "Apple M3 Max",
   "node": "v26.10.0",
-  "at": "2026-12-21T22:25:48.889Z",
-  "workerd": {
+  "at": "2026-12-22T01:03:40.146Z",
+  "4 packs, one after another": {
+    "ms": 781,
+    "idle": 6651901,
+    "peak": 37779480,
+    "samples": 16,
     "packMiB": 8,
-    "objects": 2000,
-    "uploads": 5,
-    "idleRss": 87441408,
-    "peakRss": 244039680,
-    "ms": {
-      "n": 5,
-      "p50": 204.49,
-      "p95": 237.507,
-      "p99": 237.507,
-      "max": 237.507
-    }
+    "objects": 2000
+  },
+  "8 packs at once, from 4 people": {
+    "ms": 1164,
+    "idle": 20256056,
+    "peak": 54832264,
+    "samples": 27,
+    "packMiB": 8,
+    "objects": 2000
   }
 }

@@ -4,20 +4,20 @@
   "bytes": 0,
   "machine": "Apple M3 Max",
   "node": "v26.10.0",
-  "at": "2026-12-21T22:29:03.152Z",
+  "at": "2026-12-22T01:03:37.886Z",
   "stores": "memory",
   "upload one large pack": {
-    "ms": 106.73,
+    "ms": 77.49,
     "r2Writes": 1,
     "r2Reads": 0,
     "r2BytesWritten": 33544709,
     "r2BytesRead": 0,
     "rowsWritten": 4,
     "rowsRead": 7,
-    "rowBytes": 623,
+    "rowBytes": 639,
     "operations": 0.000008507,
-    "storagePerMonth": 0.0006207017164999999,
+    "storagePerMonth": 0.0006207049164999999,
     "packBytes": 33544709
   },
-  "peakRssBytes": 321863680
+  "peakRssBytes": 286375936
 }

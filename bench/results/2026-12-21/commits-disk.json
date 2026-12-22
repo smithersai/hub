@@ -1,56 +1,57 @@
 {
   "section": "commits",
   "files": 640,
+  "bytes": 0,
   "machine": "Apple M3 Max",
   "node": "v26.10.0",
-  "at": "2026-12-21T22:21:14.909Z",
+  "at": "2026-12-22T01:02:37.519Z",
   "stores": "sqlite and disk, fsync on",
   "1 branches at once": {
     "commits": 640,
-    "perSecond": 63,
+    "perSecond": 67,
     "ms": {
       "n": 640,
-      "p50": 17.289,
-      "p95": 22.037,
-      "p99": 24.377,
-      "max": 70.322
+      "p50": 10.889,
+      "p95": 30.792,
+      "p99": 34.935,
+      "max": 44.422
     },
     "perCommit": {
       "r2Writes": 1.0015625,
-      "rowsWritten": 10.3515625,
-      "rowsRead": 29.028125
+      "rowsWritten": 10.353125,
+      "rowsRead": 31.0515625
     }
   },
   "8 branches at once": {
     "commits": 640,
-    "perSecond": 90,
+    "perSecond": 68,
     "ms": {
       "n": 640,
-      "p50": 82.208,
-      "p95": 144.107,
-      "p99": 159.227,
-      "max": 163.063
+      "p50": 114.937,
+      "p95": 162.664,
+      "p99": 235.856,
+      "max": 245.871
     },
     "perCommit": {
       "r2Writes": 1,
       "rowsWritten": 9.15,
-      "rowsRead": 27.2125
+      "rowsRead": 29.2125
     }
   },
   "64 branches at once": {
     "commits": 640,
-    "perSecond": 94,
+    "perSecond": 51,
     "ms": {
       "n": 640,
-      "p50": 671.555,
-      "p95": 774.05,
-      "p99": 783.163,
-      "max": 784.203
+      "p50": 1242.079,
+      "p95": 1431.148,
+      "p99": 1486.209,
+      "max": 1505.289
     },
     "perCommit": {
       "r2Writes": 1,
       "rowsWritten": 9.215625,
-      "rowsRead": 27.715625
+      "rowsRead": 29.715625
     }
   }
 }

@@ -1,71 +1,72 @@
 {
   "section": "branches",
   "files": 100000,
+  "bytes": 0,
   "machine": "Apple M3 Max",
   "node": "v26.10.0",
-  "at": "2026-12-21T22:22:00.831Z",
+  "at": "2026-12-22T01:02:21.355Z",
   "stores": "sqlite and disk, fsync on",
   "1000 branches": {
     "createMs": {
       "n": 1000,
-      "p50": 0.172,
-      "p95": 0.305,
-      "p99": 0.698,
-      "max": 3.31
+      "p50": 0.158,
+      "p95": 0.243,
+      "p99": 0.406,
+      "max": 2.083
     },
     "firstPage": {
-      "ms": 2.64,
+      "ms": 2.19,
       "rowsRead": 1005
     },
     "since": {
-      "ms": 1.67,
+      "ms": 1.55,
       "rowsRead": 1006
     },
     "catalog": {
-      "ms": 0.6,
+      "ms": 0.85,
       "rowsRead": 6
     }
   },
   "10000 branches": {
     "createMs": {
       "n": 1000,
-      "p50": 0.148,
-      "p95": 0.185,
-      "p99": 0.292,
-      "max": 3.854
+      "p50": 0.149,
+      "p95": 0.174,
+      "p99": 0.201,
+      "max": 4.073
     },
     "firstPage": {
-      "ms": 3.54,
+      "ms": 3.46,
       "rowsRead": 2004
     },
     "since": {
-      "ms": 14.53,
+      "ms": 14.15,
       "rowsRead": 10007
     },
     "catalog": {
-      "ms": 0.14,
-      "rowsRead": 5
+      "ms": 0.22,
+      "rowsRead": 6
     }
   },
   "100000 branches": {
     "createMs": {
       "n": 1000,
-      "p50": 0.142,
-      "p95": 0.169,
-      "p99": 0.192,
-      "max": 10.435
+      "p50": 0.15,
+      "p95": 0.184,
+      "p99": 0.236,
+      "max": 3.985
     },
     "firstPage": {
-      "ms": 3.57,
+      "ms": 3.36,
       "rowsRead": 2004
     },
     "since": {
-      "ms": 145.73,
+      "ms": 139.66,
       "rowsRead": 100008
     },
     "catalog": {
-      "ms": 0.18,
-      "rowsRead": 5
+      "ms": 0.26,
+      "rowsRead": 6
     }
   }
 }

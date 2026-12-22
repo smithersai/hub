@@ -3,13 +3,13 @@
  *
  *   pnpm run build && node bench/fs.ts <section> [--files N] [--bytes N] [--json out.json]
  *
- * Sections: before | after | branches | commits | pack | workerd
+ * Sections: before | after | branches | commits | pack | workerd | large
  *
  * Operations are counted at the store interfaces. An R2 write is one PUT, an R2 read
  * one GET, and a row is one key read, written or deleted: what Cloudflare bills for a
  * table without a rowid. Times come from this machine and say nothing about Workers.
  */
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs"
 import { cpus, tmpdir } from "node:os"
 import { join } from "node:path"
@@ -315,45 +315,79 @@ try {
     if (kind !== "none") {
       const pack = kind === "small"
         ? writePack(Array.from({ length: 20_000 }, (_, i) => ({ kind: "blob" as const, bytes: Buffer.concat([randomBytes(1_500), Buffer.from(String(i))]) })))
-        : writePack([{ kind: "blob", bytes: randomBytes(32 * 1024 * 1024 - 20_000) }])
+        : kind === "inflated"
+          // As much as a pack may inflate to. The Hub checks it in one go, so this is also how long nobody else is answered.
+          ? writePack(Array.from({ length: 20_000 }, (_, i) => ({ kind: "blob" as const, bytes: Buffer.concat([Buffer.alloc(13_000, "abcdefg "), Buffer.from(String(i))]) })))
+          : writePack([{ kind: "blob", bytes: randomBytes(32 * 1024 * 1024 - 20_000) }])
       note(`upload one ${kind} pack`, await timed(() => run(fs.uploadPack(caller, "ada/r", pack))), { packBytes: pack.byteLength })
     }
     report["peakRssBytes"] = process.resourceUsage().maxRSS * 1024
     process.stdout.write(`peak RSS ${report["peakRssBytes"]}\n`)
   }
-  if (section === "workerd") {
-    // Resident memory of the open-source runtime. Cloudflare's 128 MB limit is not enforced here.
+  if (section === "workerd" || section === "large") {
+    // Heap and buffers of the one isolate that runs every object, garbage included. Cloudflare's 128 MB
+    // limit is about this number, and is not enforced here.
     const { startWorkerd } = await import("../test/support/workerd.ts")
+    const { sendLarge } = await import("../test/support/largeFile.ts")
+    const { encodeCommit, encodeTree, hashObject } = await import("../src/internal/gitObject.ts")
     const { writePack } = await import("../src/internal/gitPack.ts")
     const { randomBytes } = await import("node:crypto")
-    const megabytes = Number(option("mib", "8"))
-    const objects = Number(option("objects", "2000"))
     const secret = "bench-secret-of-32-bytes-exactly"
     const hub = await startWorkerd(secret)
-    const token = signAuthToken(secret, { actor, iatMs: Date.now(), expMs: Date.now() + 3_600_000 })
-    const post = (path: string, body: BodyInit) => fetch(`${hub.url}/v1/fs/projects${path}`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body })
-    const pid = execFileSync("pgrep", ["-P", String(process.pid), "workerd"]).toString().trim().split("\n")[0]!
-    const rss = () => Number(execFileSync("ps", ["-o", "rss=", "-p", pid]).toString()) * 1024
-    await post("", JSON.stringify({ project: "ada/r", requestId: "r" }))
-    const idle = rss()
-    const size = Math.floor((megabytes * 1024 * 1024) / objects) - 40
-    let peak = idle
-    const times: Array<number> = []
-    for (let i = 0; i < 5; i++) {
-      const pack = writePack(Array.from({ length: objects }, () => ({ kind: "blob" as const, bytes: randomBytes(size) })))
+    const token = (who: string) => signAuthToken(secret, { actor: who, iatMs: Date.now() - 1_000, expMs: Date.now() + 3_600_000 })
+    const people = ["ada", "bob", "cal", "dee"]
+    const send = async (who: string, method: string, path: string, body?: BodyInit): Promise<Response> => {
+      const r = await fetch(`${hub.url}/v1/fs/projects${path}`, { method, headers: { authorization: `Bearer ${token(who)}` }, ...(body === undefined ? {} : { body }) })
+      if (!r.ok) throw new Error(`${method} ${path}: ${r.status} ${await r.text()}`)
+      return r
+    }
+    await send("ada", "POST", "", JSON.stringify({ project: "ada/r", requestId: "r" }))
+    for (const who of people.slice(1)) await send("ada", "PUT", `/ada/r/members/${who}`, JSON.stringify({ role: "contributor" }))
+    const watched = async (name: string, work: () => Promise<unknown>, extra: object = {}) => {
+      const memory = await hub.memory()
       const start = performance.now()
-      let done = false
-      const reply = post("/ada/r/packs", pack as Uint8Array<ArrayBuffer>).finally(() => (done = true))
-      while (!done) {
-        await new Promise((r) => setTimeout(r, 5))
-        peak = Math.max(peak, rss())
+      await work()
+      const ms = Math.round(performance.now() - start)
+      report[name] = { ms, ...(await memory.stop()), ...extra }
+      process.stdout.write(`${name.padEnd(36)} ${JSON.stringify(report[name])}\n`)
+    }
+    if (section === "workerd") {
+      const megabytes = Number(option("mib", "8"))
+      const objects = Number(option("objects", "2000"))
+      const size = Math.floor((megabytes * 1024 * 1024) / objects) - 40
+      const packs = Array.from({ length: 8 }, () => writePack(Array.from({ length: objects }, () => ({ kind: "blob" as const, bytes: randomBytes(size) }))) as Uint8Array<ArrayBuffer>)
+      await watched("4 packs, one after another", async () => { for (const pack of packs.slice(0, 4)) await send("ada", "POST", "/ada/r/packs", pack) }, { packMiB: megabytes, objects })
+      await watched("8 packs at once, from 4 people", () => Promise.all(packs.map((pack, n) => send(people[n % 4]!, "POST", "/ada/r/packs", pack))), { packMiB: megabytes, objects })
+    } else {
+      const size = Number(option("mib", "100")) * 1024 * 1024
+      const oids: Array<string> = []
+      const store = async (n: number) => {
+        const { oid, reply } = await sendLarge(async (method, path, body) => {
+          const r = await fetch(`${hub.url}/v1/fs${path}`, { method, headers: { authorization: `Bearer ${token(people[n % 4]!)}` }, ...(body === undefined ? {} : { body: body instanceof Uint8Array ? (body as Uint8Array<ArrayBuffer>) : JSON.stringify(body) }) })
+          return { status: r.status, json: await r.json() }
+        }, "ada/r", size, n)
+        if (reply.status !== 200) throw new Error(`${reply.status}`)
+        oids.push(oid)
       }
-      if ((await reply).status !== 200) throw new Error("upload failed")
-      times.push(performance.now() - start)
+      const read = async (oid: string) => { for await (const _ of (await send("ada", "GET", `/ada/r/blobs/${oid}`)).body!) { /* discard */ } }
+      const clone = () => new Promise<void>((resolve, reject) => {
+        const to = mkdtempSync(join(directory, "clone-"))
+        const child = spawn("git", ["clone", "-q", "--bare", `${hub.url.replace("http://", `http://x:${token("ada")}@`)}/v1/git/ada/r.git`, to], { env: { PATH: process.env["PATH"], HOME: to, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "credential.helper", GIT_CONFIG_VALUE_0: "" } })
+        child.on("close", (status) => (status === 0 ? resolve() : reject(new Error(`clone: ${status}`))))
+      })
+      await watched("store one", () => store(0))
+      await watched("store 3 at once", () => Promise.all([1, 2, 3].map(store)))
+      await watched("read one", () => read(oids[0]!))
+      await watched("read 2 at once", () => Promise.all(oids.slice(0, 2).map(read)))
+      await watched("read 4 at once", () => Promise.all(oids.map(read)))
+      const tree = encodeTree(oids.map((oid, n) => ({ name: `f${n}`, mode: 0o100644, oid })))
+      const commit = encodeCommit({ tree: hashObject("tree", tree), parents: [], name: "a", email: "a@b", atSec: 1, message: "m" })
+      await send("ada", "POST", "/ada/r/packs", writePack([{ kind: "tree", bytes: tree }, { kind: "commit", bytes: commit }]) as Uint8Array<ArrayBuffer>)
+      await send("ada", "POST", "/ada/r/branches/main/push", JSON.stringify({ expectedHead: null, head: hashObject("commit", commit) }))
+      await watched("clone all 4", clone)
+      await watched("3 clones at once", () => Promise.all([clone(), clone(), clone()]))
     }
     await hub.close()
-    report["workerd"] = { packMiB: megabytes, objects, uploads: 5, idleRss: idle, peakRss: peak, ms: spread(times) }
-    process.stdout.write(`${JSON.stringify(report["workerd"])}\n`)
   }
 } finally {
   rmSync(directory, { recursive: true, force: true })

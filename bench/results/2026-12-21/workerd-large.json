@@ -1,0 +1,50 @@
+{
+  "section": "large",
+  "files": 10000,
+  "bytes": 0,
+  "machine": "Apple M3 Max",
+  "node": "v26.10.0",
+  "at": "2026-12-22T01:03:59.976Z",
+  "store one": {
+    "ms": 5445,
+    "idle": 6652877,
+    "peak": 34827967,
+    "samples": 746
+  },
+  "store 3 at once": {
+    "ms": 8391,
+    "idle": 24435571,
+    "peak": 49078768,
+    "samples": 622
+  },
+  "read one": {
+    "ms": 318,
+    "idle": 6135342,
+    "peak": 79416790,
+    "samples": 53
+  },
+  "read 2 at once": {
+    "ms": 538,
+    "idle": 24675051,
+    "peak": 92539276,
+    "samples": 91
+  },
+  "read 4 at once": {
+    "ms": 989,
+    "idle": 6260946,
+    "peak": 106459198,
+    "samples": 147
+  },
+  "clone all 4": {
+    "ms": 2961,
+    "idle": 7041100,
+    "peak": 74212645,
+    "samples": 407
+  },
+  "3 clones at once": {
+    "ms": 3525,
+    "idle": 19732376,
+    "peak": 91241324,
+    "samples": 398
+  }
+}
