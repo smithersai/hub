@@ -1,18 +1,26 @@
-/** What the server does on its own: answer for its own bugs, hold a bounded amount of memory, and flush what it saved. */
+/** What the server does on its own: hold a bounded amount of memory, collect on a schedule, and flush what it saved. */
 import * as nodeFs from "node:fs"
 import * as nodeHttp from "node:http"
 import { createRequire, syncBuiltinESMExports } from "node:module"
 import * as nodePath from "node:path"
+import { DatabaseSync } from "node:sqlite"
 import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import { afterAll, describe, expect, it } from "vitest"
 import { Hub, HubFs, PackStore, PackStoreDisk, startNodeHubServer } from "../src/index.ts"
 import { openHubSqlite } from "../src/internal/sqlite.ts"
-import { call, removeTempDirs, SECRET, startHub, tempDir, token } from "./support/fsHarness.ts"
+import { call, newProject, removeTempDirs, Repo, save, SECRET, startHub, tempDir, token } from "./support/fsHarness.ts"
 import { openFs, Stores } from "./support/fsWorld.ts"
 
 afterAll(removeTempDirs)
+const until = async (done: () => Promise<boolean>): Promise<void> => {
+  for (let i = 0; i < 400; i++) {
+    if (await done()) return
+    await new Promise((resolve) => setTimeout(resolve, 25))
+  }
+  throw new Error("it never happened")
+}
 
 describe("uploads at once", () => {
   const setup = async () => {
@@ -108,6 +116,49 @@ describe("a bug inside", () => {
     await server.close()
     await real.close()
   })
+})
+
+describe("scheduled collection", () => {
+  it("runs at start and again while the server is up, with nobody asking, and stops with it", async () => {
+    const dir = tempDir()
+    const db = new DatabaseSync(nodePath.join(dir, "meta.db"))
+    const objects = () => (db.prepare("SELECT count(*) AS n FROM kv WHERE namespace = 'fs_object'").get() as { n: number }).n
+    const age = () => db.exec("UPDATE kv SET value_json = json_set(value_json, '$.at', 1) WHERE namespace IN ('fs_object', 'fs_pack')")
+    const hub = await startHub({ dir, collectEveryMs: 50 })
+    db.exec("PRAGMA busy_timeout = 5000")
+    const stray = async (project: string) => {
+      const repo = new Repo()
+      await save(hub, "ada", project, "main", repo, null, repo.commit({ kept: project }))
+      const kept = objects()
+      await call(hub, "ada", "POST", `/projects/${project}/packs`, repo.pack(repo.commit({ stray: project })))
+      expect(objects()).toBeGreaterThan(kept)
+      return kept
+    }
+    // Two projects, one after the other, so it is no single pass at start.
+    for (const project of ["ada/one", "ada/two"]) {
+      await newProject(hub, "ada", project)
+      const kept = await stray(project)
+      age()
+      await until(async () => objects() === kept)
+    }
+    expect((await call(hub, "ada", "GET", "/projects/ada/one/branches/main")).status).toBe(200)
+    await hub.close()
+    age()
+
+    const later = await startHub({ dir })
+    const repo = new Repo()
+    await call(later, "ada", "POST", "/projects/ada/two/packs", repo.pack(repo.commit({ last: "x" })))
+    const full = objects()
+    age()
+    await later.close()
+    expect(objects()).toBe(full)
+    // The next start collects at once, though its schedule is six hours. A damaged project does not stop the one after it.
+    db.exec("DELETE FROM kv WHERE namespace = 'fs_state' AND key = 'ada/one'")
+    const last = await startHub({ dir })
+    await until(async () => objects() < full)
+    await last.close()
+    db.close()
+  }, 30_000)
 })
 
 describe("a power loss after an answer", () => {

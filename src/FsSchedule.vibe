@@ -1,0 +1,37 @@
+/** Collection without anyone asking for it. The Node server and the account objects both run this. */
+import { FsError } from "./Errors.vibe"
+import { HubFs } from "./Fs.vibe"
+
+export const COLLECT_EVERY_MS = 6 * 3_600_000
+
+/** Collect a project. A failure is logged, not thrown, so one project cannot stop the rest. Its name stays out of the log. */
+export function collectOne(project: string): void!!HubFs {
+  match (exit(HubFs.collect(project))) {
+    when Exit.Success: undefined
+    when Exit.Failure(let cause): logError("collection failed", { reason: cause.findErrorOption().map((e) => (e is FsError ? e.code : e._tag)).getOrElse(() => "defect") })
+  }
+}
+
+/** Collect every project once, one at a time. */
+export function collectAll(): void!!HubFs {
+  let project = nextProject(undefined)
+  while (project !== null) {
+    collectOne(project)
+    project = nextProject(project)
+  }
+}
+
+function nextProject(after: string | undefined): string | null!!HubFs {
+  return HubFs.nextProject(after) catch (e) => {
+    logError("collection stopped", { reason: e._tag })
+    return null
+  }
+}
+
+/** Collect now, then again after each pause, until interrupted. A restart is safe at any point. */
+export function collectOnSchedule(everyMs: number): never!!HubFs {
+  for (;;) {
+    collectAll()
+    sleep(everyMs)
+  }
+}

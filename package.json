@@ -69,6 +69,10 @@
       "types": "./dist/esm/FsDirectory.d.ts",
       "import": "./dist/esm/FsDirectory.js"
     },
+    "./FsSchedule": {
+      "types": "./dist/esm/FsSchedule.d.ts",
+      "import": "./dist/esm/FsSchedule.js"
+    },
     "./FsHttp": {
       "types": "./dist/esm/FsHttp.d.ts",
       "import": "./dist/esm/FsHttp.js"

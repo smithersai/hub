@@ -272,6 +272,8 @@ export service HubFs {
   auditUsage(account: string): FsUsage!FsFailure
   /** Drop expired trash, then objects nothing saved reaches. For a trusted scheduler; not on HTTP. */
   collect(project: string): FsCollection!FsFailure
+  /** The first Git project after `after` by name, for a schedule. `null` when there is none. */
+  nextProject(after: string | undefined): string | null!FsFailure
 }
 
 const STATE_ATTEMPTS = 1_000
@@ -1501,6 +1503,11 @@ function collect(project: string): FsCollection!FsFailure!FsStores {
   return { ...swept, packs: removePacks(place.account, now), trash: expired.length }
 }
 
+/** Every Git project has a state row, so these are the projects to collect. */
+function nextProject(after: string | undefined): string | null!HubStorageError!MetadataStore {
+  return MetadataStore.scan(NS_STATE, { prefix: "", after, limit: 1 })[0]?.key ?? null
+}
+
 /** Commit rows removed in one transaction. */
 const COMMIT_ROWS = 5_000
 
@@ -1745,7 +1752,8 @@ export function HubFsLive(overrides: Partial<FsLimits> = {}, spread?: Partial<Fs
       }),
       usage: (caller, account) => run("usage", usage(caller, account)),
       auditUsage: (account) => run("auditUsage", auditUsage(account)),
-      collect: (project) => run("collect", collect(project))
+      collect: (project) => run("collect", collect(project)),
+      nextProject: (after) => run("nextProject", nextProject(after))
     }
   }
 }

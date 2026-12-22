@@ -51,7 +51,7 @@ export interface TestHub {
   close(): Promise<void>
 }
 
-export async function startHub(options: { readonly dir?: string; readonly limits?: Partial<FsLimits>; readonly withoutFs?: boolean } = {}): Promise<TestHub> {
+export async function startHub(options: { readonly dir?: string; readonly limits?: Partial<FsLimits>; readonly withoutFs?: boolean; readonly collectEveryMs?: number } = {}): Promise<TestHub> {
   const stores =
     options.dir === undefined
       ? Layer.mergeAll(MetadataStoreMemory, PackStoreMemory)
@@ -61,7 +61,7 @@ export async function startHub(options: { readonly dir?: string; readonly limits
   )
   const fs = await runtime.runPromise(HubFs)
   const vcs = await runtime.runPromise(Hub)
-  const start = startNodeHubServer(0, "127.0.0.1", { authSecret: SECRET })
+  const start = startNodeHubServer(0, "127.0.0.1", { authSecret: SECRET, ...(options.collectEveryMs === undefined ? {} : { collectEveryMs: options.collectEveryMs }) })
   const server = await (options.withoutFs === true ? Effect.runPromise(Effect.provideService(start, Hub, vcs)) : runtime.runPromise(start))
   return {
     url: server.url,
