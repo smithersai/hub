@@ -1,8 +1,9 @@
 /** The Hub's merge and history walks against Git's own, on random histories. */
 import * as Effect from "effect/Effect"
+import * as Stream from "effect/Stream"
 import { afterAll, describe, expect, it } from "vitest"
 import { DEFAULT_FS_LIMITS, FsError } from "../src/index.ts"
-import { scanPack } from "../src/internal/gitPack.ts"
+import { type PackedObject, scanPack } from "../src/internal/gitPack.ts"
 import { removeTempDirs, Repo } from "./support/fsHarness.ts"
 import { Client, type Files, openFs, Stores } from "./support/fsWorld.ts"
 import { type Random, rng } from "./support/random.ts"
@@ -66,6 +67,42 @@ describe("merge", () => {
   }, 120_000)
 })
 
+async function exported(fs: Awaited<ReturnType<typeof openFs>>, want: ReadonlyArray<string>, have: ReadonlyArray<string>): Promise<ReadonlyArray<PackedObject>> {
+  const out = await run(fs.exportPack(ada, "ada/p", { want, have }))
+  const chunks: Array<Uint8Array> = []
+  await run(Stream.runForEach(out.bytes, (chunk) => Effect.sync(() => void chunks.push(chunk))))
+  return scanPack(Buffer.concat(chunks), { ...DEFAULT_FS_LIMITS, packObjects: 1e6 }).objects
+}
+
+describe("an export", () => {
+  it("holds all the receiver lacks, when files and folders return to what they were", async () => {
+    let returned = 0
+    for (let seed = 1; seed <= 1_500; seed++) {
+      const random = rng(seed)
+      const git = new Client()
+      const states: Array<Files> = [edit({}, random, 6)]
+      const commits = [git.commit(states[0]!, [])]
+      for (let i = 1; i < 3 + random.int(8); i++) {
+        const back = random.int(3) === 0
+        if (back) returned++
+        const files = back ? random.pick(states) : edit(states[states.length - 1]!, random, 1 + random.int(2))
+        const parents = new Set([commits[Math.max(0, commits.length - 1 - (random.int(4) === 0 ? random.int(3) : 0))]!])
+        if (random.int(4) === 0) parents.add(random.pick(commits))
+        states.push(files)
+        commits.push(git.commit(files, [...parents]))
+      }
+      const head = commits[commits.length - 1]!
+      const fs = await project(git, { main: head })
+      const known = [...git.reach(head)].filter((oid) => commits.includes(oid))
+      const have = random.int(2) === 0 ? [] : [random.pick(known)]
+      const held = new Set(have.flatMap((oid) => [...git.reach(oid)]))
+      const sent = new Set((await exported(fs, [head], have)).map((o) => o.oid))
+      expect([seed, [...git.reach(head)].filter((oid) => !held.has(oid) && !sent.has(oid))]).toEqual([seed, []])
+    }
+    expect(returned).toBeGreaterThan(1_000)
+  }, 120_000)
+})
+
 describe("history", () => {
   it("finds the same merge bases and ancestors as Git on random graphs", async () => {
     let crossed = 0
@@ -94,14 +131,10 @@ describe("history", () => {
       } else expect([seed, ["merged", "merge_conflict"].includes(dry)]).toEqual([seed, true])
 
       // An export carries exactly what `git rev-list` says the receiver lacks.
-      const out = await run(fs.exportPack(ada, "ada/p", { want: [a], have: [b] }))
-      const chunks: Array<Uint8Array> = []
-      const { runForEach } = await import("effect/Stream")
-      await run(runForEach(out.bytes, (c) => Effect.sync(() => void chunks.push(c))))
-      const scan = scanPack(Buffer.concat(chunks), { ...DEFAULT_FS_LIMITS, packObjects: 1e6 })
-      const sent = scan.objects.filter((o) => o.kind === "commit").map((o) => o.oid).sort()
+      const objects = await exported(fs, [a], [b])
+      const sent = objects.filter((o) => o.kind === "commit").map((o) => o.oid).sort()
       expect([seed, sent]).toEqual([seed, repo.git("rev-list", a, `^${b}`).split("\n").filter((l) => l !== "").sort()])
-      for (const oid of repo.git("rev-list", "--objects", a, `^${b}`).split("\n").filter((l) => l !== "")) expect(scan.objects.some((o) => o.oid === oid.slice(0, 40))).toBe(true)
+      for (const oid of repo.git("rev-list", "--objects", a, `^${b}`).split("\n").filter((l) => l !== "")) expect(objects.some((o) => o.oid === oid.slice(0, 40))).toBe(true)
     }
     expect(crossed).toBeGreaterThan(2)
   }, 120_000)

@@ -186,6 +186,27 @@ describe("saving plain Git commits", () => {
     expect(clone.try("fsck", "--full").status).toBe(0)
     expect((await call(hub, "ada", "GET", `${at}/commits/${oid}`)).json.author).toEqual({ name: "Zoë", email: "z@x", at: 1700000000000, timezone: "-0730" })
   })
+  it("clones and fetches whole when a revert brings an old folder back", async () => {
+    const { project, repo, first } = await seeded({ f: "1", g: "g", "d/h": "h" })
+    const changed = repo.commit({ f: "2" })
+    const reverted = repo.commit({ f: "1" })
+    expect(repo.git("rev-parse", `${reverted}^{tree}`)).toBe(repo.git("rev-parse", `${first}^{tree}`))
+    expect((await save(hub, "ada", project, "main", repo, first, reverted)).status).toBe(200)
+    const clone = new Repo(tempDir())
+    expect(await clone.net("clone", "-q", remote(project), ".")).toEqual({ status: 0, out: "" })
+    expect(clone.try("fsck", "--full")).toEqual({ status: 0, out: "" })
+    expect(clone.git("rev-list", "--objects", "HEAD")).toBe(repo.git("rev-list", "--objects", "HEAD"))
+
+    // The same, onto a clone that has part of the history.
+    const third = repo.commit({ f: "3", "d/h": "i" })
+    const back = repo.commit({ f: "2", "d/h": "h" })
+    expect(repo.git("rev-parse", `${back}^{tree}`)).toBe(repo.git("rev-parse", `${changed}^{tree}`))
+    expect(third).not.toBe(back)
+    await save(hub, "ada", project, "main", repo, reverted, back)
+    expect(await clone.net("pull", "-q")).toEqual({ status: 0, out: "" })
+    expect(clone.try("fsck", "--full")).toEqual({ status: 0, out: "" })
+    expect(clone.git("rev-parse", "HEAD")).toBe(back)
+  })
   it("answers a repeated push the same way, even under newer commits", async () => {
     const { project, repo, first, at } = await seeded()
     const chain = [1, 2, 3].map((n) => repo.commit({ n: String(n) }, `offline ${n}`))

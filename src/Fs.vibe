@@ -1280,11 +1280,12 @@ function exportPack(
     }, rows, send, held, visited, shallow, input.depth !== undefined && level >= input.depth, input.depth !== undefined)
   }
   // Every tree of a commit the receiver holds is held too; only differences from a sent commit's parent travel.
+  // Parents go first: a folder is walked once, so what it is compared with must have been walked before it.
   const marked = sync(() => new Set<string>())
   const list: Array<TreePair> = []
   const parents = loadCommitsAll(project, sync((all) => [...new Set([...all.values()].flatMap((row) => row.parents.slice(0, 1)))], send))
   sync((all, up, have, out) => {
-    for (const row of all.values()) {
+    for (const row of [...all.values()].sort((a, b) => a.generation - b.generation)) {
       const parent = row.parents[0]
       const old = parent !== undefined && (all.has(parent) || have.has(parent)) ? up.get(parent)?.tree : undefined
       out.push({ tree: row.tree, old })
@@ -1323,7 +1324,7 @@ function loadCommitsAll(project: string, oids: ReadonlyArray<string>): Map<strin
   return all
 }
 
-/** Trees and blobs in `tree` that `old` lacks at the same path. */
+/** Trees and blobs in `tree` that `old` lacks at the same path. Each `old` must come earlier in the list, or be held by the receiver. */
 function walkNew(place: Place, start: ReadonlyArray<TreePair>, marked: Set<string>): void!FsFailure!FsStores {
   let frontier = start
   while (frontier.length > 0) {
