@@ -116,6 +116,8 @@ export interface ObjectRow {
   readonly pack: string
   readonly offset: number
   readonly length: number
+  /** CRC-32 of the stored zlib stream. */
+  readonly crc: number
   /** Project names of this account that hold the object. */
   readonly in: ReadonlyArray<string>
   readonly at: number

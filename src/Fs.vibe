@@ -58,6 +58,7 @@ import {
   WALK_FOLDERS
 } from "./internal/fsModel.ts"
 import {
+  checkStream,
   type Conflict,
   eachTreePair,
   type FsFailure,
@@ -1024,7 +1025,7 @@ function exportPack(
   caller: FsCaller,
   project: string,
   input: { want: ReadonlyArray<string>; have: ReadonlyArray<string>; depth?: number | undefined; clientShallow?: ReadonlyArray<string> | undefined }
-): { place: Place; objects: number; shallow: ReadonlyArray<string>; unshallow: ReadonlyArray<string>; items: ReadonlyArray<{ kind: GitKind; size: number; pack: string; offset: number; length: number }> }!FsFailure!FsStores {
+): { place: Place; objects: number; shallow: ReadonlyArray<string>; unshallow: ReadonlyArray<string>; items: ReadonlyArray<PackItem> }!FsFailure!FsStores {
   const { place } = openGit(caller, project)
   for (const oid of [...input.want, ...input.have]) requireOid("oid", oid)
   const wanted = loadCommits(project, input.want)
@@ -1076,12 +1077,14 @@ function exportPack(
   }, send, parents, held, list)
   walkNew(place, list, marked)
   const oids = sync((all, set) => [...all.keys(), ...set], send, marked)
-  const items: Array<{ kind: GitKind; size: number; pack: string; offset: number; length: number }> = []
+  const items: Array<PackItem> = []
   for (let at = 0; at < oids.length; at += 5_000) {
     const part = oids.slice(at, at + 5_000)
     const rows = loadRows(place, part)
     if (rows.size !== part.length) throw missing(part.filter((oid) => !rows.has(oid)))
-    sync((found, out) => { for (const r of found.values()) out.push({ kind: r.kind, size: r.size, pack: r.pack, offset: r.offset, length: r.length }) }, rows, items)
+    sync((found, out) => {
+      for (const [oid, r] of found) out.push({ oid, kind: r.kind, size: r.size, pack: r.pack, offset: r.offset, length: r.length, crc: r.crc })
+    }, rows, items)
   }
   return {
     place,
@@ -1123,13 +1126,23 @@ function walkNew(place: Place, start: ReadonlyArray<TreePair>, marked: Set<strin
   }
 }
 
-/** A complete Git pack: stored zlib streams are copied, never inflated. */
-function* packStream(place: Place, items: ReadonlyArray<{ kind: GitKind; size: number; pack: string; offset: number; length: number }>) {
+interface PackItem {
+  oid: string
+  kind: GitKind
+  size: number
+  pack: string
+  offset: number
+  length: number
+  crc: number
+}
+
+/** A complete Git pack: stored zlib streams are checked and copied, never inflated. */
+function* packStream(place: Place, items: ReadonlyArray<PackItem>) {
   const hash = sync(() => createHash("sha1"))
-  const head = sync((h, make, n) => { const b = make(n); h.update(b); return b }, hash, packHeader, items.length)
-  yield head
+  yield sync((h, make, n) => { const b = make(n); h.update(b); return b }, hash, packHeader, items.length)
   for (const range of coalesce(items)) {
     const bytes = PackStore.read(place.account, range.pack, range.offset, range.length)
+    for (const item of range.items) checkStream(item.oid, item.crc, bytes.subarray(item.offset - range.offset, item.offset - range.offset + item.length))
     yield sync((h, b, r, header) => {
       const out = Buffer.concat(r.items.flatMap((item) => [header(item.kind, item.size), b.subarray(item.offset - r.offset, item.offset - r.offset + item.length)]))
       h.update(out)

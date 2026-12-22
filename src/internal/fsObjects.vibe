@@ -51,6 +51,7 @@ import {
   type TreeItem
 } from "./gitObject.ts"
 import { randomBytes } from "node:crypto"
+import { crc32 } from "node:zlib"
 import { copyEntries, externalBases, inflateExact, type PackedObject, type RawObject, resolveDeltas, scanPack, writePack } from "./gitPack.ts"
 
 export type FsFailure = FsError | HubStorageError | HubCorruptionError
@@ -93,6 +94,11 @@ export function loadRows(place: Place, oids: ReadonlyArray<string>): Map<string,
   return found
 }
 
+/** Every stored range is checked before it is used, so damage fails a copy as it fails a read. */
+export function checkStream(oid: string, crc: number, stream: Uint8Array): void!HubCorruptionError {
+  if (sync(crc32, stream) !== crc) throw new HubCorruptionError({ expectedSha256: "", actualSha256: "", message: `stored object ${oid} is damaged` })
+}
+
 function verified(oid: string, row: ObjectRow, stream: Uint8Array): Uint8Array!HubCorruptionError {
   return try(
     (id, r, b, inflate, hash) => {
@@ -112,14 +118,17 @@ function verified(oid: string, row: ObjectRow, stream: Uint8Array): Uint8Array!H
 /** Verified contents, in the order asked. Nearby objects of a pack come from one read. */
 export function readObjects(place: Place, wanted: ReadonlyArray<{ oid: string; row: ObjectRow }>): Map<string, Uint8Array>!FsFailure!PackStore {
   const out = sync(() => new Map<string, Uint8Array>())
-  const packed = sync((items, map, order, join) => {
+  const packed = try((items, map, order, join, hash) => {
     const rest: Array<{ oid: string; row: ObjectRow; pack: string; offset: number; length: number }> = []
     for (const item of items) {
-      if (item.row.data !== undefined) map.set(item.oid, Buffer.from(item.row.data, "base64"))
-      else rest.push({ ...item, pack: item.row.pack, offset: item.row.offset, length: item.row.length })
+      if (item.row.data !== undefined) {
+        const bytes = Buffer.from(item.row.data, "base64")
+        if (hash(item.row.kind, bytes) !== item.oid) throw new Error(item.oid)
+        map.set(item.oid, bytes)
+      } else rest.push({ ...item, pack: item.row.pack, offset: item.row.offset, length: item.row.length })
     }
     return join(rest.sort(order))
-  }, wanted, out, byPosition, coalesce)
+  }, (cause) => new HubCorruptionError({ expectedSha256: "", actualSha256: "", message: `stored object is damaged: ${String(cause)}` }), wanted, out, byPosition, coalesce, hashObject)
   for (const range of packed) {
     const bytes = PackStore.read(place.account, range.pack, range.offset, range.length)
     for (const item of range.items) {
@@ -260,6 +269,7 @@ function storeScanned(place: Place, bytes: Uint8Array, scanned: ReadonlyArray<Pa
           pack: pack.id,
           offset: range.offset,
           length: range.length,
+          crc: o.crc,
           in: [name],
           at,
           ...(o.bytes !== undefined && o.size <= inline ? { data: Buffer.from(o.bytes).toString("base64") } : {})

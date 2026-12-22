@@ -2,6 +2,7 @@
  * A Hub over inspectable stores that can fail at any chosen write. `checkStores` recomputes every invariant from
  * raw rows and shares no code with the Hub beyond the key layout.
  */
+import { crc32 } from "node:zlib"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
@@ -123,7 +124,9 @@ export function checkStores(stores: Stores): ReadonlyArray<string> {
       bad.push(`object ${oid} names a missing pack`)
       continue
     }
-    const bytes = inflateExact(pack.subarray(row.offset, row.offset + row.length), row.size).data
+    const stream = pack.subarray(row.offset, row.offset + row.length)
+    const bytes = inflateExact(stream, row.size).data
+    if (crc32(stream) !== row.crc) bad.push(`object ${oid} has a wrong checksum`)
     if (hashObject(row.kind, bytes) !== oid) bad.push(`object ${oid} has other bytes`)
     if (row.data !== undefined && !Buffer.from(row.data, "base64").equals(bytes)) bad.push(`object ${oid} has a wrong inline copy`)
     if (row.in.length === 0) bad.push(`object ${oid} is in no project`)

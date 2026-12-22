@@ -2,10 +2,12 @@ import { randomBytes } from "node:crypto"
 import { deflateSync } from "node:zlib"
 import * as Clock from "effect/Clock"
 import * as Effect from "effect/Effect"
+import * as Stream from "effect/Stream"
 import { afterAll, describe, expect, it } from "vitest"
 import { type FsBranch, FsError, type FsLimits } from "../src/index.ts"
 import { checkStores, Client, type Files, openFs, recoverable, Stores } from "./support/fsWorld.ts"
 import { type Random, rng } from "./support/random.ts"
+import type { ObjectRow } from "../src/internal/fsModel.ts"
 import { encodeTree, hashObject } from "../src/internal/gitObject.ts"
 import { writePack } from "../src/internal/gitPack.ts"
 import { removeTempDirs, Repo } from "./support/fsHarness.ts"
@@ -290,6 +292,48 @@ async function concurrent(seed: number, faulty: boolean) {
   }
   return { w, moves }
 }
+
+describe("damage", () => {
+  it("is noticed when a row leads to another file's bytes, which are whole", async () => {
+    const w = await world()
+    const [a, b] = ["a", "b"].map((c) => w.git.put({ kind: "blob", bytes: Buffer.from(c.repeat(40)) })) as [string, string]
+    const head = w.git.commit({ a: "a".repeat(40), b: "b".repeat(40) }, [])
+    await w.time.run(w.save("ada/p", "main", null, head))
+    const rows = new Map(w.stores.parsed<ObjectRow>("fs_object"))
+    const { pack, offset, length, crc } = rows.get(`ada/${b}`)!
+    w.stores.meta.set(`fs_object\u0000ada/${a}`, JSON.stringify({ ...rows.get(`ada/${a}`)!, pack, offset, length, crc }))
+    expect(await w.time.run(tag(w.fs.readBlob(ada, "ada/p", a)))).toBe("HubCorruptionError")
+    expect(Buffer.from((await w.time.run(w.fs.readBlob(ada, "ada/p", b))).bytes).toString()).toBe("b".repeat(40))
+  })
+  /** Stored content of every shape: a copy in its row and a range of a pack. */
+  it.each(["small", "packed"])("is never served from %s content", async (shape) => {
+    const w = await world()
+    const content = randomBytes(shape === "small" ? 40 : 60_000).toString("hex")
+    const oid = w.git.put({ kind: "blob", bytes: Buffer.from(content) })
+    const head = w.git.commit({ f: content }, [])
+    await w.time.run(w.fs.uploadPack(ada, "ada/p", writePack([...w.git.reach(head)].map((o) => w.git.objects.get(o)!))))
+    await w.time.run(w.fs.push(ada, "ada/p", "main", { expectedHead: null, head }))
+    expect(checkStores(w.stores)).toEqual([])
+    const read = Effect.map(w.fs.readBlob(ada, "ada/p", oid), (file) => [file.bytes])
+    const exported = Effect.flatMap(w.fs.exportPack(ada, "ada/p", { want: [head], have: [] }), (p) => Stream.runCollect(p.bytes))
+    expect(Buffer.concat([...(await w.time.run(read))]).toString()).toBe(content)
+    const repo = new Repo()
+    repo.gitBytes(["index-pack", "--stdin", "--strict"], Buffer.concat([...(await w.time.run(exported))]))
+    expect(repo.gitBytes(["cat-file", "blob", oid]).toString()).toBe(content)
+
+    const row = w.stores.parsed<ObjectRow>("fs_object").find(([key]) => key === `ada/${oid}`)![1]
+    const start = w.stores.snapshot()
+    const pack = w.stores.packs.get(`ada/${row.pack}`)!
+    pack[row.offset + (row.length >> 1)]! ^= 0xff
+    expect(await w.time.run(tag(exported))).toBe("HubCorruptionError")
+    if (shape !== "small") expect(await w.time.run(tag(read))).toBe("HubCorruptionError")
+    if (shape === "small") {
+      w.stores.restore(start)
+      w.stores.meta.set(`fs_object\u0000ada/${oid}`, JSON.stringify({ ...row, data: Buffer.from(content.replace(/^./, "z")).toString("base64") }))
+      expect(await w.time.run(tag(read))).toBe("HubCorruptionError")
+    }
+  })
+})
 
 describe("usage", () => {
   it("charges for bytes kept in a commit message, and refuses a commit over 1 MiB", async () => {
