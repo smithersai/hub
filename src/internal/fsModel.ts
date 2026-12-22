@@ -103,6 +103,8 @@ export interface TrashRow {
   readonly revision: number
   readonly deletedAt: number
   readonly recoverableUntil: number
+  /** Given up. Hidden, no longer keeps anything, and removed once its contents are gone. */
+  readonly purging?: true
 }
 
 /** Present only when every object the commit reaches is stored in the project. */

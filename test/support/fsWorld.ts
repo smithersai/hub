@@ -6,7 +6,7 @@ import { crc32 } from "node:zlib"
 import * as Context from "effect/Context"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
-import { type FsLimits, HubFs, HubFsLive, HubStorageError, MetadataStore, PackStore } from "../../src/index.ts"
+import { type FsLimits, HubFs, HubFsLive, HubStorageError, MetadataStore, type MetadataTransaction, PackStore } from "../../src/index.ts"
 import type { BranchRow, CommitRow, ObjectRow, PackRow, ProjectState, TrashRow, UsageRow } from "../../src/internal/fsModel.ts"
 import { hashObject, parseTree } from "../../src/internal/gitObject.ts"
 export { Client, type Files, submodule } from "./fsClient.ts"
@@ -26,6 +26,10 @@ export class Stores {
   /** Fail write number `n`, before it applies or after (a lost reply). */
   fuse: { readonly n: number; readonly when: "before" | "after" } | undefined
   pause: (() => Effect.Effect<void>) | undefined
+  /** Sees each transaction just before it applies. */
+  committing: ((transaction: MetadataTransaction) => void) | undefined
+  /** Runs before a scan of a namespace reads it. */
+  scanning: ((ns: string) => Effect.Effect<void>) | undefined
 
   snapshot(): Snapshot {
     return { meta: new Map(this.meta), packs: new Map(this.packs) }
@@ -59,11 +63,14 @@ export class Stores {
       getMany: (ns, keys) => this.read(() => keys.map((key) => this.meta.get(at(ns, key)))),
       list: (ns, prefix = "") => this.read(() => this.rows(ns, prefix).map(([, v]) => v)),
       scan: (ns, range) =>
-        this.read(() =>
-          this.rows(ns, range.prefix)
-            .filter(([k]) => range.after === undefined || k > range.after)
-            .slice(0, range.limit)
-            .map(([key, valueJson]) => ({ key, valueJson }))
+        Effect.andThen(
+          this.scanning?.(ns) ?? Effect.void,
+          this.read(() =>
+            this.rows(ns, range.prefix)
+              .filter(([k]) => range.after === undefined || k > range.after)
+              .slice(0, range.limit)
+              .map(([key, valueJson]) => ({ key, valueJson }))
+          )
         ),
       put: (ns, key, value) => this.write(() => void this.meta.set(at(ns, key), value)),
       del: (ns, key) => this.write(() => void this.meta.delete(at(ns, key))),
@@ -72,6 +79,7 @@ export class Stores {
       atomic: (tx) =>
         this.write(() => {
           if (tx.checks.some((c) => this.meta.get(at(c.namespace, c.key)) !== c.expectedJson)) return false
+          this.committing?.(tx)
           for (const w of tx.writes) this.meta.set(at(w.namespace, w.key), w.valueJson)
           for (const d of tx.deletes ?? []) this.meta.delete(at(d.namespace, d.key))
           return true
@@ -174,7 +182,7 @@ export function checkStores(stores: Stores): ReadonlyArray<string> {
   for (const [project, state] of stores.parsed<ProjectState>("fs_state")) {
     const mine = branches.filter(([k]) => k.startsWith(`${project}:`))
     if (mine.length !== state.branches) bad.push(`${project} counts ${state.branches} branches, has ${mine.length}`)
-    const trash = stores.parsed<TrashRow>("fs_trash", `${project}:`).map(([, t]) => t.branch)
+    const trash = stores.parsed<TrashRow>("fs_trash", `${project}:`).filter(([, t]) => t.purging !== true).map(([, t]) => t.branch)
     for (const row of [...mine.map(([, b]) => b), ...trash]) {
       if (commits.get(`${project}:${row.head}`)?.tree !== row.tree) bad.push(`${project} ${row.name} names an unsaved commit`)
       if (row.revision > state.revision) bad.push(`${project} ${row.name} is ahead of its project`)
@@ -188,7 +196,7 @@ export function checkStores(stores: Stores): ReadonlyArray<string> {
 export function recoverable(stores: Stores, project: string): Set<string> {
   const commits = new Map(stores.parsed<CommitRow>("fs_commit", `${project}:`))
   const out = new Set<string>()
-  const queue = [...stores.parsed<BranchRow>("fs_branch", `${project}:`).map(([, b]) => b.head), ...stores.parsed<TrashRow>("fs_trash", `${project}:`).map(([, t]) => t.branch.head)]
+  const queue = [...stores.parsed<BranchRow>("fs_branch", `${project}:`).map(([, b]) => b.head), ...stores.parsed<TrashRow>("fs_trash", `${project}:`).filter(([, t]) => t.purging !== true).map(([, t]) => t.branch.head)]
   while (queue.length > 0) {
     const oid = queue.pop()!
     if (out.has(oid)) continue

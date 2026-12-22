@@ -113,6 +113,58 @@ describe("members", () => {
   })
 })
 
+describe("trash", () => {
+  it("is given up only by a maintainer or whoever owns the branch", async () => {
+    await newProject(hub, "ada", "ada/team")
+    const repo = new Repo()
+    const first = repo.commit({ a: "1" })
+    await save(hub, "ada", "ada/team", "main", repo, null, first)
+    const at = "/projects/ada/team"
+    await call(hub, "ada", "PUT", `${at}/branches/work`, { requestId: "w" })
+    const work = repo.commit({ work: "a week of it" })
+    await save(hub, "ada", "ada/team", "work", repo, first, work)
+    for (const [actor, role] of [["carl", "contributor"], ["cleo", "contributor"], ["vera", "viewer"]] as const) await hub.grant("ada", "ada/team", actor, role)
+    const gone = await call(hub, "carl", "DELETE", `${at}/branches/work?expectedHead=${work}`)
+    expect((await call(hub, "vera", "GET", `${at}/trash`)).json.code).toBe("read_only")
+    for (const actor of ["carl", "vera"]) expect((await call(hub, actor, "DELETE", `${at}/trash/${gone.json.id}`)).json.code).toBe("read_only")
+    expect((await call(hub, "ada", "POST", `${at}/trash/${gone.json.id}/restore`)).status).toBe(200)
+    // The owner of a branch may, and so may a maintainer who does not own it.
+    for (const purger of ["cleo", "ada"]) {
+      await call(hub, "cleo", "PUT", `${at}/branches/mine`, { requestId: purger })
+      const { id } = (await call(hub, "cleo", "DELETE", `${at}/branches/mine?expectedHead=${first}`)).json
+      expect((await call(hub, "carl", "DELETE", `${at}/trash/${id}`)).json.code).toBe("read_only")
+      expect((await call(hub, purger, "DELETE", `${at}/trash/${id}`)).status).toBe(200)
+      expect((await call(hub, "ada", "POST", `${at}/trash/${id}/restore`)).json.code).toBe("trash_not_found")
+    }
+  })
+  it("of a public project is hidden from strangers, and purged content stops being served at once", async () => {
+    await newProject(hub, "ada", "ada/open", { visibility: "public" })
+    const repo = new Repo()
+    const leaked = repo.commit({ ".env": "API_KEY=hunter2\n", kept: "k" })
+    await save(hub, "ada", "ada/open", "main", repo, null, leaked)
+    const [blob, tree, kept] = [".env", "", "kept"].map((path) => repo.git("rev-parse", `${leaked}:${path}`))
+    repo.git("checkout", "-q", "--orphan", "clean")
+    repo.git("rm", "-rfq", ".")
+    const clean = repo.commit({ readme: "hi", kept: "k" })
+    expect((await save(hub, "ada", "ada/open", "main", repo, leaked, clean, { force: true })).status).toBe(200)
+    const at = "/projects/ada/open"
+    expect((await call(hub, "eve", "GET", `${at}/trash`)).json.code).toBe("read_only")
+    // A force push alone keeps it, for the person who may want it back.
+    expect((await call(hub, "eve", "GET", `${at}/blobs/${blob}`)).status).toBe(200)
+    for (const entry of (await call(hub, "ada", "GET", `${at}/trash`)).json.entries) expect((await call(hub, "ada", "DELETE", `${at}/trash/${entry.id}`)).status).toBe(200)
+    for (const actor of ["eve", "ada"]) {
+      expect((await call(hub, actor, "GET", `${at}/blobs/${blob}`)).status).toBe(404)
+      expect((await call(hub, actor, "GET", `${at}/commits/${leaked}`)).status).toBe(404)
+      expect((await call(hub, actor, "GET", `${at}/trees/${leaked}`)).status).toBe(404)
+      expect((await call(hub, actor, "POST", `${at}/blobs/batch`, { oids: [blob] })).status).toBe(404)
+      expect((await call(hub, actor, "POST", `${at}/pack`, { want: [leaked], have: [] })).status).toBe(404)
+      expect((await call(hub, actor, "POST", `${at}/objects/missing`, { oids: [blob, tree, leaked, kept] })).json.missing).toHaveLength(3)
+    }
+    expect((await call(hub, "eve", "GET", `${at}/blobs/${kept}`)).status).toBe(200)
+    expect(await hub.run(hub.fs.auditUsage("ada"))).toEqual(await hub.run(hub.fs.usage({ actor: "ada" }, "ada")))
+  })
+})
+
 describe("a push of objects that do not fit together", () => {
   const X = hashObject("blob", Buffer.from("never uploaded"))
   /** Push a parent whose tree has `before`, then a child whose tree has `after`. */
@@ -138,5 +190,20 @@ describe("a push of objects that do not fit together", () => {
     const file = { kind: "blob" as const, bytes: Buffer.from("file") }
     const oid = hashObject("blob", file.bytes)
     expect((await pushBoth("ada/mix2", { name: "f", mode: 0o100644, oid }, { name: "f", mode: 0o040000, oid }, [file])).json.code).toBe("invalid_object")
+  })
+  it("keeps a submodule through push, clone, update and purge without ever looking for its commit", async () => {
+    const pushed = await pushBoth("ada/mods", { name: "f", mode: 0o160000, oid: X }, { name: "f", mode: 0o160000, oid: "b".repeat(40) })
+    expect(pushed.json).toMatchObject({ applied: true })
+    const clone = new Repo(tempDir())
+    expect((await clone.net("clone", "-q", `${hub.url.replace("http://", `http://x:${token("ada")}@`)}/v1/git/ada/mods.git`, ".")).status).toBe(0)
+    expect(clone.git("ls-tree", "HEAD")).toContain(`160000 commit ${"b".repeat(40)}`)
+    clone.git("checkout", "-q", "-b", "topic")
+    clone.git("commit", "-q", "--allow-empty", "-m", "t")
+    expect((await clone.net("push", "-q", "origin", "topic")).status).toBe(0)
+    const head = clone.git("rev-parse", "HEAD")
+    const { id } = (await call(hub, "ada", "DELETE", `/projects/ada/mods/branches/topic?expectedHead=${head}`)).json
+    expect((await call(hub, "ada", "DELETE", `/projects/ada/mods/trash/${id}`)).status).toBe(200)
+    expect((await call(hub, "ada", "GET", `/projects/ada/mods/commits/${head}`)).status).toBe(404)
+    expect((await call(hub, "ada", "GET", `/projects/ada/mods/trees/${pushed.json.branch.head}`)).status).toBe(200)
   })
 })

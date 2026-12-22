@@ -36,12 +36,20 @@ class Time {
 async function world(limits: Partial<FsLimits> = {}) {
   const stores = new Stores()
   const time = new Time()
+  /** Runs once, just before collection next lists rows of this kind. */
+  const before: { ns?: string; run?: Effect.Effect<unknown, unknown> | undefined } = {}
+  stores.scanning = (ns) => {
+    if (ns !== before.ns || before.run === undefined) return Effect.void
+    const { run } = before
+    before.run = undefined
+    return Effect.asVoid(Effect.orDie(run))
+  }
   const fs = await openFs(stores, limits)
   const git = new Client()
   await time.run(fs.createProject(ada, { project: "ada/p", requestId: "p" }))
   const save = (project: string, branch: string, expectedHead: string | null, head: string, extra: { force?: boolean } = {}) =>
     Effect.andThen(fs.uploadPack(ada, project, git.pack(head, expectedHead === null ? [] : [expectedHead])), fs.push(ada, project, branch, { expectedHead, head, ...extra }))
-  return { stores, time, fs, git, save }
+  return { stores, time, fs, git, save, before }
 }
 type World = Awaited<ReturnType<typeof world>>
 
@@ -104,6 +112,14 @@ describe("crash at every write", () => {
       await w.time.run(w.save("ada/p", "main", null, first))
       await w.time.run(w.fs.createBranch(ada, "ada/p", "b", { requestId: "b" }))
       const { id } = await w.time.run(w.fs.deleteBranch(ada, "ada/p", "b", first))
+      return () => w.fs.purgeTrash(ada, "ada/p", id)
+    },
+    "purge of unsaved history": async (w) => {
+      const first = w.git.commit(base, [])
+      await w.time.run(w.save("ada/p", "main", null, first))
+      const mine = w.git.commit({ ...base, "d/e/f": "deep" }, [w.git.commit({ ...base, "d/x": "gone" }, [first])])
+      await w.time.run(w.save("ada/p", "b", null, mine))
+      const { id } = await w.time.run(w.fs.deleteBranch(ada, "ada/p", "b", mine))
       return () => w.fs.purgeTrash(ada, "ada/p", id)
     },
     setMember: async (w) => () => w.fs.setMember(ada, "ada/p", "bob", "viewer"),
@@ -203,6 +219,112 @@ describe("collection", () => {
     expect(await w.time.run(tag(w.fs.push(ada, "ada/p", "main", { expectedHead: null, head })))).toBe("objects_missing")
     await w.time.run(w.save("ada/p", "main", null, head))
     expect(checkStores(w.stores)).toEqual([])
+  })
+  it.each(["fs_branch", "fs_trash", "fs_commit", "fs_object"])("leaves no saved commit without its objects when a push, delete and purge run before it lists %s", async (ns) => {
+    const w = await world()
+    await w.time.run(w.save("ada/p", "main", null, w.git.commit({ a: "1" }, [])))
+    const late = w.git.commit({ late: "work" }, [w.git.commit({ late: "wor" }, [])])
+    await w.time.run(w.fs.uploadPack(ada, "ada/p", w.git.pack(late)))
+    w.time.now += 2 * DAY
+    w.before.ns = ns
+    w.before.run = Effect.gen(function* () {
+      yield* w.fs.push(ada, "ada/p", "tmp", { expectedHead: null, head: late })
+      const entry = yield* w.fs.deleteBranch(ada, "ada/p", "tmp", late)
+      yield* w.fs.purgeTrash(ada, "ada/p", entry.id)
+    })
+    await w.time.run(w.fs.collect("ada/p"))
+    expect(w.before.run).toBeUndefined()
+    expect(checkStores(w.stores)).toEqual([])
+    expect(await w.time.run(tag(w.fs.createBranch(ada, "ada/p", "again", { requestId: "r", from: { commit: late } })))).toBe("objects_missing")
+    expect(await w.time.run(tag(w.fs.push(ada, "ada/p", "tmp", { expectedHead: null, head: late })))).toBe("objects_missing")
+  })
+  it("cannot strand saved work while branches are pushed, deleted and purged around it", async () => {
+    for (let seed = 1; seed <= 150; seed++) {
+      const random = rng(seed)
+      const w = await world()
+      const first = w.git.commit({ a: "1", "d/x": "2" }, [])
+      const second = w.git.commit({ a: "2", "d/x": "2" }, [first])
+      await w.time.run(w.fs.uploadPack(ada, "ada/p", w.git.pack(second)))
+      w.time.now += 2 * DAY
+      w.stores.pause = () => (random.int(3) === 0 ? Effect.yieldNow : Effect.void)
+      const come = (name: string, head: string) =>
+        Effect.gen(function* () {
+          yield* w.fs.push(ada, "ada/p", name, { expectedHead: null, head })
+          const entry = yield* w.fs.deleteBranch(ada, "ada/p", name, head)
+          yield* w.fs.purgeTrash(ada, "ada/p", entry.id)
+        }).pipe(Effect.ignore)
+      await w.time.run(Effect.all([come("x", second), come("y", first), w.fs.collect("ada/p"), w.fs.collect("ada/p")], { concurrency: "unbounded" }))
+      expect([seed, checkStores(w.stores)]).toEqual([seed, []])
+    }
+  })
+  it("removes a history of more commits than one transaction takes, and no commit row outlives its objects", async () => {
+    const w = await world()
+    const main = w.git.commit({ a: "1" }, [])
+    await w.time.run(w.save("ada/p", "main", null, main))
+    const chain: Array<string> = []
+    for (let i = 0; i < 5_100; i++) chain.push(w.git.commit({ gone: "x" }, chain.slice(-1)))
+    const [middle, last] = [chain[4_999]!, chain[5_099]!]
+    await w.time.run(w.save("ada/p", "b", null, middle))
+    // `Client.pack` would walk the whole history again.
+    await w.time.run(w.fs.uploadPack(ada, "ada/p", writePack(chain.slice(5_000).map((oid) => w.git.objects.get(oid)!))))
+    await w.time.run(w.fs.push(ada, "ada/p", "b", { expectedHead: middle, head: last }))
+    const { id } = await w.time.run(w.fs.deleteBranch(ada, "ada/p", "b", last))
+    expect(w.stores.rows("fs_commit")).toHaveLength(5_101)
+    // Seen where it matters: just before each transaction that removes objects.
+    let swept = 0
+    w.stores.committing = (tx) => {
+      if (!(tx.deletes ?? []).some((d) => d.namespace === "fs_object")) return
+      swept++
+      expect(w.stores.rows("fs_commit").map(([key]) => key)).toEqual([`ada/p:${main}`])
+    }
+    await w.time.run(w.fs.purgeTrash(ada, "ada/p", id))
+    expect(swept).toBeGreaterThan(1)
+    expect(checkStores(w.stores)).toEqual([])
+  }, 60_000)
+  it("removes objects a purge gave up even when they are new, and nothing another project or branch holds", async () => {
+    const w = await world()
+    await w.time.run(w.fs.createProject(ada, { project: "ada/q", requestId: "q" }))
+    const first = w.git.commit({ shared: "s", a: "1" }, [])
+    await w.time.run(w.save("ada/p", "main", null, first))
+    const mine = w.git.commit({ shared: "s", a: "1", "d/secret": "x" }, [first])
+    await w.time.run(w.save("ada/p", "b", null, mine))
+    await w.time.run(w.save("ada/q", "main", null, w.git.commit({ secret: "x" }, [])))
+    const secret = w.git.put({ kind: "blob", bytes: Buffer.from("x") })
+    const { id } = await w.time.run(w.fs.deleteBranch(ada, "ada/p", "b", mine))
+    await w.time.run(w.fs.purgeTrash(ada, "ada/p", id))
+    expect(checkStores(w.stores)).toEqual([])
+    expect(await w.time.run(tag(w.fs.readBlob(ada, "ada/p", secret)))).toBe("object_not_found")
+    expect(Buffer.from((await w.time.run(w.fs.readBlob(ada, "ada/q", secret))).bytes).toString()).toBe("x")
+    expect((await w.time.run(w.fs.getBranch(ada, "ada/p", "main"))).head).toBe(first)
+    expect((await w.time.run(w.fs.readTree(ada, "ada/p", first, { depth: "all" }))).byteLength).toBeGreaterThan(16)
+  })
+  it("finishes a purge that crashed, when nobody asks again", async () => {
+    const start = async () => {
+      const w = await world()
+      const first = w.git.commit({ a: "1" }, [])
+      await w.time.run(w.save("ada/p", "main", null, first))
+      const mine = w.git.commit({ secret: "x", "d/e": "f" }, [first])
+      await w.time.run(w.save("ada/p", "b", null, mine))
+      const { id } = await w.time.run(w.fs.deleteBranch(ada, "ada/p", "b", mine))
+      return { w, id, mine }
+    }
+    const whole = await start()
+    whole.w.stores.writes = 0
+    await whole.w.time.run(whole.w.fs.purgeTrash(ada, "ada/p", whole.id))
+    for (let n = 2; n <= whole.w.stores.writes; n++) {
+      const { w, id, mine } = await start()
+      w.stores.writes = 0
+      w.stores.fuse = { n, when: "before" }
+      expect(await w.time.run(tag(w.fs.purgeTrash(ada, "ada/p", id)))).toBe("HubStorageError")
+      w.stores.fuse = undefined
+      // Given up from the first write on, whether or not the rest has run.
+      expect((await w.time.run(w.fs.listTrash(ada, "ada/p", {}))).entries).toEqual([])
+      expect(await w.time.run(tag(w.fs.restoreBranch(ada, "ada/p", id)))).toBe("trash_not_found")
+      await w.time.run(w.fs.collect("ada/p"))
+      expect(await w.time.run(tag(w.fs.getCommit(ada, "ada/p", mine)))).toBe("object_not_found")
+      expect(w.stores.rows("fs_trash")).toEqual([])
+      expect(checkStores(w.stores)).toEqual([])
+    }
   })
   it("cannot strand a push that verified before the sweep", async () => {
     for (let seed = 1; seed <= 150; seed++) {

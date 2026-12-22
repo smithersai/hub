@@ -994,7 +994,7 @@ function deleteBranch(caller: FsCaller, project: string, name: string, expectedH
     const row = loadBranch(project, name)
     if (row === undefined) {
       const earlier = MetadataStore.scan(NS_TRASH, { prefix: trashPrefix(project, name), limit: 1_000 })
-      const entry = sync((list, head) => list.map((item) => JSON.parse(item.valueJson) as TrashRow).reverse().find((t) => t.reason === "deleted" && t.branch.head === head), earlier, expectedHead)
+      const entry = sync((list, head) => list.map((item) => JSON.parse(item.valueJson) as TrashRow).reverse().find((t) => t.reason === "deleted" && t.purging === undefined && t.branch.head === head), earlier, expectedHead)
       if (entry === undefined) throw noBranch(name)
       return { result: presentTrash(entry) }
     }
@@ -1016,7 +1016,7 @@ function loadTrash(project: string, id: string, now: number): TrashRow | undefin
   if (!/^[0-9a-z]+-[0-9a-z]+$/.test(id)) throw invalidRequest("id", "That is not a trash entry ID.")
   const raw = MetadataStore.get(NS_TRASH, `${project}:${id}`)
   const row = raw === undefined ? undefined : sync((r) => JSON.parse(r) as TrashRow, raw)
-  return row !== undefined && row.recoverableUntil > now ? row : undefined
+  return row !== undefined && row.purging === undefined && row.recoverableUntil > now ? row : undefined
 }
 
 function restoredBranch(project: string, id: string): BranchRow | undefined!FsFailure!MetadataStore {
@@ -1043,9 +1043,9 @@ function restoreBranch(caller: FsCaller, project: string, id: string, as: string
       throw notFound("trash_not_found", "That entry is gone. It was purged, or its recovery period ended.")
     }
     const name = as ?? entry.branch.name
-    const existing = loadBranch(project, name)
     requireBranchName(name)
     requireWrite(caller, opened, name)
+    const existing = loadBranch(project, name)
     if (existing !== undefined) throw new FsError({ code: "branch_exists", message: `Branch ${name} already exists. Restore under another name.` })
     const row: BranchRow = { ...entry.branch, name, updatedAt: now, revision: state.revision + 1, restoredFrom: id }
     return {
@@ -1057,29 +1057,102 @@ function restoreBranch(caller: FsCaller, project: string, id: string, as: string
   })
 }
 
-function purgeTrash(caller: FsCaller, project: string, id: string): void!FsFailure!MetadataStore {
+/**
+ * Give up a trash entry and stop serving what only it kept, before answering.
+ *
+ * The entry is first marked, which hides it and stops it from keeping anything, and removed
+ * last. A crash between leaves the mark, and a repeat or the next collection finishes.
+ */
+function purgeTrash(caller: FsCaller, project: string, id: string): void!FsFailure!FsStores {
   const opened = openGit(caller, project)
   requireWrite(caller, opened)
-  change(project, (state, now) => {
-    const entry = loadTrash(project, id, now)
-    if (entry === undefined) return { result: undefined }
-    requireWrite(caller, opened, entry.branch.name)
+  if (!/^[0-9a-z]+-[0-9a-z]+$/.test(id)) throw invalidRequest("id", "That is not a trash entry ID.")
+  const entry = change(project, (state) => {
+    const raw = MetadataStore.get(NS_TRASH, `${project}:${id}`)
+    if (raw === undefined) return { result: undefined }
+    const row = sync((r) => JSON.parse(r) as TrashRow, raw)
+    if (opened.role !== "maintainer" && row.branch.owner !== caller.actor) {
+      throw new FsError({ code: "read_only", message: `Only a maintainer or ${row.branch.owner} can give up ${row.branch.name}.` })
+    }
+    if (row.purging === true) return { result: row }
+    const marked: TrashRow = { ...row, purging: true }
     return {
       state: { ...state, revision: state.revision + 1, deletionsSince: state.revision + 1 },
-      deletes: [{ namespace: NS_TRASH, key: `${project}:${id}` }],
-      result: undefined
+      writes: [trashWrite(project, marked)],
+      result: marked
     }
   })
+  if (entry === undefined) return
+  finishPurge(opened.place, entry)
+}
+
+function finishPurge(place: Place, entry: TrashRow): void!FsFailure!FsStores {
+  const marks = makeMarks(place)
+  marks.refresh()
+  const doomed = reachedOnlyBy(place, entry.branch.head, marks.marked)
+  // Children go before what led to them, so a crash leaves nothing a repeat could not find again.
+  const order = sync((list) => list.reverse(), doomed)
+  sweepAll(place, order, marks, Infinity)
+  removePacks(place.account, Clock.currentTimeMillis())
+  change(place.project, (state) => ({ state, deletes: [{ namespace: NS_TRASH, key: `${place.project}:${entry.id}` }], result: undefined }))
+}
+
+/**
+ * What a head reaches and nothing saved does, each after what led to it. Reads objects, not
+ * commit rows, and skips what is gone, so it can resume.
+ */
+function reachedOnlyBy(place: Place, head: string, marked: ReadonlySet<string>): Array<string>!FsFailure!FsStores {
+  const found = sync(() => new Set<string>())
+  const trees: Array<string> = []
+  let commits: ReadonlyArray<string> = [head]
+  while (commits.length > 0) {
+    const next: Array<string> = []
+    const part = sync((list, set, kept) => list.filter((oid) => !kept.has(oid) && !set.has(oid) && set.add(oid)), commits, found, marked)
+    for (let at = 0; at < part.length; at += 250) {
+      const rows = loadRows(place, part.slice(at, at + 250))
+      for (const [oid, row] of rows) {
+        const bytes = readObjects(place, [{ oid, row }]).get(oid)!
+        sync((b, parse, more, folders) => {
+          const commit = parse(b)
+          folders.push(commit.tree)
+          more.push(...commit.parents)
+        }, bytes, parseCommit, next, trees)
+      }
+    }
+    commits = next
+  }
+  let folders: ReadonlyArray<string> = trees
+  while (folders.length > 0) {
+    const next: Array<string> = []
+    const part = sync((list, set, kept) => list.filter((oid) => !kept.has(oid) && !set.has(oid) && set.add(oid)), folders, found, marked)
+    for (let at = 0; at < part.length; at += 1_000) {
+      const rows = loadRows(place, part.slice(at, at + 1_000))
+      eachTreePair(place, sync((r) => [...r.keys()].map((tree) => ({ tree, old: undefined })), rows), (_, parsed) => {
+        sync((trees, set, kept, more, dir, submodule) => {
+          for (const items of trees.values()) {
+            for (const item of items) {
+              if (submodule(item.mode) || kept.has(item.oid)) continue
+              if (dir(item.mode)) more.push(item.oid)
+              else set.add(item.oid)
+            }
+          }
+        }, parsed, found, marked, next, isTreeMode, isSubmoduleMode)
+      })
+    }
+    folders = next
+  }
+  return sync((set) => [...set], found)
 }
 
 function listTrash(caller: FsCaller, project: string, page: FsPage, limits: FsLimits): { entries: ReadonlyArray<FsTrashEntry>; next: string | null }!FsFailure!MetadataStore {
-  openGit(caller, project)
+  // Names and heads that someone chose to remove are not for everyone who can read.
+  requireWrite(caller, openGit(caller, project))
   const most = clampLimit(page.limit, limits.pageRows)
   const prefix = `${project}:`
   const rows = MetadataStore.scan(NS_TRASH, { prefix, after: page.after === undefined ? undefined : `${prefix}${page.after}`, limit: most + 1 })
   const now = Clock.currentTimeMillis()
   const parsed = sync((list, n) => list.slice(0, n).map((row) => JSON.parse(row.valueJson) as TrashRow), rows, most)
-  return { entries: parsed.filter((row) => row.recoverableUntil > now).map(presentTrash), next: rows.length > most ? parsed[most - 1]!.id : null }
+  return { entries: parsed.filter((row) => row.recoverableUntil > now && row.purging === undefined).map(presentTrash), next: rows.length > most ? parsed[most - 1]!.id : null }
 }
 
 function readTree(caller: FsCaller, project: string, oid: string, input: FsPage & { depth: "1" | "all" }, limits: FsLimits): Uint8Array!FsFailure!FsStores {
@@ -1281,21 +1354,62 @@ function auditUsage(account: string): FsUsage!FsFailure!MetadataStore {
   return { account, ...total }
 }
 
-function collect(project: string, limits: FsLimits): FsCollection!FsFailure!FsStores {
+interface Marks {
+  marked: ReadonlySet<string>
+  /** Mark whatever is saved now. Marks only grow, so repeating it after a push is cheap and safe. */
+  refresh(): void!FsFailure!FsStores
+}
+
+function makeMarks(place: Place): Marks {
+  const { project } = place
+  const marked = new Set<string>()
+  const commits = new Map<string, CommitRow>()
+  return {
+    marked,
+    refresh() {
+      const heads: Array<string> = []
+      scanAll(NS_BRANCH, `${project}:`, (rows) => {
+        sync((list, out) => {
+          for (const item of list) {
+            const row = JSON.parse(item.valueJson) as BranchRow
+            out.push(row.head)
+            if (row.baseCommit !== null) out.push(row.baseCommit)
+          }
+        }, rows, heads)
+      })
+      scanAll(NS_TRASH, `${project}:`, (rows) => {
+        sync((list, out) => {
+          for (const item of list) {
+            const { branch, purging } = JSON.parse(item.valueJson) as TrashRow
+            if (purging === true) continue
+            out.push(branch.head)
+            if (branch.baseCommit !== null) out.push(branch.baseCommit)
+          }
+        }, rows, heads)
+      })
+      markFrom(place, heads, marked, commits)
+    }
+  }
+}
+
+function collect(project: string): FsCollection!FsFailure!FsStores {
   const raw = MetadataStore.get(NS_REPO, project)
   if (raw === undefined || sync((r) => (JSON.parse(r) as RepoRecord).format, raw) !== "git") throw notFound("project_not_found", `There is no Git project ${project}.`)
   const place = placeOf(project)
   const now = Clock.currentTimeMillis()
 
   const expired: Array<TrashRow> = []
+  const purging: Array<TrashRow> = []
   scanAll(NS_TRASH, `${project}:`, (rows) => {
-    sync((list, out, at) => {
+    sync((list, out, half, at) => {
       for (const item of list) {
         const row = JSON.parse(item.valueJson) as TrashRow
-        if (row.recoverableUntil <= at) out.push(row)
+        if (row.purging === true) half.push(row)
+        else if (row.recoverableUntil <= at) out.push(row)
       }
-    }, rows, expired, now)
+    }, rows, expired, purging, now)
   })
+  for (const entry of purging) finishPurge(place, entry)
   if (expired.length > 0) {
     change(project, (state) => ({
       state: { ...state, deletionsSince: Math.max(state.deletionsSince, ...expired.map((row) => row.revision)) },
@@ -1304,50 +1418,8 @@ function collect(project: string, limits: FsLimits): FsCollection!FsFailure!FsSt
     }))
   }
 
-  const marked = sync(() => new Set<string>())
-  const commits = sync(() => new Map<string, CommitRow>())
-  /** Mark whatever is saved now. Marks only grow, so repeating it after a push is cheap and safe. */
-  function mark(): void!FsFailure!FsStores {
-    const heads: Array<string> = []
-    scanAll(NS_BRANCH, `${project}:`, (rows) => {
-      sync((list, out) => {
-        for (const item of list) {
-          const row = JSON.parse(item.valueJson) as BranchRow
-          out.push(row.head)
-          if (row.baseCommit !== null) out.push(row.baseCommit)
-        }
-      }, rows, heads)
-    })
-    scanAll(NS_TRASH, `${project}:`, (rows) => {
-      sync((list, out) => {
-        for (const item of list) {
-          const row = (JSON.parse(item.valueJson) as TrashRow).branch
-          out.push(row.head)
-          if (row.baseCommit !== null) out.push(row.baseCommit)
-        }
-      }, rows, heads)
-    })
-    markFrom(place, heads, marked, commits)
-  }
-
-  // Commit rows go first: a row whose objects are gone would be a false proof.
-  const staleCommits: Array<string> = []
-  mark()
-  scanAll(NS_COMMIT, `${project}:`, (rows) => {
-    sync((list, set, out, skip) => { for (const row of list) if (!set.has(row.key.slice(skip))) out.push(row.key.slice(skip)) }, rows, marked, staleCommits, project.length + 1)
-  })
-  for (let at = 0; at < staleCommits.length; at += 1_000) {
-    const part = staleCommits.slice(at, at + 1_000)
-    change(project, (state) => {
-      mark()
-      return {
-        state: { ...state, epoch: state.epoch + 1 },
-        deletes: part.filter((oid) => !marked.has(oid)).map((oid) => ({ namespace: NS_COMMIT, key: commitKey(project, oid) })),
-        result: undefined
-      }
-    })
-  }
-
+  const marks = makeMarks(place)
+  marks.refresh()
   const stale: Array<string> = []
   scanAll(NS_OBJECT, `${place.account}/`, (rows) => {
     sync((list, set, out, name, skip, before) => {
@@ -1357,64 +1429,113 @@ function collect(project: string, limits: FsLimits): FsCollection!FsFailure!FsSt
         const row = JSON.parse(item.valueJson) as ObjectRow
         if (row.in.includes(name) && row.at <= before) out.push(oid)
       }
-    }, rows, marked, stale, place.name, place.account.length + 1, now - UNSAVED_GRACE_MS)
+    }, rows, marks.marked, stale, place.name, place.account.length + 1, now - UNSAVED_GRACE_MS)
   })
-  const total = { objects: 0, bytes: 0, packs: 0, trash: expired.length }
-  for (let at = 0; at < stale.length; at += 1_000) {
-    const swept = sweep(place, stale.slice(at, at + 1_000), marked, mark, now)
-    sync((sum, n, b) => { sum.objects += n; sum.bytes += b }, total, swept.objects, swept.bytes)
-  }
-  const packs = removePacks(place.account, now)
-  return { ...total, packs }
+  const swept = sweepAll(place, stale, marks, now - UNSAVED_GRACE_MS)
+  return { ...swept, packs: removePacks(place.account, now), trash: expired.length }
 }
 
-function sweep(place: Place, oids: ReadonlyArray<string>, marked: ReadonlySet<string>, mark: () => void!FsFailure!FsStores, now: number): { objects: number; bytes: number }!FsFailure!FsStores {
-  for (let attempt = 0; attempt < STATE_ATTEMPTS; attempt++) {
-    const { raw, state } = loadState(place.project)
-    mark()
-    const keys = oids.filter((oid) => !marked.has(oid)).map((oid) => objectKey(place.account, oid))
-    const raws = MetadataStore.getMany(NS_OBJECT, keys)
-    const usageRaw = MetadataStore.get(NS_USAGE, place.account)
-    const packIds = sync((list) => [...new Set(list.flatMap((r) => (r === undefined ? [] : [(JSON.parse(r) as ObjectRow).pack])))], raws)
-    const packRaws = MetadataStore.getMany(NS_PACK, packIds.map((id) => objectKey(place.account, id)))
-    if (packRaws.includes(undefined)) {
-      // Another collection took these objects after they were read. Look again.
+/** Commit rows removed in one transaction. */
+const COMMIT_ROWS = 5_000
+
+/**
+ * Remove objects nothing saved reaches, if they were stored by `before`.
+ *
+ * A commit row promises that its objects are here, so in every transaction that removes
+ * objects, each commit row that nothing saved reaches goes too, or has gone already: any row
+ * that a push added meanwhile changed the project's state, and the rows are read again.
+ */
+function sweepAll(place: Place, oids: ReadonlyArray<string>, marks: Marks, before: number): { objects: number; bytes: number }!FsFailure!FsStores {
+  const { project } = place
+  const total = { objects: 0, bytes: 0 }
+  /** The state row under which no stale commit row was left. */
+  let clean: string | undefined
+  let attempts = 0
+  let at = 0
+  do {
+    const { raw, state } = loadState(project)
+    if (++attempts > STATE_ATTEMPTS) throw new FsError({ code: "busy", message: "This project is changing too fast to clean up. Try again." })
+    marks.refresh()
+    const nextState = jsonOf({ ...state, epoch: state.epoch + 1 })
+    if (raw !== clean) {
+      const rows: Array<{ key: string; generation: number }> = []
+      scanAll(NS_COMMIT, `${project}:`, (page) => {
+        sync((list, set, out, skip) => {
+          for (const row of list) if (!set.has(row.key.slice(skip))) out.push({ key: row.key, generation: (JSON.parse(row.valueJson) as CommitRow).generation })
+        }, page, marks.marked, rows, project.length + 1)
+      })
+      if (rows.length > 0) {
+        // Children first: a row whose parent has none would be the same false promise.
+        const part = sync((list, n) => list.sort((a, b) => b.generation - a.generation).slice(0, n).map((row) => row.key), rows, COMMIT_ROWS)
+        const removed = MetadataStore.atomic({
+          checks: [{ namespace: NS_STATE, key: project, expectedJson: raw }],
+          writes: [{ namespace: NS_STATE, key: project, valueJson: nextState }],
+          deletes: part.map((key) => ({ namespace: NS_COMMIT, key }))
+        })
+        if (removed) {
+          attempts = 0
+          if (part.length === rows.length) clean = nextState
+        } else {
+          yieldNow()
+        }
+        continue
+      }
+      clean = raw
+    }
+    const part = oids.slice(at, at + 1_000)
+    if (part.length === 0) break
+    const swept = sweep(place, part, marks.marked, before, raw, nextState)
+    if (swept === undefined) {
       yieldNow()
       continue
     }
-    const plan = sync((ks, rs, uRaw, ids, ps, name, account, before, none, add, ns, keyOf, stateRaw, nextState, project) => {
-      const checks: Array<{ namespace: string; key: string; expectedJson: string | undefined }> = [{ namespace: ns.state, key: project, expectedJson: stateRaw }]
-      const writes: Array<{ namespace: string; key: string; valueJson: string }> = [{ namespace: ns.state, key: project, valueJson: nextState }]
-      const deletes: Array<{ namespace: string; key: string }> = []
-      let usageRow: UsageRow = uRaw === undefined ? none : JSON.parse(uRaw)
-      const packs = new Map(ids.map((id, i) => [id, JSON.parse(ps[i]!) as PackRow]))
-      let bytes = 0
-      rs.forEach((r, i) => {
-        if (r === undefined) return
-        const row = JSON.parse(r) as ObjectRow
-        if (!row.in.includes(name) || row.at > before) return
-        checks.push({ namespace: ns.object, key: ks[i]!, expectedJson: r })
-        const rest = row.in.filter((n) => n !== name)
-        if (rest.length > 0) return void writes.push({ namespace: ns.object, key: ks[i]!, valueJson: JSON.stringify({ ...row, in: rest }) })
-        deletes.push({ namespace: ns.object, key: ks[i]! })
-        usageRow = add(usageRow, row, -1)
-        packs.set(row.pack, { ...packs.get(row.pack)!, live: packs.get(row.pack)!.live - 1 })
-        bytes += row.size
+    clean = nextState
+    attempts = 0
+    at += part.length
+    sync((sum, n, b) => { sum.objects += n; sum.bytes += b }, total, swept.objects, swept.bytes)
+  } while (true)
+  return total
+}
+
+/** One transaction of `sweepAll`. Nothing when something changed under it. */
+function sweep(place: Place, oids: ReadonlyArray<string>, marked: ReadonlySet<string>, before: number, state: string, nextState: string): { objects: number; bytes: number } | undefined!FsFailure!FsStores {
+  const keys = oids.filter((oid) => !marked.has(oid)).map((oid) => objectKey(place.account, oid))
+  const raws = MetadataStore.getMany(NS_OBJECT, keys)
+  const usageRaw = MetadataStore.get(NS_USAGE, place.account)
+  const packIds = sync((list) => [...new Set(list.flatMap((r) => (r === undefined ? [] : [(JSON.parse(r) as ObjectRow).pack])))], raws)
+  const packRaws = MetadataStore.getMany(NS_PACK, packIds.map((id) => objectKey(place.account, id)))
+  // Another collection took these objects after they were read. Look again.
+  if (packRaws.includes(undefined)) return undefined
+  const plan = sync((ks, rs, uRaw, ids, ps, name, account, last, none, add, ns, keyOf, stateRaw, stateNext, project) => {
+    const checks: Array<{ namespace: string; key: string; expectedJson: string | undefined }> = [{ namespace: ns.state, key: project, expectedJson: stateRaw }]
+    const writes: Array<{ namespace: string; key: string; valueJson: string }> = [{ namespace: ns.state, key: project, valueJson: stateNext }]
+    const deletes: Array<{ namespace: string; key: string }> = []
+    let usageRow: UsageRow = uRaw === undefined ? none : JSON.parse(uRaw)
+    const packs = new Map(ids.map((id, i) => [id, JSON.parse(ps[i]!) as PackRow]))
+    let bytes = 0
+    rs.forEach((r, i) => {
+      if (r === undefined) return
+      const row = JSON.parse(r) as ObjectRow
+      if (!row.in.includes(name) || row.at > last) return
+      checks.push({ namespace: ns.object, key: ks[i]!, expectedJson: r })
+      const rest = row.in.filter((n) => n !== name)
+      if (rest.length > 0) return void writes.push({ namespace: ns.object, key: ks[i]!, valueJson: JSON.stringify({ ...row, in: rest }) })
+      deletes.push({ namespace: ns.object, key: ks[i]! })
+      usageRow = add(usageRow, row, -1)
+      packs.set(row.pack, { ...packs.get(row.pack)!, live: packs.get(row.pack)!.live - 1 })
+      bytes += row.size
+    })
+    if (deletes.length > 0) {
+      checks.push({ namespace: ns.usage, key: account, expectedJson: uRaw })
+      writes.push({ namespace: ns.usage, key: account, valueJson: JSON.stringify(usageRow) })
+      ids.forEach((id, i) => {
+        checks.push({ namespace: ns.pack, key: keyOf(account, id), expectedJson: ps[i] })
+        writes.push({ namespace: ns.pack, key: keyOf(account, id), valueJson: JSON.stringify(packs.get(id)) })
       })
-      if (deletes.length > 0) {
-        checks.push({ namespace: ns.usage, key: account, expectedJson: uRaw })
-        writes.push({ namespace: ns.usage, key: account, valueJson: JSON.stringify(usageRow) })
-        ids.forEach((id, i) => {
-          checks.push({ namespace: ns.pack, key: keyOf(account, id), expectedJson: ps[i] })
-          writes.push({ namespace: ns.pack, key: keyOf(account, id), valueJson: JSON.stringify(packs.get(id)) })
-        })
-      }
-      return { transaction: { checks, writes, deletes }, objects: deletes.length, bytes }
-    }, keys, raws, usageRaw, packIds, packRaws, place.name, place.account, now - UNSAVED_GRACE_MS, NO_USAGE, addUsage, { object: NS_OBJECT, usage: NS_USAGE, pack: NS_PACK, state: NS_STATE }, objectKey, raw, jsonOf({ ...state, epoch: state.epoch + 1 }), place.project)
-    if (MetadataStore.atomic(plan.transaction)) return { objects: plan.objects, bytes: plan.bytes }
-    yieldNow()
-  }
-  throw new FsError({ code: "busy", message: "This project is changing too fast to clean up. Try again." })
+    }
+    return { transaction: { checks, writes, deletes }, objects: deletes.length, bytes }
+  }, keys, raws, usageRaw, packIds, packRaws, place.name, place.account, before, NO_USAGE, addUsage, { object: NS_OBJECT, usage: NS_USAGE, pack: NS_PACK, state: NS_STATE }, objectKey, state, nextState, place.project)
+  return MetadataStore.atomic(plan.transaction) ? { objects: plan.objects, bytes: plan.bytes } : undefined
 }
 
 /**
@@ -1508,7 +1629,7 @@ export function HubFsLive(overrides: Partial<FsLimits> = {}, spread?: Partial<Fs
       }),
       usage: (caller, account) => run("usage", usage(caller, account)),
       auditUsage: (account) => run("auditUsage", auditUsage(account)),
-      collect: (project) => run("collect", collect(project, limits))
+      collect: (project) => run("collect", collect(project))
     }
   }
 }
