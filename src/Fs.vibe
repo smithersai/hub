@@ -12,6 +12,7 @@
  */
 import { createHash } from "node:crypto"
 import { FsError, HubStorageError } from "./Errors.vibe"
+import { type FsDirectory, makeFsDirectory } from "./FsDirectory.vibe"
 import { type MetadataRow, MetadataStore, type MetadataTransaction, type RepoRecord, type RepoRole } from "./MetadataStore.vibe"
 import { PackStore } from "./PackStore.vibe"
 import { canWriteRef } from "./internal/refPolicy.ts"
@@ -32,13 +33,11 @@ import {
   type FsLimits,
   isCarried,
   type ListedEntry,
-  memberKey,
   NO_USAGE,
   NS_ACCOUNT,
   NS_ACL,
   NS_BRANCH,
   NS_COMMIT,
-  NS_MEMBER,
   NS_OBJECT,
   NS_PACK,
   NS_REPO,
@@ -73,6 +72,7 @@ import {
   type Place,
   placeOf,
   readObjects,
+  scanAll,
   storeObjects,
   storePack,
   type TreePair,
@@ -170,6 +170,13 @@ export interface FsUpdate {
   branch: FsBranch
 }
 
+export interface FsMember {
+  actor: string
+  role: RepoRole
+  /** Owns the account, so always a maintainer. */
+  owner: boolean
+}
+
 export interface FsUsage {
   account: string
   /** Everything stored, once. The number to charge for. */
@@ -195,8 +202,25 @@ export interface FsCollection {
   trash: number
 }
 
+/** Which accounts these stores hold, and how to ask about the rest. */
+export interface FsTopology {
+  holds(account: string): boolean
+  directory: FsDirectory
+  describe(account: string, actor: string, projects: ReadonlyArray<string>): ReadonlyArray<FsProject>!FsFailure!
+}
+
 export service HubFs {
   limits: FsLimits
+  directory: FsDirectory
+  /** Trusted, not on HTTP: give an account that is not its owner's own name to someone. */
+  createAccount(account: string, owner: string): void!FsFailure
+  /** Trusted, not on HTTP: hand an account and all its projects over. Safe to repeat. */
+  transferAccount(account: string, from: string, to: string): void!FsFailure
+  /** Trusted, not on HTTP: catalog rows an actor may see, for the directory. */
+  describe(actor: string, projects: ReadonlyArray<string>): ReadonlyArray<FsProject>!FsFailure
+  listMembers(caller: FsCaller, project: string): ReadonlyArray<FsMember>!FsFailure
+  setMember(caller: FsCaller, project: string, actor: string, role: RepoRole): FsMember!FsFailure
+  removeMember(caller: FsCaller, project: string, actor: string): void!FsFailure
   listProjects(caller: FsCaller, page: FsPage): { projects: ReadonlyArray<FsProject>; next: string | null; version: string }!FsFailure
   createProject(caller: FsCaller, input: { project: string; visibility?: "public" | "private" | undefined; defaultBranch?: string | undefined; requestId: string }): { created: boolean; project: FsProject }!FsFailure
   getProject(caller: FsCaller, project: string): FsProject!FsFailure
@@ -260,10 +284,41 @@ function open(caller: FsCaller, project: string): OpenProject!FsFailure!Metadata
   const raw = MetadataStore.get(NS_REPO, project)
   if (raw === undefined) throw hidden
   const repo = sync((r) => JSON.parse(r) as RepoRecord, raw)
-  const acl = MetadataStore.get(NS_ACL, `${project}:${caller.actor}`)
-  const role = acl !== undefined ? sync((r) => (JSON.parse(r) as { role: RepoRole }).role, acl) : repo.visibility === "public" ? "viewer" : undefined
+  const place = placeOf(project)
+  const role = memberRole(place, repo, caller.actor) ?? (repo.visibility === "public" ? "viewer" : undefined)
   if (role === undefined) throw hidden
-  return { place: placeOf(project), repo, role }
+  return { place, repo, role }
+}
+
+function ownerOf(account: string): string | undefined!HubStorageError!MetadataStore {
+  const raw = MetadataStore.get(NS_ACCOUNT, account)
+  return raw === undefined ? undefined : sync((r) => (JSON.parse(r) as { owner: string }).owner, raw)
+}
+
+/** The role someone was given. Whoever owns the account is a maintainer of everything in it. */
+function memberRole(place: Place, repo: RepoRecord, actor: string): RepoRole | undefined!HubStorageError!MetadataStore {
+  if (repo.format === "git" && ownerOf(place.account) === actor) return "maintainer"
+  const acl = MetadataStore.get(NS_ACL, `${place.project}:${actor}`)
+  return acl === undefined ? undefined : sync((r) => (JSON.parse(r) as { role: RepoRole }).role, acl)
+}
+
+/** Changing who has access is for people, so a token narrowed to some projects can't do it. */
+function openToManage(caller: FsCaller, project: string): OpenProject!FsFailure!MetadataStore {
+  const opened = openGit(caller, project)
+  if (opened.role !== "maintainer" || caller.allowedRepos !== undefined) {
+    throw new FsError({ code: "read_only", message: `Only a maintainer can manage who has access to ${project}.` })
+  }
+  return opened
+}
+
+function requireActor(actor: string): void!FsError {
+  if (!/^[A-Za-z0-9._@:-]{1,128}$/.test(actor)) throw invalidRequest("actor", "That is not a valid user name.")
+}
+
+const ACCOUNT = /^[A-Za-z0-9._-]{1,128}$/
+
+function requireAccount(account: string): void!FsError {
+  if (!ACCOUNT.test(account) || account === "." || account === "..") throw invalidRequest("account", "An account name uses letters, digits, dots, dashes and underscores.")
 }
 
 function openGit(caller: FsCaller, project: string): OpenProject!FsFailure!MetadataStore {
@@ -281,7 +336,7 @@ function requireWrite(caller: FsCaller, opened: OpenProject, branch?: string): v
 
 function loadState(project: string): { raw: string; state: ProjectState }!FsFailure!MetadataStore {
   const raw = MetadataStore.get(NS_STATE, project)
-  // The state row is written before the repo row, so a visible project always has one.
+  // One transaction writes the state row and the repo row, so a visible project always has both.
   if (raw === undefined) throw new HubStorageError({ operation: "fs.state", message: `project ${project} has no state row` })
   return { raw, state: sync((r) => JSON.parse(r) as ProjectState, raw) }
 }
@@ -381,32 +436,6 @@ function trashRow(branch: BranchRow, reason: "deleted" | "replaced", revision: n
 
 function trashWrite(project: string, row: TrashRow): { namespace: string; key: string; valueJson: string } {
   return { namespace: NS_TRASH, key: `${project}:${row.id}`, valueJson: jsonOf(row) }
-}
-
-/** Follow every page of a prefix. For bounded sets and maintenance only. */
-function scanAll<E, R>(namespace: string, prefix: string, visit: (rows: ReadonlyArray<MetadataRow>) => void!E!R): void!(E | HubStorageError)!(R | MetadataStore) {
-  let after: string | undefined
-  for (;;) {
-    const rows = MetadataStore.scan(namespace, { prefix, after, limit: 1_000 })
-    if (rows.length > 0) visit(rows)
-    if (rows.length < 1_000) return
-    after = rows[rows.length - 1]!.key
-  }
-}
-
-/** Projects made before the member index existed are indexed once, on the first catalog read. */
-function indexMembers(): void!HubStorageError!MetadataStore {
-  if (MetadataStore.get(NS_MEMBER, "|indexed") !== undefined) return
-  scanAll(NS_ACL, "", (rows) => {
-    MetadataStore.atomic({
-      checks: [],
-      writes: rows.map((row) => {
-        const colon = row.key.indexOf(":")
-        return { namespace: NS_MEMBER, key: memberKey(row.key.slice(colon + 1), row.key.slice(0, colon)), valueJson: "1" }
-      })
-    })
-  })
-  MetadataStore.put(NS_MEMBER, "|indexed", "1")
 }
 
 function clampLimit(limit: number | undefined, most: number): number {
@@ -536,34 +565,61 @@ function markTrees(place: Place, start: ReadonlyArray<string>, marked: Set<strin
   }
 }
 
-function listProjects(caller: FsCaller, page: FsPage, limits: FsLimits): { projects: ReadonlyArray<FsProject>; next: string | null; version: string }!FsFailure!MetadataStore {
-  indexMembers()
-  const most = clampLimit(page.limit, limits.pageRows)
-  const prefix = memberKey(caller.actor, "")
-  const rows = MetadataStore.scan(NS_MEMBER, { prefix, after: page.after === undefined ? undefined : `${prefix}${page.after}`, limit: most + 1 })
-  const ids = rows.slice(0, most).map((row) => row.key.slice(prefix.length))
-  const visible = ids.filter((id) => caller.allowedRepos === undefined || caller.allowedRepos.includes(id))
-  const repos = MetadataStore.getMany(NS_REPO, visible)
-  const acls = MetadataStore.getMany(NS_ACL, visible.map((id) => `${id}:${caller.actor}`))
-  const states = MetadataStore.getMany(NS_STATE, visible)
-  const projects = sync((count, r, a, s, show) => {
+/** Catalog rows for the projects held here, for someone who is a member of each. */
+function describe(actor: string, ids: ReadonlyArray<string>): ReadonlyArray<FsProject>!FsFailure!MetadataStore {
+  const repos = MetadataStore.getMany(NS_REPO, ids)
+  const acls = MetadataStore.getMany(NS_ACL, ids.map((id) => `${id}:${actor}`))
+  const states = MetadataStore.getMany(NS_STATE, ids)
+  const accounts = sync((list) => [...new Set(list.map((id) => id.slice(0, id.indexOf("/"))))], ids)
+  const owners = MetadataStore.getMany(NS_ACCOUNT, accounts)
+  return sync((names, r, a, s, held, o, who, show) => {
+    const mine = new Set(held.filter((_, i) => o[i] !== undefined && (JSON.parse(o[i]!) as { owner: string }).owner === who))
     const out: Array<FsProject> = []
-    for (let i = 0; i < count; i++) {
-      if (r[i] === undefined || a[i] === undefined) continue
-      out.push(show(JSON.parse(r[i]!), (JSON.parse(a[i]!) as { role: RepoRole }).role, s[i] === undefined ? undefined : JSON.parse(s[i]!)))
-    }
+    names.forEach((id, i) => {
+      if (r[i] === undefined) return
+      const repo = JSON.parse(r[i]!) as RepoRecord
+      const role = repo.format === "git" && mine.has(repo.org) ? "maintainer" : a[i] === undefined ? undefined : (JSON.parse(a[i]!) as { role: RepoRole }).role
+      if (role !== undefined) out.push(show(repo, role, s[i] === undefined ? undefined : JSON.parse(s[i]!)))
+    })
     return out
-  }, visible.length, repos, acls, states, presentProject)
-  const next = rows.length > most ? ids[ids.length - 1]! : null
+  }, ids, repos, acls, states, accounts, owners, actor, presentProject)
+}
+
+function listProjects(caller: FsCaller, page: FsPage, limits: FsLimits, topology: FsTopology): { projects: ReadonlyArray<FsProject>; next: string | null; version: string }!FsFailure!MetadataStore {
+  const most = clampLimit(page.limit, limits.pageRows)
+  const listed = topology.directory.list(caller.actor, page.after, most + 1)
+  const ids = listed.slice(0, most)
+  const visible = ids.filter((id) => caller.allowedRepos === undefined || caller.allowedRepos.includes(id))
+  // Older snapshot projects live beside the directory, whichever account they are in.
+  const found = [...describe(caller.actor, visible)]
+  const here = sync((list) => new Set(list.map((p) => p.project)), found)
+  const away = sync((list, held) => {
+    const groups = new Map<string, Array<string>>()
+    for (const id of list) {
+      if (held.has(id)) continue
+      const account = id.slice(0, id.indexOf("/"))
+      groups.set(account, [...(groups.get(account) ?? []), id])
+    }
+    return [...groups]
+  }, visible, here)
+  for (const [account, names] of away) {
+    if (!topology.holds(account)) found.push(...topology.describe(account, caller.actor, names))
+  }
+  const projects = sync((list, order) => {
+    const at = new Map(order.map((id, i) => [id, i]))
+    return list.sort((a, b) => at.get(a.project)! - at.get(b.project)!)
+  }, found, ids)
+  const next = listed.length > most ? ids[ids.length - 1]! : null
   return { projects, next, version: sync((d, p, n) => d(JSON.stringify([p, n])), digestOf, projects, next) }
 }
 
 function createProject(
   caller: FsCaller,
-  input: { project: string; visibility?: "public" | "private" | undefined; defaultBranch?: string | undefined; requestId: string }
+  input: { project: string; visibility?: "public" | "private" | undefined; defaultBranch?: string | undefined; requestId: string },
+  topology: FsTopology
 ): { created: boolean; project: FsProject }!FsFailure!MetadataStore {
   const parts = input.project.split("/")
-  if (parts.length !== 2 || !parts.every((part) => /^[A-Za-z0-9._-]{1,128}$/.test(part) && part !== "." && part !== "..")) {
+  if (parts.length !== 2 || !parts.every((part) => ACCOUNT.test(part) && part !== "." && part !== "..")) {
     throw invalidRequest("project", "A project is named account/name, using letters, digits, dots, dashes and underscores.")
   }
   if (caller.allowedRepos !== undefined && !caller.allowedRepos.includes(input.project)) {
@@ -571,17 +627,14 @@ function createProject(
   }
   const defaultBranch = input.defaultBranch ?? "main"
   requireBranchName(defaultBranch)
-  const [account, name] = parts
+  const account = parts[0]!
+  const name = parts[1]!
+  if (!topology.holds(account)) throw new HubStorageError({ operation: "fs.route", message: "this store does not hold that account" })
   for (;;) {
-    const accountRaw = MetadataStore.get(NS_ACCOUNT, account!)
-    const owner = accountRaw === undefined ? undefined : sync((r) => (JSON.parse(r) as { owner: string }).owner, accountRaw)
-    // Projects that predate accounts keep strangers from claiming the name.
-    const older = owner === undefined ? MetadataStore.scan(NS_REPO, { prefix: `${account}/`, limit: 1 })[0]?.key : undefined
-    const elder = older === undefined ? undefined : MetadataStore.get(NS_ACL, `${older}:${caller.actor}`)
-    const stranger = older !== undefined && (elder === undefined || sync((r) => (JSON.parse(r) as { role: RepoRole }).role, elder) !== "maintainer")
-    if (stranger || (owner !== undefined && owner !== caller.actor)) {
-      throw new FsError({ code: "account_forbidden", message: `Only the owner of ${account} can create projects in it.` })
-    }
+    const accountRaw = MetadataStore.get(NS_ACCOUNT, account)
+    // An account is a person's own name until a trusted call says otherwise.
+    const owner = accountRaw === undefined ? account : sync((r) => (JSON.parse(r) as { owner: string }).owner, accountRaw)
+    if (owner !== caller.actor) throw new FsError({ code: "account_forbidden", message: `Only the owner of ${account} can create projects in it.` })
     const existing = MetadataStore.get(NS_REPO, input.project)
     if (existing !== undefined) {
       const repo = sync((r) => JSON.parse(r) as RepoRecord, existing)
@@ -591,24 +644,83 @@ function createProject(
       }
       throw new FsError({ code: "project_exists", message: `${input.project} already exists.` })
     }
+    // First, so a crash between the two leaves a name to finish, not a project nobody can list.
+    topology.directory.addProject(input.project, owner)
     const now = Clock.currentTimeMillis()
-    const repo: RepoRecord = { id: input.project, org: account!, name: name!, defaultBranch, visibility: input.visibility ?? "private", createdAt: now, format: "git" }
+    const repo: RepoRecord = { id: input.project, org: account, name, defaultBranch, visibility: input.visibility ?? "private", createdAt: now, format: "git" }
     const state: ProjectState = { revision: 0, branches: 0, epoch: 0, deletionsSince: 0, requestId: input.requestId, owner: caller.actor }
     const created = MetadataStore.atomic({
       checks: [
-        { namespace: NS_ACCOUNT, key: account!, expectedJson: accountRaw },
+        { namespace: NS_ACCOUNT, key: account, expectedJson: accountRaw },
         { namespace: NS_REPO, key: input.project, expectedJson: undefined }
       ],
       writes: [
-        { namespace: NS_ACCOUNT, key: account!, valueJson: accountRaw ?? jsonOf({ owner: caller.actor, createdAt: now }) },
+        { namespace: NS_ACCOUNT, key: account, valueJson: accountRaw ?? jsonOf({ owner, createdAt: now }) },
         { namespace: NS_REPO, key: input.project, valueJson: jsonOf(repo) },
-        { namespace: NS_ACL, key: `${input.project}:${caller.actor}`, valueJson: jsonOf({ role: "maintainer" }) },
-        { namespace: NS_MEMBER, key: memberKey(caller.actor, input.project), valueJson: "1" },
         { namespace: NS_STATE, key: input.project, valueJson: jsonOf(state) }
       ]
     })
     if (created) return { created: true, project: presentProject(repo, "maintainer", state) }
   }
+}
+
+function createAccount(account: string, owner: string, topology: FsTopology): void!FsFailure!MetadataStore {
+  requireAccount(account)
+  requireActor(owner)
+  if (!MetadataStore.createIfAbsent(NS_ACCOUNT, account, jsonOf({ owner, createdAt: Clock.currentTimeMillis() })) && ownerOf(account) !== owner) {
+    throw new FsError({ code: "account_forbidden", message: `${account} already has an owner.` })
+  }
+  topology.directory.setOwner(account, owner)
+}
+
+/** One swap moves every right. What follows only repairs the catalog, so a repeat finishes a crash. */
+function transferAccount(account: string, from: string, to: string, topology: FsTopology): void!FsFailure!MetadataStore {
+  requireAccount(account)
+  requireActor(to)
+  for (;;) {
+    const raw = MetadataStore.get(NS_ACCOUNT, account)
+    const owner = raw === undefined ? account : sync((r) => (JSON.parse(r) as { owner: string }).owner, raw)
+    if (owner === to) break
+    if (owner !== from) throw new FsError({ code: "account_forbidden", message: `${account} does not belong to ${from}.` })
+    if (MetadataStore.compareAndSwap(NS_ACCOUNT, account, raw, jsonOf({ owner: to, createdAt: Clock.currentTimeMillis() }))) break
+  }
+  topology.directory.setOwner(account, to)
+  scanAll(NS_STATE, `${account}/`, (rows) => {
+    for (const row of rows) topology.directory.addMember(to, row.key)
+  })
+}
+
+function listMembers(caller: FsCaller, project: string): ReadonlyArray<FsMember>!FsFailure!MetadataStore {
+  const { place } = openToManage(caller, project)
+  const owner = ownerOf(place.account)
+  const members: Array<FsMember> = owner === undefined ? [] : [{ actor: owner, role: "maintainer", owner: true }]
+  scanAll(NS_ACL, `${project}:`, (rows) => {
+    sync((list, out, skip, first) => {
+      for (const row of list) {
+        const actor = row.key.slice(skip)
+        if (actor !== first) out.push({ actor, role: (JSON.parse(row.valueJson) as { role: RepoRole }).role, owner: false })
+      }
+    }, rows, members, project.length + 1, owner)
+  })
+  return members
+}
+
+function setMember(caller: FsCaller, project: string, actor: string, role: RepoRole, topology: FsTopology): FsMember!FsFailure!MetadataStore {
+  const { place } = openToManage(caller, project)
+  requireActor(actor)
+  if (ownerOf(place.account) === actor) throw invalidRequest("actor", `${actor} owns ${place.account} and is always a maintainer.`)
+  topology.directory.addMember(actor, project)
+  MetadataStore.put(NS_ACL, `${project}:${actor}`, jsonOf({ role }))
+  return { actor, role, owner: false }
+}
+
+function removeMember(caller: FsCaller, project: string, actor: string, topology: FsTopology): void!FsFailure!MetadataStore {
+  // Anyone may leave.
+  const { place } = caller.actor === actor && caller.allowedRepos === undefined ? openGit(caller, project) : openToManage(caller, project)
+  requireActor(actor)
+  if (ownerOf(place.account) === actor) throw invalidRequest("actor", `${actor} owns ${place.account}. Transfer the account first.`)
+  MetadataStore.del(NS_ACL, `${project}:${actor}`)
+  topology.directory.removeMember(actor, project)
 }
 
 function listBranches(caller: FsCaller, project: string, input: FsPage & { since?: number | undefined }, limits: FsLimits): {
@@ -1331,17 +1443,30 @@ function removePacks(account: string, now: number): number!FsFailure!FsStores {
   return removed
 }
 
-export function HubFsLive(overrides: Partial<FsLimits> = {}): Layer.Layer<HubFs, never, MetadataStore | PackStore> {
+/** `topology` is needed only when accounts are spread over several stores. */
+export function HubFsLive(overrides: Partial<FsLimits> = {}, spread?: Partial<FsTopology>): Layer.Layer<HubFs, never, MetadataStore | PackStore> {
   return Layer.effect(HubFs) {
     const stores = Effect.context<MetadataStore | PackStore>()
     const limits: FsLimits = { ...DEFAULT_FS_LIMITS, ...overrides }
+    const topology: FsTopology = {
+      holds: spread?.holds ?? (() => true),
+      directory: spread?.directory ?? makeFsDirectory(),
+      describe: spread?.describe ?? (() => [])
+    }
     function run<A, E>(name: string, program: A!E!FsStores): A!E! {
       return Effect.provideContext(withSpan(`HubFs.${name}`) { return program() }, stores)
     }
     return {
       limits,
-      listProjects: (caller, page) => run("listProjects", listProjects(caller, page, limits)),
-      createProject: (caller, input) => run("createProject", createProject(caller, input)),
+      directory: topology.directory,
+      createAccount: (account, owner) => run("createAccount", createAccount(account, owner, topology)),
+      transferAccount: (account, from, to) => run("transferAccount", transferAccount(account, from, to, topology)),
+      describe: (actor, projects) => run("describe", describe(actor, projects)),
+      listMembers: (caller, project) => run("listMembers", listMembers(caller, project)),
+      setMember: (caller, project, actor, role) => run("setMember", setMember(caller, project, actor, role, topology)),
+      removeMember: (caller, project, actor) => run("removeMember", removeMember(caller, project, actor, topology)),
+      listProjects: (caller, page) => run("listProjects", listProjects(caller, page, limits, topology)),
+      createProject: (caller, input) => run("createProject", createProject(caller, input, topology)),
       getProject: (caller, project) => run("getProject", () => {
         const { repo, role } = open(caller, project)
         return presentProject(repo, role, repo.format === "git" ? loadState(project).state : undefined)

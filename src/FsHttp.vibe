@@ -153,6 +153,15 @@ function projectRoute(request: Request, call: Call, caller: FsCaller, project: s
       return json(HubFs.update(caller, project, id!, { expectedHead: text(body, "expectedHead"), dryRun: flag(body, "dryRun") }))
     }
     case "POST packs": return json(HubFs.uploadPack(caller, project, readBody(request, HubFs().limits.packBytes, "pack_too_large")))
+    case "GET members": return json({ members: HubFs.listMembers(caller, project) })
+    case "PUT members/:id": {
+      const role = choice(readJson(request), "role", ["maintainer", "contributor", "viewer"] as const) ?? throw invalid("role", "role is maintainer, contributor or viewer.")
+      return json(HubFs.setMember(caller, project, id!, role))
+    }
+    case "DELETE members/:id": {
+      HubFs.removeMember(caller, project, id!)
+      return json({ actor: id })
+    }
     case "POST pack": {
       const body = readJson(request)
       const pack = HubFs.exportPack(caller, project, { want: list(body, "want"), have: list(body, "have") })

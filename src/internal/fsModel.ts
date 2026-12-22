@@ -6,6 +6,10 @@ import { compareBytes, isSubmoduleMode, isTreeMode, MODE_SYMLINK } from "./gitOb
 export const NS_REPO = "repo"
 export const NS_ACL = "acl"
 export const NS_MEMBER = "fs_member"
+/** Directory rows: that a Git project has this name, and a copy of who owns an account. */
+export const NS_PROJECT = "fs_project"
+export const NS_OWNER = "fs_owner"
+/** The owner of an account. The one that decides. */
 export const NS_ACCOUNT = "fs_account"
 export const NS_STATE = "fs_state"
 export const NS_BRANCH = "fs_branch"

@@ -1,0 +1,85 @@
+/**
+ * The one place that spans accounts: which projects exist, and who may list them.
+ *
+ * Everything else about a project lives with its account. This holds no role, branch or
+ * file, so an entry left by a crash shows nothing: the account decides what a caller sees.
+ */
+import { FsError, type HubStorageError } from "./Errors.vibe"
+import { MetadataStore } from "./MetadataStore.vibe"
+import { memberKey, NS_ACL, NS_MEMBER, NS_OWNER, NS_PROJECT, NS_REPO } from "./internal/fsModel.ts"
+import { scanAll } from "./internal/fsObjects.vibe"
+
+export interface FsDirectory {
+  /** Fails with `project_exists` when an older snapshot project has the name. Safe to repeat. */
+  addProject(project: string, owner: string): void!(FsError | HubStorageError)!
+  /** Keeps `Hub.createRepo`, which runs beside the directory, out of owned accounts. */
+  setOwner(account: string, owner: string): void!HubStorageError!
+  addMember(actor: string, project: string): void!HubStorageError!
+  removeMember(actor: string, project: string): void!HubStorageError!
+  /** Project names an actor may be able to see, sorted. */
+  list(actor: string, after: string | undefined, limit: number): ReadonlyArray<string>!HubStorageError!
+}
+
+function accountOf(project: string): string {
+  return project.slice(0, project.indexOf("/"))
+}
+
+/** Projects made before the member index existed are indexed once, on the first catalog read. */
+function indexMembers(): void!HubStorageError!MetadataStore {
+  if (MetadataStore.get(NS_MEMBER, "|indexed") !== undefined) return
+  scanAll(NS_ACL, "", (rows) => {
+    MetadataStore.atomic({
+      checks: [],
+      writes: rows.map((row) => {
+        const colon = row.key.indexOf(":")
+        return { namespace: NS_MEMBER, key: memberKey(row.key.slice(colon + 1), row.key.slice(0, colon)), valueJson: "1" }
+      })
+    })
+  })
+  MetadataStore.put(NS_MEMBER, "|indexed", "1")
+}
+
+/** The directory over the metadata store in context. */
+export function makeFsDirectory(): FsDirectory!!MetadataStore {
+  const store = MetadataStore()
+  return {
+    addProject(project, owner) {
+      const account = accountOf(project)
+      for (;;) {
+        const existing = store.get(NS_REPO, project)
+        if (existing !== undefined && sync((r) => (JSON.parse(r) as { format?: string }).format, existing) !== "git") {
+          throw new FsError({ code: "project_exists", message: `${project} already exists.` })
+        }
+        const known = store.get(NS_OWNER, account)
+        const added = store.atomic({
+          checks: [
+            { namespace: NS_REPO, key: project, expectedJson: existing },
+            { namespace: NS_OWNER, key: account, expectedJson: known }
+          ],
+          writes: [
+            { namespace: NS_PROJECT, key: project, valueJson: "1" },
+            // A transfer may have run since the caller read who the owner is. Its word stands.
+            { namespace: NS_OWNER, key: account, valueJson: known ?? JSON.stringify({ owner }) },
+            { namespace: NS_MEMBER, key: memberKey(owner, project), valueJson: "1" }
+          ]
+        })
+        if (added) return
+      }
+    },
+    setOwner(account, owner) {
+      store.put(NS_OWNER, account, JSON.stringify({ owner }))
+    },
+    addMember(actor, project) {
+      store.put(NS_MEMBER, memberKey(actor, project), "1")
+    },
+    removeMember(actor, project) {
+      store.del(NS_MEMBER, memberKey(actor, project))
+    },
+    list(actor, after, limit) {
+      provide MetadataStore = store { indexMembers() }
+      const prefix = memberKey(actor, "")
+      const rows = store.scan(NS_MEMBER, { prefix, after: after === undefined ? undefined : `${prefix}${after}`, limit })
+      return rows.map((row) => row.key.slice(prefix.length))
+    }
+  }
+}

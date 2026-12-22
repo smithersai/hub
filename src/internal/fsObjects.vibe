@@ -6,7 +6,7 @@
  * through a project, so an object ID alone opens nothing.
  */
 import { FsError, HubCorruptionError, type HubStorageError } from "../Errors.vibe"
-import { MetadataStore } from "../MetadataStore.vibe"
+import { type MetadataRow, MetadataStore } from "../MetadataStore.vibe"
 import { PackStore } from "../PackStore.vibe"
 import { sha256Hex } from "../GitFormat.ts"
 import {
@@ -75,6 +75,17 @@ const TRANSACTION_ATTEMPTS = 200
 function gitData(cause: unknown): FsError {
   if (cause instanceof GitDataError) return new FsError({ code: cause.code, message: cause.message, details: cause.details })
   return new FsError({ code: "invalid_object", message: "An object could not be read." })
+}
+
+/** Follow every page of a prefix. For bounded sets and maintenance only. */
+export function scanAll<E, R>(namespace: string, prefix: string, visit: (rows: ReadonlyArray<MetadataRow>) => void!E!R): void!(E | HubStorageError)!(R | MetadataStore) {
+  let after: string | undefined
+  for (;;) {
+    const rows = MetadataStore.scan(namespace, { prefix, after, limit: 1_000 })
+    if (rows.length > 0) visit(rows)
+    if (rows.length < 1_000) return
+    after = rows[rows.length - 1]!.key
+  }
 }
 
 /** Rows this project holds, by oid. IDs held only by a sibling project are absent, like unknown ones. */

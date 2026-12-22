@@ -105,13 +105,14 @@ describe("projects that predate Git storage", () => {
     const old = await startHub()
     const auth = { authorization: `Bearer ${token("ada")}` }
     await old.legacy("ada", "acme", "old")
-    await old.grant("ada", "acme/old", "bob", "viewer")
+    await old.run(old.vcs.grantRole({ actor: "ada", repoId: "acme/old", targetActor: "bob", role: "viewer" }))
     // An index row written before this release does not exist; the first read builds it.
     expect((await call(old, "bob", "GET", "/projects")).json.projects).toEqual([
       { project: "acme/old", account: "acme", name: "old", format: "snapshot", visibility: "private", role: "viewer", defaultBranch: "main", revision: null, branches: null }
     ])
     expect((await call(old, "ada", "GET", "/projects/acme/old/branches")).json.code).toBe("snapshot_project")
     expect((await call(old, "bob", "POST", "/projects", { project: "acme/mine", requestId: "x" })).json.code).toBe("account_forbidden")
+    await old.run(old.fs.createAccount("acme", "ada"))
     await newProject(old, "ada", "acme/new")
     const repos = (await (await fetch(`${old.url}/v1/repos`, { headers: auth })).json()) as { repos: Array<{ id: string }> }
     expect(repos.repos.map((r) => r.id)).toEqual(["acme/old"])

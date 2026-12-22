@@ -33,7 +33,7 @@ import {
   type ManifestDeltaEntry,
   type TreeEntry
 } from "./Manifest.ts"
-import { memberKey, NS_MEMBER } from "./internal/fsModel.ts"
+import { memberKey, NS_ACCOUNT, NS_MEMBER, NS_OWNER, NS_PROJECT } from "./internal/fsModel.ts"
 import { canWriteRef } from "./internal/refPolicy.ts"
 import { threeWayMergeTrees } from "./Merge.ts"
 import {
@@ -99,6 +99,9 @@ export service Hub {
     targetActor: string
     role: RepoRole
   }): void!HubError
+
+  /** Take away someone's role. Maintainers may remove anyone but the last maintainer; anyone may leave. */
+  revokeRole(input: { actor: string; repoId: string; targetActor: string }): void!HubError
 
   getRole(actor: string, repoId: string): RepoRole | undefined!HubError
 
@@ -318,6 +321,10 @@ export const HubLive = Layer.effect(Hub) {
   }
 
   function resolveActorRole(actor: string, repo: RepoRecord): RepoRole | undefined!HubError {
+    if (repo.format === "git") {
+      const account = meta.get(NS_ACCOUNT, repo.org)
+      if (account !== undefined && sync((r) => (JSON.parse(r) as { owner: string }).owner, account) === actor) return "maintainer"
+    }
     const explicit = meta.get(NS_ACL, aclKey(repo.id, actor))
     if (explicit !== undefined) {
       return sync((r) => (JSON.parse(r) as { role: RepoRole }).role, explicit)
@@ -742,7 +749,17 @@ export const HubLive = Layer.effect(Hub) {
           visibility: input.visibility ?? "public",
           createdAt: nowMs
         }
-        const created = meta.createIfAbsent(NS_REPO, id, sync((r) => JSON.stringify(r), record))
+        // The caller is trusted, but an account that has an owner is not for anyone else to fill.
+        const ownerRaw = meta.get(NS_OWNER, input.org)
+        if (ownerRaw !== undefined && sync((r) => (JSON.parse(r) as { owner: string }).owner, ownerRaw) !== input.actor) {
+          throw new HubPermissionError({ actor: input.actor, repo: id, action: "admin", message: `${input.org} belongs to someone else` })
+        }
+        let created = meta.createIfAbsent(NS_REPO, id, sync((r) => JSON.stringify(r), record))
+        // Written before this looks, as the directory looks before it writes, so one of the two always sees the other.
+        if (created && meta.get(NS_PROJECT, id) !== undefined) {
+          meta.del(NS_REPO, id)
+          created = false
+        }
         if (!created) {
           throw new HubConflictError({
             repo: id,
@@ -779,6 +796,34 @@ export const HubLive = Layer.effect(Hub) {
           })
         }
         putRole(input.repoId, input.targetActor, input.role)
+      }
+    },
+
+    revokeRole(input) {
+      return withSpan("Hub.revokeRole") {
+        validateActorName("targetActor", input.targetActor)
+        const { role } = requireRead(input.actor, input.repoId)
+        if (role !== "maintainer" && input.actor !== input.targetActor) {
+          throw new HubPermissionError({
+            actor: input.actor,
+            repo: input.repoId,
+            action: "admin",
+            message: `only maintainers can remove members of ${input.repoId}`
+          })
+        }
+        const roles = meta.scan(NS_ACL, { prefix: `${input.repoId}:`, limit: 10_000 })
+        const mine = aclKey(input.repoId, input.targetActor)
+        const isMaintainer = (row: { valueJson: string }): boolean => (JSON.parse(row.valueJson) as { role: RepoRole }).role === "maintainer"
+        // Every maintainer's row is checked again as it is removed, so two of them cannot remove each other.
+        const maintainers = sync((rows, test) => rows.filter(test), roles, isMaintainer)
+        const last = maintainers.length === 1 && maintainers[0]!.key === mine
+        if (last) throw new HubInvalidInputError({ field: "targetActor", message: `${input.repoId} would have no maintainer left` })
+        const removed = meta.atomic({
+          checks: maintainers.map((row) => ({ namespace: NS_ACL, key: row.key, expectedJson: row.valueJson })),
+          writes: [],
+          deletes: [{ namespace: NS_ACL, key: mine }, { namespace: NS_MEMBER, key: memberKey(input.targetActor, input.repoId) }]
+        })
+        if (!removed) throw new HubConflictError({ repo: input.repoId, message: `the members of ${input.repoId} changed; try again` })
       }
     },
 

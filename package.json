@@ -65,6 +65,10 @@
       "types": "./dist/esm/Fs.d.ts",
       "import": "./dist/esm/Fs.js"
     },
+    "./FsDirectory": {
+      "types": "./dist/esm/FsDirectory.d.ts",
+      "import": "./dist/esm/FsDirectory.js"
+    },
     "./FsHttp": {
       "types": "./dist/esm/FsHttp.d.ts",
       "import": "./dist/esm/FsHttp.js"

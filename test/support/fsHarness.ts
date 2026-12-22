@@ -45,6 +45,7 @@ export interface TestHub {
   grant(actor: string, project: string, targetActor: string, role: "maintainer" | "contributor" | "viewer"): Promise<void>
   /** A project in the snapshot format, as the old routes make it. */
   legacy(actor: string, org: string, name: string): Promise<void>
+  readonly vcs: Effect.Success<typeof Hub>
   run<A, E>(effect: Effect.Effect<A, E>): Promise<A>
   close(): Promise<void>
 }
@@ -64,7 +65,8 @@ export async function startHub(options: { readonly dir?: string; readonly limits
   return {
     url: server.url,
     fs,
-    grant: (actor, project, targetActor, role) => runtime.runPromise(vcs.grantRole({ actor, repoId: project, targetActor, role })),
+    grant: async (actor, project, targetActor, role) => void (await runtime.runPromise(fs.setMember({ actor }, project, targetActor, role))),
+    vcs,
     legacy: async (actor, org, name) => void (await runtime.runPromise(vcs.createRepo({ actor, org, name, visibility: "private" }))),
     run: (effect) => runtime.runPromise(effect),
     close: async () => {

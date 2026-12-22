@@ -106,6 +106,13 @@ describe("crash at every write", () => {
       const { id } = await w.time.run(w.fs.deleteBranch(ada, "ada/p", "b", first))
       return () => w.fs.purgeTrash(ada, "ada/p", id)
     },
+    setMember: async (w) => () => w.fs.setMember(ada, "ada/p", "bob", "viewer"),
+    removeMember: async (w) => {
+      await w.time.run(w.fs.setMember(ada, "ada/p", "bob", "viewer"))
+      return () => w.fs.removeMember(ada, "ada/p", "bob")
+    },
+    transferAccount: async (w) => () => w.fs.transferAccount("ada", "ada", "bob"),
+    createAccount: async (w) => () => w.fs.createAccount("acme", "ada"),
     collect: async (w) => {
       const first = w.git.commit(base, [])
       await w.time.run(w.save("ada/p", "main", null, first))
@@ -123,7 +130,10 @@ describe("crash at every write", () => {
     objects: w.stores.rows("fs_object").map(([k]) => k),
     // Names are random, and a crash may leave a pending pack for collection to find.
     packs: w.stores.parsed<{ state: string; live: number }>("fs_pack").filter(([, p]) => p.state !== "pending").map(([, p]) => p.live).sort(),
-    usage: w.stores.rows("fs_usage")
+    usage: w.stores.rows("fs_usage"),
+    // An account's time of creation is not worth a field; its owner is.
+    accounts: w.stores.parsed<{ owner: string }>("fs_account").map(([k, a]) => [k, a.owner]),
+    access: [w.stores.rows("acl"), w.stores.rows("fs_member"), w.stores.rows("fs_owner"), w.stores.rows("fs_project")]
   })
   it.each(Object.keys(scenarios))("%s", async (name) => {
     const w = await world()
