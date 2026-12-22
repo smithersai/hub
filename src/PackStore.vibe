@@ -45,7 +45,7 @@ export function PackStoreDisk(directory: string): Layer.Layer<PackStore> {
   return Layer.succeed(PackStore, {
     put(account, id, bytes) {
       try(
-        (d, a, i, b) => diskWriteNamed(`${d}/${a}`, i, b),
+        (d, a, i, b) => diskWriteNamed(d, a, i, b),
         (cause) => new HubStorageError({ operation: "packs.disk.put", message: String(cause), cause }),
         directory,
         account,

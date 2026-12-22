@@ -66,7 +66,11 @@ export function diskPutBlob(
 
 /** Write, fsync and rename, so a crash leaves the whole file or none. */
 function writeDurably(rootDir: string, dest: string, bytes: Uint8Array): void {
-  nodeFs.mkdirSync(nodePath.dirname(dest), { recursive: true, mode: 0o700 })
+  const created = nodeFs.mkdirSync(nodePath.dirname(dest), { recursive: true, mode: 0o700 })
+  // A new folder survives a power loss only once the folder that names it is flushed too.
+  const parent = nodePath.dirname(nodePath.resolve(rootDir))
+  const above = created === undefined ? parent : nodePath.dirname(nodePath.resolve(created))
+  const stop = above.length < parent.length ? above : parent
   const tmp = `${dest}.${process.pid}.${nodeCrypto.randomBytes(6).toString("hex")}.tmp`
   try {
     const fd = nodeFs.openSync(tmp, "wx", 0o600)
@@ -80,7 +84,7 @@ function writeDurably(rootDir: string, dest: string, bytes: Uint8Array): void {
       nodeFs.closeSync(fd)
     }
     nodeFs.renameSync(tmp, dest)
-    fsyncDirChain(nodePath.dirname(dest), rootDir)
+    fsyncDirChain(nodePath.dirname(dest), stop)
   } catch (err) {
     try {
       nodeFs.rmSync(tmp, { force: true })
@@ -91,9 +95,9 @@ function writeDurably(rootDir: string, dest: string, bytes: Uint8Array): void {
   }
 }
 
-/** Store bytes under a caller-chosen 64-hex name. */
-export function diskWriteNamed(rootDir: string, name: string, bytes: Uint8Array): void {
-  writeDurably(rootDir, blobPath(rootDir, name), bytes)
+/** Store bytes under a caller-chosen 64-hex name, in a folder of `rootDir`. */
+export function diskWriteNamed(rootDir: string, folder: string, name: string, bytes: Uint8Array): void {
+  writeDurably(rootDir, blobPath(nodePath.join(rootDir, folder), name), bytes)
 }
 
 export function diskGetBlob(rootDir: string, sha256: string, maxBytes = DEFAULT_MAX_BLOB_BYTES): Uint8Array | undefined {
