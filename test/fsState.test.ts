@@ -122,6 +122,14 @@ describe("crash at every write", () => {
       const { id } = await w.time.run(w.fs.deleteBranch(ada, "ada/p", "b", mine))
       return () => w.fs.purgeTrash(ada, "ada/p", id)
     },
+    "large file": async (w) => {
+      const content = randomBytes(3_000).toString("hex")
+      const oid = w.git.put({ kind: "blob", bytes: Buffer.from(content) })
+      const stream = deflateSync(content)
+      const parts: Array<string> = []
+      for (const piece of [stream.subarray(0, 1_000), stream.subarray(1_000)]) parts.push((await w.time.run(w.fs.uploadPart(ada, "ada/p", piece))).part)
+      return () => w.fs.storeFile(ada, "ada/p", { oid, size: content.length, parts })
+    },
     setMember: async (w) => () => w.fs.setMember(ada, "ada/p", "bob", "viewer"),
     removeMember: async (w) => {
       await w.time.run(w.fs.setMember(ada, "ada/p", "bob", "viewer"))
@@ -437,16 +445,23 @@ describe("damage", () => {
     expect(await w.time.run(tag(w.fs.readBlob(ada, "ada/p", a)))).toBe("HubCorruptionError")
     expect(Buffer.from((await w.time.run(w.fs.readBlob(ada, "ada/p", b))).bytes).toString()).toBe("b".repeat(40))
   })
-  /** Stored content of every shape: a copy in its row and a range of a pack. */
-  it.each(["small", "packed"])("is never served from %s content", async (shape) => {
+  /** Stored content of every shape: a copy in its row, a range of a pack, and parts. */
+  it.each(["small", "packed", "parts"])("is never served from %s content", async (shape) => {
     const w = await world()
     const content = randomBytes(shape === "small" ? 40 : 60_000).toString("hex")
     const oid = w.git.put({ kind: "blob", bytes: Buffer.from(content) })
+    if (shape === "parts") {
+      const stream = deflateSync(content)
+      const parts: Array<string> = []
+      for (const piece of [stream.subarray(0, 30_000), stream.subarray(30_000)]) parts.push((await w.time.run(w.fs.uploadPart(ada, "ada/p", piece))).part)
+      await w.time.run(w.fs.storeFile(ada, "ada/p", { oid, size: content.length, parts }))
+    }
     const head = w.git.commit({ f: content }, [])
-    await w.time.run(w.fs.uploadPack(ada, "ada/p", writePack([...w.git.reach(head)].map((o) => w.git.objects.get(o)!))))
+    const held = shape === "parts" ? [oid] : []
+    await w.time.run(w.fs.uploadPack(ada, "ada/p", writePack([...w.git.reach(head)].filter((o) => !held.includes(o)).map((o) => w.git.objects.get(o)!))))
     await w.time.run(w.fs.push(ada, "ada/p", "main", { expectedHead: null, head }))
     expect(checkStores(w.stores)).toEqual([])
-    const read = Effect.map(w.fs.readBlob(ada, "ada/p", oid), (file) => [file.bytes])
+    const read = w.fs.openFile(ada, "ada/p", oid).pipe(Effect.flatMap((file) => Stream.runCollect(file.read(0, file.size))))
     const exported = Effect.flatMap(w.fs.exportPack(ada, "ada/p", { want: [head], have: [] }), (p) => Stream.runCollect(p.bytes))
     expect(Buffer.concat([...(await w.time.run(read))]).toString()).toBe(content)
     const repo = new Repo()
@@ -455,8 +470,8 @@ describe("damage", () => {
 
     const row = w.stores.parsed<ObjectRow>("fs_object").find(([key]) => key === `ada/${oid}`)![1]
     const start = w.stores.snapshot()
-    const pack = w.stores.packs.get(`ada/${row.pack}`)!
-    pack[row.offset + (row.length >> 1)]! ^= 0xff
+    const pack = w.stores.packs.get(`ada/${row.parts?.[1]!.pack ?? row.pack}`)!
+    pack[row.parts === undefined ? row.offset + (row.length >> 1) : 5]! ^= 0xff
     expect(await w.time.run(tag(exported))).toBe("HubCorruptionError")
     if (shape !== "small") expect(await w.time.run(tag(read))).toBe("HubCorruptionError")
     if (shape === "small") {

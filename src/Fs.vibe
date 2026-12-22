@@ -27,6 +27,7 @@ import {
   DAY_MS,
   DEFAULT_FS_LIMITS,
   digestOf,
+  type FilePart,
   encodeListing,
   type EntryKindName,
   entryKind,
@@ -47,6 +48,7 @@ import {
   objectKey,
   type ObjectRow,
   type PackRow,
+  packsOf,
   pairTrees,
   type ProjectState,
   trashId,
@@ -60,6 +62,7 @@ import {
   checkStream,
   type Conflict,
   eachTreePair,
+  fileFailure,
   type FsFailure,
   type FsStores,
   isAncestor,
@@ -73,8 +76,11 @@ import {
   placeOf,
   readObjects,
   scanAll,
+  storeFile,
   storeObjects,
   storePack,
+  storePart,
+  streamParts,
   type TreePair,
   verifyHead
 } from "./internal/fsObjects.vibe"
@@ -91,6 +97,7 @@ import {
   parseCommit,
   type TreeItem
 } from "./internal/gitObject.ts"
+import { readFileRange } from "./internal/gitFile.ts"
 import { entryHeader, packHeader, type RawObject } from "./internal/gitPack.ts"
 
 export type { FsFailure } from "./internal/fsObjects.vibe"
@@ -177,6 +184,13 @@ export interface FsMember {
   owner: boolean
 }
 
+export interface FsFile {
+  size: number
+  sha256: string
+  /** Bytes from `start` to `end`, exclusive. Damage fails the stream before a damaged piece is sent. */
+  read(start: number, end: number): Stream.Stream<Uint8Array, FsFailure>
+}
+
 export interface FsUsage {
   account: string
   /** Everything stored, once. The number to charge for. */
@@ -232,6 +246,10 @@ export service HubFs {
   /** Check that the caller may upload, then hold `bytes` of the memory budget while `work` runs. */
   reserve<A, E, R>(caller: FsCaller, project: string, bytes: number, work: A!E!R): A!(E | FsFailure)!R
   uploadPack(caller: FsCaller, project: string, bytes: Uint8Array): { pack: string; objects: number }!FsFailure
+  /** One piece of a large file's zlib stream. */
+  uploadPart(caller: FsCaller, project: string, bytes: Uint8Array): { part: string }!FsFailure
+  /** Check the pieces against the file's Git ID, and store them as that file. */
+  storeFile(caller: FsCaller, project: string, input: { oid: string; size: number; parts: ReadonlyArray<string> }): { oid: string; size: number }!FsFailure
   missingObjects(caller: FsCaller, project: string, oids: ReadonlyArray<string>): ReadonlyArray<string>!FsFailure
   push(caller: FsCaller, project: string, name: string, input: { expectedHead: string | null; head: string; force?: boolean | undefined; allowShallow?: boolean | undefined }): {
     applied: boolean; previousHead: string | null; branch: FsBranch
@@ -243,6 +261,8 @@ export service HubFs {
   purgeTrash(caller: FsCaller, project: string, id: string): void!FsFailure
   readTree(caller: FsCaller, project: string, oid: string, input: FsPage & { depth: "1" | "all" }): Uint8Array!FsFailure
   readBlob(caller: FsCaller, project: string, oid: string): { bytes: Uint8Array; sha256: string }!FsFailure
+  /** Any file, however large, as a stream. */
+  openFile(caller: FsCaller, project: string, oid: string): FsFile!FsFailure
   readBlobs(caller: FsCaller, project: string, oids: ReadonlyArray<string>): ReadonlyArray<{ sha256: string; bytes: Uint8Array }>!FsFailure
   getCommit(caller: FsCaller, project: string, oid: string): FsCommit!FsFailure
   compare(caller: FsCaller, project: string, from: string, to: string, page: FsPage): { from: string; to: string; changes: ReadonlyArray<FsChange>; next: string | null }!FsFailure
@@ -1218,7 +1238,7 @@ function exportPack(
   caller: FsCaller,
   project: string,
   input: { want: ReadonlyArray<string>; have: ReadonlyArray<string>; depth?: number | undefined; clientShallow?: ReadonlyArray<string> | undefined }
-): { place: Place; objects: number; shallow: ReadonlyArray<string>; unshallow: ReadonlyArray<string>; items: ReadonlyArray<PackItem> }!FsFailure!FsStores {
+): { place: Place; objects: number; shallow: ReadonlyArray<string>; unshallow: ReadonlyArray<string>; items: PackItems }!FsFailure!FsStores {
   const { place } = openGit(caller, project)
   for (const oid of [...input.want, ...input.have]) requireOid("oid", oid)
   const wanted = loadCommits(project, input.want)
@@ -1270,21 +1290,25 @@ function exportPack(
   }, send, parents, held, list)
   walkNew(place, list, marked)
   const oids = sync((all, set) => [...all.keys(), ...set], send, marked)
-  const items: Array<PackItem> = []
+  const small: Array<PackItem> = []
+  const large: Array<{ oid: string; size: number; parts: ReadonlyArray<FilePart> }> = []
   for (let at = 0; at < oids.length; at += 5_000) {
     const part = oids.slice(at, at + 5_000)
     const rows = loadRows(place, part)
     if (rows.size !== part.length) throw missing(part.filter((oid) => !rows.has(oid)))
-    sync((found, out) => {
-      for (const [oid, r] of found) out.push({ oid, kind: r.kind, size: r.size, pack: r.pack, offset: r.offset, length: r.length, crc: r.crc })
-    }, rows, items)
+    sync((found, whole, cut) => {
+      for (const [oid, r] of found) {
+        if (r.parts !== undefined) cut.push({ oid, size: r.size, parts: r.parts })
+        else whole.push({ oid, kind: r.kind, size: r.size, pack: r.pack, offset: r.offset, length: r.length, crc: r.crc })
+      }
+    }, rows, small, large)
   }
   return {
     place,
-    objects: items.length,
+    objects: small.length + large.length,
     shallow: shallow.filter((oid) => !cut.has(oid)),
     unshallow: [...cut].filter((oid) => visited.has(oid) && !shallow.includes(oid)),
-    items: sync((all, order) => all.sort(order), items, byPosition)
+    items: { small: sync((all, order) => all.sort(order), small, byPosition), large }
   }
 }
 
@@ -1329,11 +1353,16 @@ interface PackItem {
   crc: number
 }
 
+interface PackItems {
+  small: ReadonlyArray<PackItem>
+  large: ReadonlyArray<{ oid: string; size: number; parts: ReadonlyArray<FilePart> }>
+}
+
 /** A complete Git pack: stored zlib streams are checked and copied, never inflated. */
-function* packStream(place: Place, items: ReadonlyArray<PackItem>) {
+function* packStream(place: Place, items: PackItems) {
   const hash = sync(() => createHash("sha1"))
-  yield sync((h, make, n) => { const b = make(n); h.update(b); return b }, hash, packHeader, items.length)
-  for (const range of coalesce(items)) {
+  yield sync((h, make, n) => { const b = make(n); h.update(b); return b }, hash, packHeader, items.small.length + items.large.length)
+  for (const range of coalesce(items.small)) {
     const bytes = PackStore.read(place.account, range.pack, range.offset, range.length)
     for (const item of range.items) checkStream(item.oid, item.crc, bytes.subarray(item.offset - range.offset, item.offset - range.offset + item.length))
     yield sync((h, b, r, header) => {
@@ -1342,7 +1371,36 @@ function* packStream(place: Place, items: ReadonlyArray<PackItem>) {
       return out as Uint8Array
     }, hash, bytes, range, entryHeader)
   }
+  for (const file of items.large) {
+    yield sync((h, header, size) => { const b = header("blob", size); h.update(b); return b }, hash, entryHeader, file.size)
+    for (const bytes of streamParts(place.account, file.oid, file.parts)) {
+      sync((h, b) => { h.update(b) }, hash, bytes)
+      yield bytes
+    }
+  }
   yield sync((h) => h.digest() as Uint8Array, hash)
+}
+
+function openFile(caller: FsCaller, project: string, oid: string): FsFile!FsFailure!FsStores {
+  const { place } = openGit(caller, project)
+  requireOid("oid", oid)
+  const row = loadRows(place, [oid]).get(oid)
+  if (row === undefined || row.kind !== "blob") throw notFound("object_not_found", `File content ${oid} is not in this project.`)
+  const { parts } = row
+  if (parts === undefined) {
+    const bytes = readObjects(place, [{ oid, row }]).get(oid)!
+    return { size: row.size, sha256: row.sha256!, read: (start, end) => Stream.succeed(bytes.subarray(start, end)) }
+  }
+  const stores = Effect.context<PackStore>()
+  const length = parts.reduce((sum, part) => sum + part.length, 0)
+  return {
+    size: row.size,
+    sha256: row.sha256!,
+    read: (start, end) => {
+      const source = Stream.toAsyncIterable(Stream.provideContext(streamParts(place.account, oid, parts), stores))
+      return Stream.fromAsyncIterable(readFileRange(source, length, row.size, oid, start, end), fileFailure)
+    }
+  }
 }
 
 function usage(caller: FsCaller, account: string): FsUsage!FsFailure!MetadataStore {
@@ -1510,11 +1568,11 @@ function sweep(place: Place, oids: ReadonlyArray<string>, marked: ReadonlySet<st
   const keys = oids.filter((oid) => !marked.has(oid)).map((oid) => objectKey(place.account, oid))
   const raws = MetadataStore.getMany(NS_OBJECT, keys)
   const usageRaw = MetadataStore.get(NS_USAGE, place.account)
-  const packIds = sync((list) => [...new Set(list.flatMap((r) => (r === undefined ? [] : [(JSON.parse(r) as ObjectRow).pack])))], raws)
+  const packIds = sync((list, of) => [...new Set(list.flatMap((r) => (r === undefined ? [] : of(JSON.parse(r) as ObjectRow))))], raws, packsOf)
   const packRaws = MetadataStore.getMany(NS_PACK, packIds.map((id) => objectKey(place.account, id)))
   // Another collection took these objects after they were read. Look again.
   if (packRaws.includes(undefined)) return undefined
-  const plan = sync((ks, rs, uRaw, ids, ps, name, account, last, none, add, ns, keyOf, stateRaw, stateNext, project) => {
+  const plan = sync((ks, rs, uRaw, ids, ps, name, account, last, none, add, of, ns, keyOf, stateRaw, stateNext, project) => {
     const checks: Array<{ namespace: string; key: string; expectedJson: string | undefined }> = [{ namespace: ns.state, key: project, expectedJson: stateRaw }]
     const writes: Array<{ namespace: string; key: string; valueJson: string }> = [{ namespace: ns.state, key: project, valueJson: stateNext }]
     const deletes: Array<{ namespace: string; key: string }> = []
@@ -1530,7 +1588,7 @@ function sweep(place: Place, oids: ReadonlyArray<string>, marked: ReadonlySet<st
       if (rest.length > 0) return void writes.push({ namespace: ns.object, key: ks[i]!, valueJson: JSON.stringify({ ...row, in: rest }) })
       deletes.push({ namespace: ns.object, key: ks[i]! })
       usageRow = add(usageRow, row, -1)
-      packs.set(row.pack, { ...packs.get(row.pack)!, live: packs.get(row.pack)!.live - 1 })
+      for (const id of of(row)) packs.set(id, { ...packs.get(id)!, live: packs.get(id)!.live - 1 })
       bytes += row.size
     })
     if (deletes.length > 0) {
@@ -1542,7 +1600,7 @@ function sweep(place: Place, oids: ReadonlyArray<string>, marked: ReadonlySet<st
       })
     }
     return { transaction: { checks, writes, deletes }, objects: deletes.length, bytes }
-  }, keys, raws, usageRaw, packIds, packRaws, place.name, place.account, before, NO_USAGE, addUsage, { object: NS_OBJECT, usage: NS_USAGE, pack: NS_PACK, state: NS_STATE }, objectKey, state, nextState, place.project)
+  }, keys, raws, usageRaw, packIds, packRaws, place.name, place.account, before, NO_USAGE, addUsage, packsOf, { object: NS_OBJECT, usage: NS_USAGE, pack: NS_PACK, state: NS_STATE }, objectKey, state, nextState, place.project)
   return MetadataStore.atomic(plan.transaction) ? { objects: plan.objects, bytes: plan.bytes } : undefined
 }
 
@@ -1572,6 +1630,10 @@ function removePacks(account: string, now: number): number!FsFailure!FsStores {
   return removed
 }
 
+function isPartId(value: string): boolean {
+  return /^[0-9a-f]{64}$/.test(value)
+}
+
 /**
  * One instance per set of stores, kept for as long as they are open: it holds the memory budget
  * that uploads share. `topology` is needed only when accounts are spread over several stores.
@@ -1582,7 +1644,7 @@ export function HubFsLive(overrides: Partial<FsLimits> = {}, spread?: Partial<Fs
     const limits: FsLimits = { ...DEFAULT_FS_LIMITS, ...overrides }
     const memory = Semaphore.make(limits.bytesAtOnce)
     // Nobody gets more than a share, so one person's stalled uploads cannot hold up everyone else's.
-    const share = Math.min(limits.bytesAtOnce, Math.max(limits.packBytes, Math.floor(limits.bytesAtOnce / 4)))
+    const share = Math.min(limits.bytesAtOnce, Math.max(limits.packBytes, limits.partBytes, Math.floor(limits.bytesAtOnce / 4)))
     const shares = sync(() => new Map<string, { gate: Semaphore.Semaphore; mutable users: number }>())
     function withShare<A, E, R>(actor: string, bytes: number, work: A!E!R): A!E!R {
       const permits = Math.min(share, Math.max(1, Math.ceil(bytes)))
@@ -1640,6 +1702,24 @@ export function HubFsLive(overrides: Partial<FsLimits> = {}, spread?: Partial<Fs
         run("reserve", () => { requireUpload(caller, project) }),
         withShare(caller.actor, bytes, work)
       ),
+      uploadPart: (caller, project, bytes) => run("uploadPart", () => {
+        const place = requireUpload(caller, project)
+        if (bytes.byteLength === 0) throw invalidRequest("body", "A part cannot be empty.")
+        if (bytes.byteLength > limits.partBytes) throw new FsError({ code: "pack_too_large", message: `A part can be at most ${limits.partBytes} bytes.`, details: { limit: limits.partBytes, actual: bytes.byteLength } })
+        return storePart(place, bytes)
+      }),
+      storeFile: (caller, project, input) => run("storeFile", () => {
+        const place = requireUpload(caller, project)
+        requireOid("oid", input.oid)
+        if (!Number.isSafeInteger(input.size) || input.size < 0) throw invalidRequest("size", "size must be a whole number of bytes.")
+        if (input.size > limits.fileBytes) throw new FsError({ code: "object_too_large", message: `A file can be at most ${limits.fileBytes} bytes; this is ${input.size}.`, details: { limit: limits.fileBytes, actual: input.size } })
+        const distinct = sync((parts) => new Set(parts).size, input.parts)
+        if (distinct === 0 || distinct !== input.parts.length || distinct > limits.fileParts || !input.parts.every(isPartId)) {
+          throw invalidRequest("parts", `parts must list 1 to ${limits.fileParts} different part IDs, in order.`)
+        }
+        memory.withPermits(Math.min(limits.bytesAtOnce, limits.partBytes))(storeFile(place, input))
+        return { oid: input.oid, size: input.size }
+      }),
       missingObjects: (caller, project, oids) => run("missingObjects", () => {
         const { place } = openGit(caller, project)
         if (oids.length > limits.missingOids) throw new FsError({ code: "batch_too_large", message: `Ask about at most ${limits.missingOids} objects at once.`, details: { limit: limits.missingOids, actual: oids.length } })
@@ -1654,6 +1734,7 @@ export function HubFsLive(overrides: Partial<FsLimits> = {}, spread?: Partial<Fs
       restoreBranch: (caller, project, id, as) => run("restoreBranch", restoreBranch(caller, project, id, as)),
       purgeTrash: (caller, project, id) => run("purgeTrash", purgeTrash(caller, project, id)),
       readTree: (caller, project, oid, input) => run("readTree", readTree(caller, project, oid, input, limits)),
+      openFile: (caller, project, oid) => run("openFile", openFile(caller, project, oid)),
       readBlob: (caller, project, oid) => run("readBlob", () => readBlobs(caller, project, [oid], limits)[0]!),
       readBlobs: (caller, project, oids) => run("readBlobs", memory.withPermits(Math.min(limits.bytesAtOnce, limits.batchBytes))(readBlobs(caller, project, oids, limits))),
       getCommit: (caller, project, oid) => run("getCommit", getCommit(caller, project, oid)),

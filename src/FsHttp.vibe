@@ -1,6 +1,6 @@
 /** HTTP routes of `docs/fs-protocol.md`: `/v1/fs/...` here, `/v1/git/...` in `GitHttp.vibe`. */
 import { FsError, HubAuthError, HubCorruptionError, type FsErrorCode } from "./Errors.vibe"
-import { type FsCaller, type FsFailure, type FsPage, HubFs } from "./Fs.vibe"
+import { type FsCaller, type FsFailure, type FsFile, type FsPage, HubFs } from "./Fs.vibe"
 import { handleGitRequest } from "./GitHttp.vibe"
 import { authenticateRequest, encodeBatchResponse, type HubHttpOptions, readBoundedBodyBytes, readBoundedJsonBody } from "./HttpRequest.vibe"
 
@@ -28,6 +28,7 @@ const STATUS: Readonly<Record<FsErrorCode, number>> = {
   default_branch: 409,
   snapshot_project: 409,
   object_collision: 409,
+  parts_missing: 409,
   pack_too_large: 413,
   object_too_large: 413,
   push_too_large: 413,
@@ -161,6 +162,16 @@ function projectRoute(request: Request, call: Call, caller: FsCaller, project: s
       const { packBytes } = HubFs().limits
       return HubFs.reserve(caller, project, bodySize(request, packBytes), () => json(HubFs.uploadPack(caller, project, readBody(request, packBytes, "pack_too_large"))))
     }
+    case "POST parts": {
+      const { partBytes } = HubFs().limits
+      return HubFs.reserve(caller, project, bodySize(request, partBytes), () => json(HubFs.uploadPart(caller, project, readBody(request, partBytes, "pack_too_large"))))
+    }
+    case "POST files": {
+      const body = readJson(request)
+      const size = body["size"]
+      if (typeof size !== "number") throw invalid("size", "size must be a whole number of bytes.")
+      return json(HubFs.storeFile(caller, project, { oid: text(body, "oid"), size, parts: list(body, "parts") }))
+    }
     case "GET members": return json({ members: HubFs.listMembers(caller, project) })
     case "PUT members/:id": {
       const role = choice(readJson(request), "role", ["maintainer", "contributor", "viewer"] as const) ?? throw invalid("role", "role is maintainer, contributor or viewer.")
@@ -186,8 +197,8 @@ function projectRoute(request: Request, call: Call, caller: FsCaller, project: s
       return binary(sync(encodeBatchResponse, blobs))
     }
     case "GET blobs/:id": {
-      const blob = HubFs.readBlob(caller, project, id!)
-      return ranged(blob.bytes, call.range, { etag: `"${id}"`, "x-sfs-sha256": blob.sha256 })
+      const file = HubFs.openFile(caller, project, id!)
+      return ranged(file, call.range, { etag: `"${id}"`, "x-sfs-sha256": file.sha256 })
     }
     case "GET trees/:id": {
       const depth = call.query.get("depth") ?? "1"
@@ -229,16 +240,22 @@ function tagged(call: Call, version: string, body: unknown): Response {
   return Response.json(body, { headers })
 }
 
-function ranged(bytes: Uint8Array, range: string | null, headers: Readonly<Record<string, string>>): Response!FsError! {
-  const size = bytes.byteLength
+function ranged(file: FsFile, range: string | null, headers: Readonly<Record<string, string>>): Response!FsError! {
+  const { size } = file
   const all = { ...headers, "content-type": "application/octet-stream", "accept-ranges": "bytes", "cache-control": PRIVATE }
   const asked = range === null ? null : /^bytes=(\d*)-(\d*)$/.exec(range)
   // Anything but one plain range is ignored, as HTTP allows.
-  if (asked === null || (asked[1] === "" && asked[2] === "")) return sync((b, h) => new Response(b as Uint8Array<ArrayBuffer>, { headers: h }), bytes, all)
+  if (asked === null || (asked[1] === "" && asked[2] === "")) return streamed(file, 0, size, 200, all)
   const start = asked[1] === "" ? Math.max(0, size - Number(asked[2])) : Number(asked[1])
   const end = asked[1] === "" || asked[2] === "" ? size - 1 : Math.min(size - 1, Number(asked[2]))
   if (start > end) throw new FsError({ code: "range_not_satisfiable", message: "That range is outside the file.", details: { size } })
-  return sync((b, h, from, to, n) => new Response(b.slice(from, to + 1), { status: 206, headers: { ...h, "content-range": `bytes ${from}-${to}/${n}` } }), bytes, all, start, end, size)
+  return streamed(file, start, end + 1, 206, { ...all, "content-range": `bytes ${start}-${end}/${size}` })
+}
+
+/** The length is promised first, so a file that turns out damaged ends as a broken transfer, never as a short file. */
+function streamed(file: FsFile, start: number, end: number, status: number, headers: Readonly<Record<string, string>>): Response!! {
+  const body = end === start ? null : Stream.toReadableStream(file.read(start, end))
+  return sync((b, s, h) => new Response(b, { status: s, headers: h }), body, status, { ...headers, "content-length": String(end - start) })
 }
 
 /** What to hold of the memory budget: the size a request declares, or all it may send. */

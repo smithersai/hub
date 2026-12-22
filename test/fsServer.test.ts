@@ -16,7 +16,7 @@ afterAll(removeTempDirs)
 
 describe("uploads at once", () => {
   const setup = async () => {
-    const fs = await openFs(new Stores(), { bytesAtOnce: 400, packBytes: 100 })
+    const fs = await openFs(new Stores(), { bytesAtOnce: 400, packBytes: 100, partBytes: 50 })
     for (const actor of ["ada", "bob", "cal", "dee", "eli"]) await Effect.runPromise(fs.createProject({ actor }, { project: `${actor}/p`, requestId: "p" }))
     const gate = Deferred.makeUnsafe<void>()
     const running: Array<string> = []

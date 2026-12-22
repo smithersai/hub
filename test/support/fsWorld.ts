@@ -127,19 +127,19 @@ export function checkStores(stores: Stores): ReadonlyArray<string> {
   const usage = new Map<string, UsageRow>()
   for (const [key, row] of objects) {
     const [account, oid] = key.split("/") as [string, string]
-    const pack = stores.packs.get(`${account}/${row.pack}`)
-    if (pack === undefined) {
+    const pieces = (row.parts ?? [{ pack: row.pack, length: row.length }]).map((part) => stores.packs.get(`${account}/${part.pack}`)?.subarray(row.offset, row.offset + part.length))
+    if (pieces.includes(undefined)) {
       bad.push(`object ${oid} names a missing pack`)
       continue
     }
-    const stream = pack.subarray(row.offset, row.offset + row.length)
+    const stream = Buffer.concat(pieces as Array<Uint8Array>)
     const bytes = inflateExact(stream, row.size).data
-    if (crc32(stream) !== row.crc) bad.push(`object ${oid} has a wrong checksum`)
+    if (row.parts === undefined && crc32(stream) !== row.crc) bad.push(`object ${oid} has a wrong checksum`)
     if (hashObject(row.kind, bytes) !== oid) bad.push(`object ${oid} has other bytes`)
     if (row.data !== undefined && !Buffer.from(row.data, "base64").equals(bytes)) bad.push(`object ${oid} has a wrong inline copy`)
     if (row.in.length === 0) bad.push(`object ${oid} is in no project`)
     contents.set(key, bytes)
-    live.set(`${account}/${row.pack}`, (live.get(`${account}/${row.pack}`) ?? 0) + 1)
+    for (const id of row.parts?.map((part) => part.pack) ?? [row.pack]) live.set(`${account}/${id}`, (live.get(`${account}/${id}`) ?? 0) + 1)
     const sum = usage.get(account) ?? { uniqueBytes: 0, files: 0, metadataBytes: 0, metadataObjects: 0 }
     usage.set(account, {
       uniqueBytes: sum.uniqueBytes + row.size,

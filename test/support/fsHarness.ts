@@ -20,6 +20,7 @@ import {
   signAuthToken,
   startNodeHubServer
 } from "../../src/index.ts"
+import { sendLarge } from "./largeFile.ts"
 
 export const SECRET = "test-secret-of-32-bytes-exactly!"
 const made: Array<string> = []
@@ -182,3 +183,7 @@ export async function newProject(hub: { readonly url: string }, actor: string, p
   const made = await call(hub, actor, "POST", "/projects", { project, requestId: `make-${project}`, ...extra })
   if (made.status !== 201) throw new Error(`create ${project}: ${made.status} ${JSON.stringify(made.json)}`)
 }
+
+/** Send a file of random bytes in parts. */
+export const storeLarge = (hub: { readonly url: string }, actor: string, project: string, size: number, seed: number) =>
+  sendLarge<Reply>((method, path, body) => call(hub, actor, method, path, body), project, size, seed)

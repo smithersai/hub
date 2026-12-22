@@ -27,6 +27,10 @@ export interface FsLimits {
   readonly commitBytes: number
   readonly packInflatedBytes: number
   readonly deltaPackInflatedBytes: number
+  /** One file sent in parts. */
+  readonly fileBytes: number
+  readonly partBytes: number
+  readonly fileParts: number
   /** Request bodies and batch replies held in memory at once. Others wait. */
   readonly bytesAtOnce: number
   readonly batchBlobs: number
@@ -47,6 +51,9 @@ export const DEFAULT_FS_LIMITS: FsLimits = {
   commitBytes: 1024 * 1024,
   packInflatedBytes: 256 * 1024 * 1024,
   deltaPackInflatedBytes: 48 * 1024 * 1024,
+  fileBytes: 100 * 1024 * 1024,
+  partBytes: 8 * 1024 * 1024,
+  fileParts: 64,
   bytesAtOnce: 512 * 1024 * 1024,
   batchBlobs: 512,
   batchBytes: 16 * 1024 * 1024,
@@ -118,10 +125,18 @@ export interface CommitRow {
   readonly shallow: boolean
 }
 
+export interface FilePart {
+  readonly pack: string
+  readonly length: number
+  readonly crc: number
+}
+
 export interface ObjectRow {
   readonly kind: GitKind
   readonly size: number
   readonly sha256?: string
+  /** A large file: its zlib stream cut into pieces, each stored whole. `pack`, `offset` and `crc` are then unused. */
+  readonly parts?: ReadonlyArray<FilePart>
   readonly pack: string
   readonly offset: number
   readonly length: number
@@ -139,7 +154,11 @@ export interface PackRow {
   readonly bytes: number
   readonly live: number
   readonly at: number
+  /** The project that uploaded this as a part of a large file, and the CRC-32 it arrived with. */
+  readonly part?: { readonly project: string; readonly crc: number }
 }
+
+export const packsOf = (row: ObjectRow): ReadonlyArray<string> => row.parts?.map((part) => part.pack) ?? [row.pack]
 
 /** `uniqueBytes` counts everything stored and is what to charge; `metadataBytes` is the part in trees, commits and tags. */
 export interface UsageRow {

@@ -5,7 +5,7 @@
  * charges for it. `row.in` names the projects that hold it; every read goes
  * through a project, so an object ID alone opens nothing.
  */
-import { FsError, HubCorruptionError, type HubStorageError } from "../Errors.vibe"
+import { FsError, HubCorruptionError, HubStorageError } from "../Errors.vibe"
 import { type MetadataRow, MetadataStore } from "../MetadataStore.vibe"
 import { PackStore } from "../PackStore.vibe"
 import { sha256Hex } from "../GitFormat.ts"
@@ -18,6 +18,7 @@ import {
   type CommitRow,
   type ConflictReason,
   type FsLimits,
+  type FilePart,
   fileOf,
   groupBySize,
   isCarried,
@@ -50,6 +51,7 @@ import {
   parseTree,
   type TreeItem
 } from "./gitObject.ts"
+import { hashFile } from "./gitFile.ts"
 import { randomBytes } from "node:crypto"
 import { crc32 } from "node:zlib"
 import { copyEntries, externalBases, inflateExact, type PackedObject, type RawObject, resolveDeltas, scanPack, writePack } from "./gitPack.ts"
@@ -129,6 +131,8 @@ function verified(oid: string, row: ObjectRow, stream: Uint8Array): Uint8Array!H
 /** Verified contents, in the order asked. Nearby objects of a pack come from one read. */
 export function readObjects(place: Place, wanted: ReadonlyArray<{ oid: string; row: ObjectRow }>): Map<string, Uint8Array>!FsFailure!PackStore {
   const out = sync(() => new Map<string, Uint8Array>())
+  const large = wanted.find((item) => item.row.parts !== undefined)
+  if (large !== undefined) throw new FsError({ code: "batch_too_large", message: `File ${large.oid} is too large to read with others. Read it alone.`, details: { oid: large.oid, actual: large.row.size } })
   const packed = try((items, map, order, join, hash) => {
     const rest: Array<{ oid: string; row: ObjectRow; pack: string; offset: number; length: number }> = []
     for (const item of items) {
@@ -318,6 +322,94 @@ function storeScanned(place: Place, bytes: Uint8Array, scanned: ReadonlyArray<Pa
     yieldNow()
   }
   throw new FsError({ code: "busy", message: "Too many uploads at once. Try again." })
+}
+
+/** Store a piece of a large file. It belongs to no file, is charged to nobody, and is collected after a day unless `storeFile` uses it. */
+export function storePart(place: Place, bytes: Uint8Array): { part: string }!FsFailure!FsStores {
+  const id = sync((random) => Buffer.from(random(32)).toString("hex"), randomBytes)
+  const row: PackRow = { state: "pending", bytes: bytes.byteLength, live: 0, at: Clock.currentTimeMillis(), part: { project: place.project, crc: sync(crc32, bytes) } }
+  MetadataStore.put(NS_PACK, objectKey(place.account, id), sync((r) => JSON.stringify(r), row))
+  PackStore.put(place.account, id, bytes)
+  return { part: id }
+}
+
+/** The stored pieces of one file, each read whole and checked before it is passed on. */
+export function* streamParts(account: string, oid: string, parts: ReadonlyArray<FilePart>) {
+  for (const part of parts) {
+    const bytes = PackStore.read(account, part.pack, 0, part.length)
+    checkStream(oid, part.crc, bytes)
+    yield bytes
+  }
+}
+
+function partsMissing(parts: ReadonlyArray<string>): FsError {
+  return new FsError({ code: "parts_missing", message: `${parts.length} part${parts.length === 1 ? " is" : "s are"} not here. Upload the file again.`, details: { missing: parts } })
+}
+
+/**
+ * Make uploaded pieces one file. Its contents are inflated and hashed a small chunk at a time,
+ * and nothing names them until they match the Git ID, so an object row stays proof of its bytes.
+ */
+export function storeFile(place: Place, input: { oid: string; size: number; parts: ReadonlyArray<string> }): void!FsFailure!FsStores {
+  const key = objectKey(place.account, input.oid)
+  const partKeys = input.parts.map((id) => objectKey(place.account, id))
+  let sha256: string | undefined
+  let parts: ReadonlyArray<FilePart> = []
+  for (let attempt = 0; attempt < TRANSACTION_ATTEMPTS; attempt++) {
+    const now = Clock.currentTimeMillis()
+    const raw = MetadataStore.get(NS_OBJECT, key)
+    const held = raw === undefined ? undefined : sync((r) => JSON.parse(r) as ObjectRow, raw)
+    if (held !== undefined && held.kind !== "blob") throw new FsError({ code: "invalid_object", message: `${input.oid} is a ${held.kind}, not a file.`, details: { oid: input.oid } })
+    if (held !== undefined && raw !== undefined && held.in.includes(place.name)) {
+      // Already here, by a request whose reply was lost. Its day of grace starts again.
+      if (MetadataStore.compareAndSwap(NS_OBJECT, key, raw, sync((r) => JSON.stringify(r), { ...held, at: now }))) return
+      yieldNow()
+      continue
+    }
+    const raws = MetadataStore.getMany(NS_PACK, partKeys)
+    const rows = sync((list) => list.map((r) => (r === undefined ? undefined : (JSON.parse(r) as PackRow))), raws)
+    const gone = input.parts.filter((_, i) => rows[i]?.state !== "pending" || rows[i]?.part?.project !== place.project)
+    if (gone.length > 0) throw partsMissing(gone)
+    if (sha256 === undefined) {
+      parts = input.parts.map((pack, i) => ({ pack, length: rows[i]!.bytes, crc: rows[i]!.part!.crc }))
+      const length = parts.reduce((sum, part) => sum + part.length, 0)
+      const source = Stream.toAsyncIterable(Stream.provideContext(streamParts(place.account, input.oid, parts), Effect.context<PackStore>()))
+      const found = try(async (from, n, size, hash) => hash(from, n, size), (cause) => fileFailure(cause), source, length, input.size, hashFile)
+      if (found.oid !== input.oid) throw new FsError({ code: "invalid_object", message: `The parts are file ${found.oid}, not ${input.oid}.`, details: { oid: input.oid, actual: found.oid } })
+      sha256 = found.sha256
+    }
+    if (held !== undefined && raw !== undefined) {
+      if (held.size !== input.size || held.sha256 !== sha256) {
+        throw new FsError({ code: "object_collision", message: `Two different files share the Git ID ${input.oid}. Nothing was stored.`, details: { oid: input.oid } })
+      }
+      if (MetadataStore.compareAndSwap(NS_OBJECT, key, raw, sync((r) => JSON.stringify(r), { ...held, at: now, in: [...held.in, place.name] }))) return
+      yieldNow()
+      continue
+    }
+    const usageRaw = MetadataStore.get(NS_USAGE, place.account)
+    const row: ObjectRow = { kind: "blob", size: input.size, sha256, pack: "", offset: 0, length: 0, crc: 0, parts, in: [place.name], at: now }
+    const transaction = sync((object, objectAt, usage, account, ks, before, list, ns, add, none) => ({
+      checks: [
+        { namespace: ns.object, key: objectAt, expectedJson: undefined },
+        { namespace: ns.usage, key: account, expectedJson: usage },
+        ...ks.map((k, i) => ({ namespace: ns.pack, key: k, expectedJson: before[i] }))
+      ],
+      writes: [
+        { namespace: ns.object, key: objectAt, valueJson: JSON.stringify(object) },
+        { namespace: ns.usage, key: account, valueJson: JSON.stringify(add(usage === undefined ? none : JSON.parse(usage), object, 1)) },
+        ...ks.map((k, i) => ({ namespace: ns.pack, key: k, valueJson: JSON.stringify({ ...list[i]!, state: "stored", live: 1 }) }))
+      ]
+    }), row, key, usageRaw, place.account, partKeys, raws, rows, { object: NS_OBJECT, usage: NS_USAGE, pack: NS_PACK }, addUsage, NO_USAGE)
+    if (MetadataStore.atomic(transaction)) return
+    yieldNow()
+  }
+  throw new FsError({ code: "busy", message: "Too many uploads at once. Try again." })
+}
+
+/** Streams cross into JavaScript and back, so an error of ours comes out as itself. */
+export function fileFailure(cause: unknown): FsFailure {
+  if (cause instanceof FsError || cause instanceof HubStorageError || cause instanceof HubCorruptionError) return cause
+  return gitData(cause)
 }
 
 export function storeObjects(place: Place, objects: ReadonlyArray<RawObject>, limits: FsLimits): void!FsFailure!FsStores {
