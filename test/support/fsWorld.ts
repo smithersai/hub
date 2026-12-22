@@ -118,6 +118,12 @@ export async function openFs(stores: Stores, limits: Partial<FsLimits> = {}): Pr
   return Context.get(context, HubFs)
 }
 
+/** An object's zlib stream, from whichever packs hold it. */
+function streamOf(stores: Stores, account: string, row: ObjectRow): Uint8Array | undefined {
+  const pieces = (row.parts ?? [{ pack: row.pack, length: row.length }]).map((part) => stores.packs.get(`${account}/${part.pack}`)?.subarray(row.offset, row.offset + part.length))
+  return pieces.includes(undefined) ? undefined : Buffer.concat(pieces as Array<Uint8Array>)
+}
+
 /** Every invariant the protocol promises, from raw rows. Returns the problems found. */
 export function checkStores(stores: Stores): ReadonlyArray<string> {
   const bad: Array<string> = []
@@ -127,12 +133,11 @@ export function checkStores(stores: Stores): ReadonlyArray<string> {
   const usage = new Map<string, UsageRow>()
   for (const [key, row] of objects) {
     const [account, oid] = key.split("/") as [string, string]
-    const pieces = (row.parts ?? [{ pack: row.pack, length: row.length }]).map((part) => stores.packs.get(`${account}/${part.pack}`)?.subarray(row.offset, row.offset + part.length))
-    if (pieces.includes(undefined)) {
+    const stream = streamOf(stores, account, row)
+    if (stream === undefined) {
       bad.push(`object ${oid} names a missing pack`)
       continue
     }
-    const stream = Buffer.concat(pieces as Array<Uint8Array>)
     const bytes = inflateExact(stream, row.size).data
     if (row.parts === undefined && crc32(stream) !== row.crc) bad.push(`object ${oid} has a wrong checksum`)
     if (hashObject(row.kind, bytes) !== oid) bad.push(`object ${oid} has other bytes`)
@@ -178,6 +183,17 @@ export function checkStores(stores: Stores): ReadonlyArray<string> {
     walk(project, row.tree, "tree")
     for (const parent of row.parents) if (!commits.has(`${project}:${parent}`)) bad.push(`${project} commit ${oid} is closed but parent ${parent} is not`)
   }
+  const below = (project: string, from: string, oid: string): boolean => {
+    const seen = new Set<string>()
+    const queue = [from]
+    while (queue.length > 0) {
+      const at = queue.pop()!
+      if (at === oid) return true
+      if (!seen.has(at)) queue.push(...(commits.get(`${project}:${at}`)?.parents ?? []))
+      seen.add(at)
+    }
+    return false
+  }
   const branches = stores.parsed<BranchRow>("fs_branch")
   for (const [project, state] of stores.parsed<ProjectState>("fs_state")) {
     const mine = branches.filter(([k]) => k.startsWith(`${project}:`))
@@ -185,6 +201,8 @@ export function checkStores(stores: Stores): ReadonlyArray<string> {
     const trash = stores.parsed<TrashRow>("fs_trash", `${project}:`).filter(([, t]) => t.purging !== true).map(([, t]) => t.branch)
     for (const row of [...mine.map(([, b]) => b), ...trash]) {
       if (commits.get(`${project}:${row.head}`)?.tree !== row.tree) bad.push(`${project} ${row.name} names an unsaved commit`)
+      // Collection keeps only what heads reach, so a base outside that would be lost, or keep what was purged.
+      if (row.baseCommit !== null && !below(project, row.head, row.baseCommit)) bad.push(`${project} ${row.name} has a base that is not in its history`)
       if (row.revision > state.revision) bad.push(`${project} ${row.name} is ahead of its project`)
     }
     if (!stores.meta.has(at("repo", project))) bad.push(`${project} has state but no project`)
@@ -204,4 +222,24 @@ export function recoverable(stores: Stores, project: string): Set<string> {
     queue.push(...(commits.get(`${project}:${oid}`)?.parents ?? []))
   }
   return out
+}
+
+/** Objects a project still serves though nothing a person can get back leads to them. */
+export function strays(stores: Stores, project: string): ReadonlyArray<string> {
+  const [account, name] = project.split("/") as [string, string]
+  const objects = new Map(stores.parsed<ObjectRow>("fs_object", `${account}/`).map(([key, row]) => [key.slice(account.length + 1), row]))
+  const commits = new Map(stores.parsed<CommitRow>("fs_commit", `${project}:`))
+  const led = recoverable(stores, project)
+  const queue = [...led].map((oid) => commits.get(`${project}:${oid}`)!.tree)
+  while (queue.length > 0) {
+    const tree = queue.pop()!
+    if (led.has(tree)) continue
+    led.add(tree)
+    const row = objects.get(tree)!
+    for (const item of parseTree(inflateExact(streamOf(stores, account, row)!, row.size).data)) {
+      if (item.mode === 0o040000) queue.push(item.oid)
+      else if (item.mode !== 0o160000) led.add(item.oid)
+    }
+  }
+  return [...objects].filter(([oid, row]) => row.in.includes(name) && !led.has(oid)).map(([oid]) => oid)
 }

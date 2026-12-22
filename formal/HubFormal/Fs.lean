@@ -16,8 +16,12 @@
   `sweep` takes one object from one project, with every commit row nothing saved reaches, and
   raises the epoch. `purge` drops a trash entry. Any steps of any projects may come between.
 
+  A branch also names its base commit. That is no root, here or in the code: it is always in the
+  history of the branch's head, so F10 covers it. The tests check that it is, after every request.
+
   Not modeled: clocks (a sweep here has no grace period, which only makes it harsher), packs and
-  parts, shallow imports, roles, and the correctness of the SQL transaction itself.
+  parts, what a clone or fetch sends, shallow imports, roles, and the correctness of the SQL
+  transaction itself.
 -/
 
 namespace HubFormal.Fs

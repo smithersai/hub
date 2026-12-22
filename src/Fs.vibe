@@ -906,7 +906,13 @@ function push(
     const base = name === main ? undefined : loadBranch(project, row?.baseBranch ?? main)
     // A straight line of new commits cannot change where the branch left its base.
     const straight = forward && row !== undefined && row.baseCommit !== null && sync((r) => [...r.values()].every((c) => c.parents.length <= 1), rows)
-    const baseCommit = straight ? row.baseCommit : base === undefined ? (row?.baseCommit ?? null) : (mergeBases(project, input.head, base.head, rows)[0] ?? null)
+    const left = row?.baseCommit ?? null
+    // Always beneath the head, so it needs nobody to keep it, and a purge can take a commit this branch has left.
+    const baseCommit = straight
+      ? left
+      : base !== undefined
+        ? (mergeBases(project, input.head, base.head, rows)[0] ?? null)
+        : left !== null && isAncestor(project, left, input.head, rows) ? left : null
     const next: BranchRow = {
       name,
       head: input.head,
@@ -1439,20 +1445,14 @@ function makeMarks(place: Place): Marks {
       const heads: Array<string> = []
       scanAll(NS_BRANCH, `${project}:`, (rows) => {
         sync((list, out) => {
-          for (const item of list) {
-            const row = JSON.parse(item.valueJson) as BranchRow
-            out.push(row.head)
-            if (row.baseCommit !== null) out.push(row.baseCommit)
-          }
+          for (const item of list) out.push((JSON.parse(item.valueJson) as BranchRow).head)
         }, rows, heads)
       })
       scanAll(NS_TRASH, `${project}:`, (rows) => {
         sync((list, out) => {
           for (const item of list) {
             const { branch, purging } = JSON.parse(item.valueJson) as TrashRow
-            if (purging === true) continue
-            out.push(branch.head)
-            if (branch.baseCommit !== null) out.push(branch.baseCommit)
+            if (purging !== true) out.push(branch.head)
           }
         }, rows, heads)
       })
