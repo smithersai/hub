@@ -1,7 +1,7 @@
 /** The Hub's merge and history walks against Git's own, on random histories. */
 import * as Effect from "effect/Effect"
 import { afterAll, describe, expect, it } from "vitest"
-import { FsError } from "../src/index.ts"
+import { DEFAULT_FS_LIMITS, FsError } from "../src/index.ts"
 import { scanPack } from "../src/internal/gitPack.ts"
 import { removeTempDirs, Repo } from "./support/fsHarness.ts"
 import { Client, type Files, openFs, Stores } from "./support/fsWorld.ts"
@@ -98,7 +98,7 @@ describe("history", () => {
       const chunks: Array<Uint8Array> = []
       const { runForEach } = await import("effect/Stream")
       await run(runForEach(out.bytes, (c) => Effect.sync(() => void chunks.push(c))))
-      const scan = scanPack(Buffer.concat(chunks), { packObjects: 1e6, objectBytes: 1e9, deltaPackInflatedBytes: 1e9 })
+      const scan = scanPack(Buffer.concat(chunks), { ...DEFAULT_FS_LIMITS, packObjects: 1e6 })
       const sent = scan.objects.filter((o) => o.kind === "commit").map((o) => o.oid).sort()
       expect([seed, sent]).toEqual([seed, repo.git("rev-list", a, `^${b}`).split("\n").filter((l) => l !== "").sort()])
       for (const oid of repo.git("rev-list", "--objects", a, `^${b}`).split("\n").filter((l) => l !== "")) expect(scan.objects.some((o) => o.oid === oid.slice(0, 40))).toBe(true)

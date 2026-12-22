@@ -13,6 +13,11 @@ import { GitDataError, type GitKind, hashObject, hexOf } from "./gitObject.ts"
 export interface PackLimits {
   readonly packObjects: number
   readonly objectBytes: number
+  readonly treeBytes: number
+  readonly commitBytes: number
+  /** What a pack may inflate to in all. Bounds the time one upload takes. */
+  readonly packInflatedBytes: number
+  /** What may be inflated in memory at once: every tree and commit, and everything in a pack with deltas. */
   readonly deltaPackInflatedBytes: number
 }
 
@@ -24,6 +29,8 @@ export interface PackedObject {
   readonly sha256?: string
   readonly offset: number
   readonly length: number
+  /** CRC-32 of the zlib stream, so a copy that skips inflating still notices damage. */
+  readonly crc: number
   /** Kept for trees and commits, whose contents the Hub reads often. */
   readonly bytes?: Uint8Array
 }
@@ -69,6 +76,20 @@ export function inflateExact(bytes: Uint8Array, size: number): { readonly data: 
   }
 }
 
+function tooBig(limit: number, actual: number, what: string): GitDataError {
+  return new GitDataError("object_too_large", `A ${what} can be at most ${limit} bytes here; one is ${actual}.`, { limit, actual })
+}
+
+function tooInflated(limit: number, deltas: boolean): GitDataError {
+  return new GitDataError(
+    "pack_too_large",
+    deltas
+      ? `A pack with deltas can inflate to at most ${limit} bytes. Send smaller packs, or packs without deltas.`
+      : `A pack this size can inflate to at most ${limit} bytes. Send smaller packs.`,
+    { limit }
+  )
+}
+
 export function scanPack(pack: Uint8Array, limits: PackLimits): ScannedPack {
   if (pack.byteLength < HEADER + TRAILER || Buffer.from(pack.subarray(0, 4)).toString("latin1") !== "PACK") {
     throw invalid("body is not a Git packfile")
@@ -86,6 +107,7 @@ export function scanPack(pack: Uint8Array, limits: PackLimits): ScannedPack {
   const objects: Array<PackedObject & { start: number }> = []
   const deltas: Array<DeltaEntry> = []
   let inflated = 0
+  let kept = 0
   let at = HEADER
   for (let i = 0; i < count; i++) {
     const start = at
@@ -100,12 +122,8 @@ export function scanPack(pack: Uint8Array, limits: PackLimits): ScannedPack {
       size += (byte & 0x7f) * scale
       scale *= 128
     }
-    if (size > limits.objectBytes) {
-      throw new GitDataError("object_too_large", `A file can be at most ${limits.objectBytes} bytes; one here is ${size}.`, {
-        limit: limits.objectBytes,
-        actual: size
-      })
-    }
+    const [most, what] = type === 2 ? [limits.treeBytes, "folder"] : type === 1 || type === 4 ? [limits.commitBytes, "commit or tag"] : [limits.objectBytes, "file in a pack"]
+    if (size > most) throw tooBig(most, size, what)
     let baseAt: number | undefined
     let baseOid: string | undefined
     if (type === 6) {
@@ -125,8 +143,13 @@ export function scanPack(pack: Uint8Array, limits: PackLimits): ScannedPack {
     } else if (KIND_OF[type] === undefined) {
       throw invalid(`object type ${type} is unknown`)
     }
-    const { data, consumed } = inflateExact(pack.subarray(at, end), size)
+    // Checked against the declared size, before inflating: a few bytes can declare gigabytes.
     inflated += size
+    if (KIND_OF[type] !== "blob") kept += size
+    if ((deltas.length > 0 || type >= 6) && inflated > limits.deltaPackInflatedBytes) throw tooInflated(limits.deltaPackInflatedBytes, true)
+    if (kept > limits.deltaPackInflatedBytes) throw tooInflated(limits.deltaPackInflatedBytes, false)
+    if (inflated > limits.packInflatedBytes) throw tooInflated(limits.packInflatedBytes, false)
+    const { data, consumed } = inflateExact(pack.subarray(at, end), size)
     if (type === 6 || type === 7) {
       deltas.push({ at: start, delta: data, ...(baseAt !== undefined ? { baseAt } : {}), ...(baseOid !== undefined ? { baseOid } : {}) })
     } else {
@@ -138,12 +161,8 @@ export function scanPack(pack: Uint8Array, limits: PackLimits): ScannedPack {
         ...(kind === "blob" ? { sha256: sha256Hex(data) } : { bytes: data }),
         start,
         offset: at,
-        length: consumed
-      })
-    }
-    if (deltas.length > 0 && inflated > limits.deltaPackInflatedBytes) {
-      throw new GitDataError("pack_too_large", `A pack with deltas can inflate to at most ${limits.deltaPackInflatedBytes} bytes. Send smaller packs, or packs without deltas.`, {
-        limit: limits.deltaPackInflatedBytes
+        length: consumed,
+        crc: nodeZlib.crc32(pack.subarray(at, at + consumed))
       })
     }
     at += consumed
@@ -167,7 +186,7 @@ export function applyDelta(base: Uint8Array, delta: Uint8Array, limit: number): 
   }
   if (varint() !== base.byteLength) throw invalid("delta does not match its base")
   const size = varint()
-  if (size > limit) throw new GitDataError("object_too_large", `A file can be at most ${limit} bytes; one here is ${size}.`, { limit, actual: size })
+  if (size > limit) throw tooBig(limit, size, "file in a pack")
   const out = new Uint8Array(size)
   let written = 0
   while (at < delta.byteLength) {
@@ -210,31 +229,34 @@ export function resolveDeltas(scan: ScannedPack, external: ReadonlyMap<string, R
     byOid.set(entry.oid, object)
     total += entry.size
   }
-  let waiting = [...scan.deltas]
-  while (waiting.length > 0) {
-    const blocked: Array<DeltaEntry> = []
-    for (const entry of waiting) {
-      const base = entry.baseAt !== undefined ? byAt.get(entry.baseAt) : byOid.get(entry.baseOid!)
-      if (base === undefined) {
-        blocked.push(entry)
-        continue
-      }
+  // Each delta waits on its base, so the order of a hostile pack cannot make this quadratic.
+  const waiting = new Map<number | string, Array<DeltaEntry>>()
+  for (const entry of scan.deltas) {
+    const base = entry.baseAt ?? entry.baseOid!
+    const list = waiting.get(base)
+    if (list === undefined) waiting.set(base, [entry])
+    else list.push(entry)
+  }
+  let left = scan.deltas.length
+  const ready: Array<readonly [number | string, RawObject]> = [...byOid, ...byAt]
+  while (ready.length > 0) {
+    const [key, base] = ready.pop()!
+    const list = waiting.get(key)
+    if (list === undefined) continue
+    waiting.delete(key)
+    for (const entry of list) {
       const bytes = applyDelta(base.bytes, entry.delta, limits.objectBytes)
       total += bytes.byteLength
-      if (total > limits.deltaPackInflatedBytes) {
-        throw new GitDataError("pack_too_large", `A pack with deltas can inflate to at most ${limits.deltaPackInflatedBytes} bytes. Send smaller packs, or packs without deltas.`, {
-          limit: limits.deltaPackInflatedBytes
-        })
-      }
+      if (total > limits.deltaPackInflatedBytes) throw tooInflated(limits.deltaPackInflatedBytes, true)
+      left -= 1
       const object = { kind: base.kind, bytes }
       byAt.set(entry.at, object)
-      byOid.set(hashObject(base.kind, bytes), object)
+      ready.push([entry.at, object], [hashObject(base.kind, bytes), object])
     }
-    if (blocked.length === waiting.length) {
-      const oid = blocked.find((d) => d.baseOid !== undefined)?.baseOid
-      throw new GitDataError("invalid_pack", "A delta's base object is in neither the pack nor this project.", oid !== undefined ? { oid } : {})
-    }
-    waiting = blocked
+  }
+  if (left > 0) {
+    const oid = [...waiting.keys()].find((key) => typeof key === "string")
+    throw new GitDataError("invalid_pack", "A delta's base object is in neither the pack nor this project.", oid !== undefined ? { oid } : {})
   }
   return [...byAt.values()]
 }

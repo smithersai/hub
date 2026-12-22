@@ -156,6 +156,10 @@ export function storePack(place: Place, upload: Uint8Array, limits: FsLimits): {
   if (scan.deltas.length > 0) {
     const external = externalBases(scan)
     const rows = loadRows(place, external)
+    const inflated = sync((r) => [...r.values()].reduce((sum, row) => sum + row.size, 0), rows)
+    if (inflated > limits.deltaPackInflatedBytes) {
+      throw new FsError({ code: "pack_too_large", message: "This pack has deltas against files too large to rebuild here. Send it without deltas.", details: { limit: limits.deltaPackInflatedBytes, actual: inflated } })
+    }
     const bases = readObjects(place, [...rows].map(([oid, row]) => ({ oid, row })))
     const raw = sync((map, r) => new Map([...map].map(([oid, b]) => [oid, { kind: r.get(oid)!.kind, bytes: b } as RawObject])), bases, rows)
     const whole = try(resolveDeltas, gitData, scan, raw, limits)

@@ -1,11 +1,11 @@
-import { randomBytes } from "node:crypto"
+import { createHash, randomBytes } from "node:crypto"
 import { deflateSync } from "node:zlib"
 import { DatabaseSync } from "node:sqlite"
 import * as nodePath from "node:path"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import { afterAll, describe, expect, it } from "vitest"
-import { type DurableSqlStorage, makeDurableSqlExecutor, MetadataStore, MetadataStoreMemory, MetadataStoreSql, MetadataStoreSqlite, PackStore, PackStoreDisk, PackStoreMemory, PackStoreR2 } from "../src/index.ts"
+import { DEFAULT_FS_LIMITS, type DurableSqlStorage, makeDurableSqlExecutor, MetadataStore, MetadataStoreMemory, MetadataStoreSql, MetadataStoreSqlite, PackStore, PackStoreDisk, PackStoreMemory, PackStoreR2 } from "../src/index.ts"
 import { CommitQueue, coalesce, mergeStep } from "../src/internal/fsModel.ts"
 import { compareBytes, encodeTree, GitDataError, hashObject, isBranchName, parseCommit, parseTree } from "../src/internal/gitObject.ts"
 import { applyDelta, entryHeader, externalBases, packHeader, type RawObject, resolveDeltas, scanPack, writePack } from "../src/internal/gitPack.ts"
@@ -14,7 +14,7 @@ import { removeTempDirs, Repo, tempDir } from "./support/fsHarness.ts"
 import { rng } from "./support/random.ts"
 
 afterAll(removeTempDirs)
-const limits = { packObjects: 1000, objectBytes: 1 << 20, deltaPackInflatedBytes: 1 << 22 }
+const limits = { ...DEFAULT_FS_LIMITS, packObjects: 1_000, objectBytes: 1 << 24 }
 const codeOf = (run: () => unknown): string => {
   try {
     run()
@@ -101,10 +101,50 @@ describe("Git packs", () => {
     expect(codeOf(() => scanPack(writePack([blob(1), blob(2)]), { ...limits, packObjects: 2 }))).toBe("ok")
     expect(codeOf(() => scanPack(writePack([blob(1), blob(2)]), { ...limits, packObjects: 1 }))).toBe("pack_too_large")
   })
+  /** A small pack that would inflate to `count` objects of `size` zeros. */
+  const bomb = (kind: "tree" | "blob" | "commit", count: number, size: number): Buffer => {
+    const stream = deflateSync(Buffer.alloc(size), { level: 9 })
+    const body = Buffer.concat([packHeader(count), ...Array.from({ length: count }, () => [entryHeader(kind, size), stream]).flat()])
+    return Buffer.concat([body, createHash("sha1").update(body).digest()])
+  }
+  it("refuses trees, commits or files that inflate past their share, before inflating the one that does", () => {
+    const limits = { ...DEFAULT_FS_LIMITS, treeBytes: 100_000, commitBytes: 100_000, objectBytes: 100_000, deltaPackInflatedBytes: 300_000, packInflatedBytes: 500_000 }
+    // Zeros are no tree, so a pack within bounds is refused only later, by the parser.
+    expect(scanPack(bomb("tree", 3, 100_000), limits).objects).toHaveLength(3)
+    expect(codeOf(() => scanPack(bomb("tree", 4, 100_000), limits))).toBe("pack_too_large")
+    expect(codeOf(() => scanPack(bomb("commit", 4, 100_000), limits))).toBe("pack_too_large")
+    expect(scanPack(bomb("blob", 5, 100_000), limits).objects).toHaveLength(5)
+    expect(codeOf(() => scanPack(bomb("blob", 6, 100_000), limits))).toBe("pack_too_large")
+    for (const kind of ["tree", "blob", "commit"] as const) expect(codeOf(() => scanPack(bomb(kind, 1, 100_001), limits))).toBe("object_too_large")
+  })
+  it("holds no more than the documented 48 MiB of trees, and stops a file bomb within seconds", () => {
+    const { deltaPackInflatedBytes, objectBytes, packBytes, packInflatedBytes, treeBytes } = DEFAULT_FS_LIMITS
+    expect(codeOf(() => scanPack(bomb("tree", 24, treeBytes), DEFAULT_FS_LIMITS))).toBe("pack_too_large")
+    const most = scanPack(bomb("tree", 6, 8 << 20), DEFAULT_FS_LIMITS)
+    expect(most.objects.reduce((sum, o) => sum + (o.bytes?.byteLength ?? 0), 0)).toBe(deltaPackInflatedBytes)
+    const pack = bomb("blob", Math.floor(packBytes / 33_000), objectBytes)
+    expect(pack.byteLength).toBeGreaterThan(packBytes / 2)
+    const start = performance.now()
+    expect(codeOf(() => scanPack(pack, DEFAULT_FS_LIMITS))).toBe("pack_too_large")
+    expect(packInflatedBytes).toBe(256 << 20)
+    expect(performance.now() - start).toBeLessThan(5_000)
+  })
+  it("resolves a long delta chain in time that grows with its length, not its square", () => {
+    const repo = new Repo()
+    const lines = Array.from({ length: 60 }, (_, i) => `line ${i} ${i * 7919}`)
+    const ids: Array<string> = []
+    for (let i = 0; i < 400; i++) {
+      lines[i % 60] = `edit ${i}`
+      ids.push(repo.gitBytes(["hash-object", "-w", "--stdin"], lines.join("\n")).toString().trim())
+    }
+    const pack = repo.gitBytes(["pack-objects", "--stdout", "-q", "--window=250", "--depth=4000"], `${ids.join("\n")}\n`)
+    const scan = scanPack(pack, DEFAULT_FS_LIMITS)
+    expect(scan.deltas.length).toBeGreaterThan(300)
+    expect(resolveDeltas(scan, new Map(), DEFAULT_FS_LIMITS)).toHaveLength(400)
+  })
   it("refuses an object that inflates past its declared size", () => {
     const bomb = deflateSync(new Uint8Array(50_000_000))
     const body = Buffer.concat([packHeader(1), entryHeader("blob", 10), bomb])
-    const { createHash } = process.getBuiltinModule("node:crypto")
     expect(codeOf(() => scanPack(Buffer.concat([body, createHash("sha1").update(body).digest()]), limits))).toBe("invalid_pack")
   })
   it("never fails except with a typed error on mutated packs and deltas", () => {
@@ -112,7 +152,6 @@ describe("Git packs", () => {
     const repo = new Repo()
     const head = repo.commit({ a: "x".repeat(500), b: "y" })
     const good = repo.pack(head)
-    const { createHash } = process.getBuiltinModule("node:crypto")
     for (let i = 0; i < 4_000; i++) {
       const bad = Buffer.from(good.subarray(0, random.int(3) === 0 ? random.int(good.length) + 1 : good.length))
       for (let k = 0; k <= random.int(3); k++) bad[random.int(bad.length)] = random.int(256)

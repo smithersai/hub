@@ -19,6 +19,9 @@ export interface FsLimits {
   readonly packBytes: number
   readonly packObjects: number
   readonly objectBytes: number
+  readonly treeBytes: number
+  readonly commitBytes: number
+  readonly packInflatedBytes: number
   readonly deltaPackInflatedBytes: number
   readonly batchBlobs: number
   readonly batchBytes: number
@@ -34,6 +37,9 @@ export const DEFAULT_FS_LIMITS: FsLimits = {
   packBytes: 32 * 1024 * 1024,
   packObjects: 20_000,
   objectBytes: 32 * 1024 * 1024,
+  treeBytes: 32 * 1024 * 1024,
+  commitBytes: 1024 * 1024,
+  packInflatedBytes: 256 * 1024 * 1024,
   deltaPackInflatedBytes: 48 * 1024 * 1024,
   batchBlobs: 512,
   batchBytes: 16 * 1024 * 1024,
