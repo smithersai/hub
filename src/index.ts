@@ -1,4 +1,5 @@
 export * from "./Auth.ts"
+export * from "./CloudflareObjects.ts"
 export * from "./CloudflareWorker.vibe"
 export * from "./Errors.vibe"
 export * from "./Fs.vibe"

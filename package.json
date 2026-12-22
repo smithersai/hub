@@ -85,6 +85,10 @@
       "types": "./dist/esm/PackageStore.d.ts",
       "import": "./dist/esm/PackageStore.js"
     },
+    "./CloudflareObjects": {
+      "types": "./dist/esm/CloudflareObjects.d.ts",
+      "import": "./dist/esm/CloudflareObjects.js"
+    },
     "./CloudflareWorker": {
       "types": "./dist/esm/CloudflareWorker.d.ts",
       "import": "./dist/esm/CloudflareWorker.js"

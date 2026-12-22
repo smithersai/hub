@@ -8,7 +8,7 @@ import * as Deferred from "effect/Deferred"
 import * as Effect from "effect/Effect"
 import * as Fiber from "effect/Fiber"
 import { afterAll, describe, expect, it } from "vitest"
-import { Hub, HubFs, PackStore, PackStoreDisk, startNodeHubServer } from "../src/index.ts"
+import { DEFAULT_FS_LIMITS, Hub, HubFs, PackStore, PackStoreDisk, startNodeHubServer, WORKER_FS_LIMITS, workerFsLimits } from "../src/index.ts"
 import { openHubSqlite } from "../src/internal/sqlite.ts"
 import { call, newProject, removeTempDirs, Repo, save, SECRET, startHub, tempDir, token } from "./support/fsHarness.ts"
 import { openFs, Stores } from "./support/fsWorld.ts"
@@ -115,6 +115,13 @@ describe("a bug inside", () => {
     expect(await ask("/v1/repos")).toEqual([500, null, { error }])
     await server.close()
     await real.close()
+  })
+})
+
+describe("the limits of a Worker", () => {
+  it("stay in force beside the ones a deployment changes", () => {
+    expect(workerFsLimits({ packBytes: 8 << 20 })).toEqual({ ...WORKER_FS_LIMITS, packBytes: 8 << 20 })
+    for (const [name, value] of Object.entries(WORKER_FS_LIMITS)) expect([name, value <= DEFAULT_FS_LIMITS[name as keyof typeof WORKER_FS_LIMITS]]).toEqual([name, true])
   })
 })
 

@@ -19,15 +19,26 @@ const PUT = "INSERT INTO hub_kv (ns, k, v) VALUES (?, ?, ?) ON CONFLICT(ns, k) D
 export function makeDurableSqlExecutor(storage: DurableSqlStorage): SqlExecutor {
   const { sql } = storage
   // WITHOUT ROWID: a new key bills one row written, not a table row plus an index row.
-  sql.exec("CREATE TABLE IF NOT EXISTS hub_kv (ns TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, PRIMARY KEY (ns, k)) WITHOUT ROWID")
+  // Created by the first write, so reading an object that holds nothing leaves it holding nothing.
+  let ready = sql.exec("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'hub_kv'").toArray().length > 0
+  const create = (): void => {
+    if (ready) return
+    sql.exec("CREATE TABLE IF NOT EXISTS hub_kv (ns TEXT NOT NULL, k TEXT NOT NULL, v TEXT NOT NULL, PRIMARY KEY (ns, k)) WITHOUT ROWID")
+    ready = true
+  }
+  const query = (text: string, ...bindings: Array<unknown>): Array<Record<string, unknown>> => (ready ? sql.exec(text, ...bindings).toArray() : [])
+  const set = (ns: string, key: string, value: string): void => {
+    create()
+    sql.exec(PUT, ns, key, value)
+  }
   const read = (ns: string, key: string): string | undefined => {
-    const row = sql.exec("SELECT v FROM hub_kv WHERE ns = ? AND k = ?", ns, key).toArray()[0]
+    const row = query("SELECT v FROM hub_kv WHERE ns = ? AND k = ?", ns, key)[0]
     return row === undefined ? undefined : String(row["v"])
   }
   const swap = (ns: string, key: string, expected: string | undefined, next: string): boolean =>
     storage.transactionSync(() => {
       if (read(ns, key) !== expected) return false
-      sql.exec(PUT, ns, key, next)
+      set(ns, key, next)
       return true
     })
   return {
@@ -38,7 +49,7 @@ export function makeDurableSqlExecutor(storage: DurableSqlStorage): SqlExecutor 
       return keys.map((key) => read(ns, key))
     },
     async put(ns, key, value) {
-      sql.exec(PUT, ns, key, value)
+      set(ns, key, value)
     },
     async createIfAbsent(ns, key, value) {
       return swap(ns, key, undefined, value)
@@ -47,32 +58,28 @@ export function makeDurableSqlExecutor(storage: DurableSqlStorage): SqlExecutor 
       return swap(ns, key, expected, next)
     },
     async del(ns, key) {
-      sql.exec("DELETE FROM hub_kv WHERE ns = ? AND k = ?", ns, key)
+      query("DELETE FROM hub_kv WHERE ns = ? AND k = ?", ns, key)
     },
     async list(ns, prefix = "") {
-      return sql
-        .exec("SELECT v FROM hub_kv WHERE ns = ? AND substr(k, 1, length(?)) = ? ORDER BY k", ns, prefix, prefix)
-        .toArray()
+      return query("SELECT v FROM hub_kv WHERE ns = ? AND substr(k, 1, length(?)) = ? ORDER BY k", ns, prefix, prefix)
         .map((row) => String(row["v"]))
     },
     async scan(ns, range) {
       const inside = range.after !== undefined && range.after >= range.prefix
-      return sql
-        .exec(
+      return query(
           `SELECT k, v FROM hub_kv WHERE ns = ? AND k ${inside ? ">" : ">="} ? AND k < ? ORDER BY k LIMIT ?`,
           ns,
           inside ? range.after : range.prefix,
           scanEnd(range.prefix),
           range.limit
         )
-        .toArray()
         .map((row) => ({ key: String(row["k"]), valueJson: String(row["v"]) }))
     },
     async atomic(transaction) {
       return storage.transactionSync(() => {
         for (const check of transaction.checks) if (read(check.namespace, check.key) !== check.expectedJson) return false
-        for (const row of transaction.writes) sql.exec(PUT, row.namespace, row.key, row.valueJson)
-        for (const row of transaction.deletes ?? []) sql.exec("DELETE FROM hub_kv WHERE ns = ? AND k = ?", row.namespace, row.key)
+        for (const row of transaction.writes) set(row.namespace, row.key, row.valueJson)
+        for (const row of transaction.deletes ?? []) query("DELETE FROM hub_kv WHERE ns = ? AND k = ?", row.namespace, row.key)
         return true
       })
     }
