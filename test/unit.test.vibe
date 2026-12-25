@@ -1191,4 +1191,55 @@ describe("@smithers/hub unit & security suite", () => {
     expect(cliChecks.badPortRes.status).not.toBe(0)
     expect(cliChecks.unknownFlagRes.status).not.toBe(0)
   })
+
+  it.live("answers a malformed sandbox mount with 400 and the shape it needs, on every metadata store", () => {
+    const tmpDir = sync(() => nodeFs.mkdtempSync(nodePath.join(nodeOs.tmpdir(), "hub-mounts-")))
+    try {
+      const sqlite = MetadataStoreSqlite(sync((d) => nodePath.join(d, "meta.db"), tmpDir))
+      for (const metadata of [MetadataStoreMemory, sqlite]) {
+        provide HubLive.pipe(Layer.provide(Layer.mergeAll(ObjectStoreMemory(), metadata))) {
+          Hub.createRepo({ actor: "ada", org: "acme", name: "app" })
+          const cases: ReadonlyArray<readonly [mounts: ReadonlyArray<unknown>, status: number]> = [
+            [[{ repo: "acme/app", path: "/work" }], 400],
+            [[{}], 400],
+            [["acme/app"], 400],
+            [[null], 400],
+            [[{ repoId: 7 }], 400],
+            [[{ repoId: "acme/app", ref: 7 }], 400],
+            [[{ repoId: "acme/app" }, null], 400],
+            // What worked before still works, a null ref included
+            [[], 201],
+            [[{ repoId: "acme/app" }], 201],
+            [[{ repoId: "acme/app", ref: null }], 201],
+            [[{ repoId: "acme/app", ref: "main" }], 201]
+          ]
+          for (const [mounts, status] of cases) {
+            const request = sync(
+              (body) =>
+                new Request("https://hub.smithers.sh/v1/sandboxes", {
+                  method: "POST",
+                  headers: { "x-smithers-actor": "ada", "content-type": "application/json" },
+                  body
+                }),
+              JSON.stringify({ mounts })
+            )
+            const response = handleHubRequest(request, { allowUnsignedDevActor: true })
+            const reply = try(
+              async (r) => (await r.json()) as { error?: string; tag?: string },
+              (cause) => new HubStorageError({ operation: "test.mounts", message: String(cause), cause }),
+              response
+            )
+            expect({ mounts, status: response.status, tag: reply.tag }).toEqual({
+              mounts,
+              status,
+              tag: status === 400 ? "HubInvalidInputError" : undefined
+            })
+            if (status === 400) expect(reply.error).toContain("repoId")
+          }
+        }
+      }
+    } finally {
+      sync((d) => nodeFs.rmSync(d, { recursive: true, force: true }), tmpDir)
+    }
+  })
 })

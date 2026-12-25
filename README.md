@@ -69,6 +69,29 @@ node ./bin/hub-server.mjs --dir ./.hub-data --port 7780 --dev-unsigned
 
 Run `node ./bin/hub-server.mjs --help` for all CLI flags (`--dir`, `--port`, `--host`, `--secret`, `--dev-unsigned`).
 
+### Create a Repository and Fork a Sandbox
+
+`/v1/repos` and `/v1/sandboxes` work on a repository that exists already. No HTTP route creates one, and they refuse a Git project made with `POST /v1/fs/projects`. Create it with the library, in the daemon's `--dir`. The daemon can stay up. `visibility` is `public` unless you say otherwise.
+
+```bash
+node --input-type=module -e '
+import { Effect, Layer } from "effect"
+import { Hub, HubLive, MetadataStoreSqlite, ObjectStoreDisk } from "@smithers/hub"
+
+const stores = Layer.mergeAll(ObjectStoreDisk("./.hub-data/objects"), MetadataStoreSqlite("./.hub-data/meta.db"))
+const createRepo = Effect.gen(function* () {
+  const hub = yield* Hub
+  return yield* hub.createRepo({ actor: "ada", org: "acme", name: "app", visibility: "private" })
+})
+console.log(await Effect.runPromise(Effect.provide(createRepo, HubLive.pipe(Layer.provide(stores)))))
+'
+
+# Against the --dev-unsigned daemon
+curl -H 'x-smithers-actor: ada' http://127.0.0.1:7780/v1/sandboxes \
+  -d '{ "sandboxId": "demo", "mounts": [{ "repoId": "acme/app", "ref": "main" }] }'
+curl -H 'x-smithers-actor: ada' -X POST http://127.0.0.1:7780/v1/sandboxes/demo/fork
+```
+
 ### HTTP API Routes
 
 | Method & Path | Description |
@@ -87,7 +110,7 @@ Run `node ./bin/hub-server.mjs --help` for all CLI flags (`--dir`, `--port`, `--
 | `GET /v1/blobs/:sha256` | Fetch authorized blob bytes (`private, no-store`) |
 | `PUT /v1/blobs/:sha256` | Upload blob bytes (use `auto` to derive digest) |
 | `POST /v1/blobs/batch` | Binary `BCH1` batch blob prefetch (max 128 blobs / 32 MiB) |
-| `POST /v1/sandboxes` | Create a sandbox with repo mounts |
+| `POST /v1/sandboxes` | Create a sandbox with repo mounts: `{ sandboxId?, mounts?: [{ repoId, ref? }] }` |
 | `GET /v1/sandboxes/:id` | Fetch sandbox state (mounts, generation, overlay) |
 | `POST /v1/sandboxes/:id/fork` | O(1) sandbox fork with automatic writable stack refs |
 | `PUT /v1/sandboxes/:id/overlay` | CAS-guarded durable overlay checkpoint |
