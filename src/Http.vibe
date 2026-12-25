@@ -44,6 +44,13 @@ function errorToStatus(e: HubError): number {
   }
 }
 
+/** An unchecked mount would be looked up as the repository `undefined`, which each store answers in its own way. */
+function isMountRequest(value: unknown): boolean {
+  if (value === null || typeof value !== "object") return false
+  const { repoId, ref } = value as { repoId?: unknown; ref?: unknown }
+  return typeof repoId === "string" && (ref === undefined || ref === null || typeof ref === "string")
+}
+
 /** `/v1/fs` and `/v1/git` answer when a `HubFs` is in context, and are unknown routes otherwise. */
 export function handleHubRequest(request: Request, options: HubHttpOptions = {}): Response!!Hub {
   if (sync(isFsPath, request.url)) {
@@ -331,13 +338,16 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
     // POST /v1/sandboxes
     if (method === "POST" && segments[0] === "v1" && segments[1] === "sandboxes" && segments.length === 2) {
       const rawBody = readBoundedJsonBody(request, maxBodyBytes, "http.createSandbox.json", true)
-      const body = sync((b) => {
+      const body = sync((b, isMount) => {
         if (b.sandboxId !== undefined && typeof b.sandboxId !== "string") return undefined
-        if (b.mounts !== undefined && !Array.isArray(b.mounts)) return undefined
+        if (b.mounts !== undefined && !(Array.isArray(b.mounts) && b.mounts.every(isMount))) return undefined
         return b as { sandboxId?: string; mounts?: ReadonlyArray<{ repoId: string; ref?: string }> }
-      }, rawBody)
+      }, rawBody, isMountRequest)
       if (body === undefined) {
-        throw new HubInvalidInputError({ field: "body", message: "invalid createSandbox body" })
+        throw new HubInvalidInputError({
+          field: "body",
+          message: "createSandbox body takes an optional string sandboxId and an optional mounts array of { repoId, ref? } with string values"
+        })
       }
       const sbx = Hub.createSandbox({
         actor,
