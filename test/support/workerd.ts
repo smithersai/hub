@@ -1,15 +1,22 @@
 /**
  * The Hub inside workerd, the open-source Workers runtime, with real SQLite-backed
- * Durable Objects and Miniflare's R2. It proves the code runs there. It does not enforce
- * Cloudflare's memory or CPU limits, so it says nothing about capacity.
+ * Durable Objects and workerd's own R2, both on disk. It proves the code runs there. It does
+ * not enforce Cloudflare's memory or CPU limits, so it says nothing about capacity.
  */
-import { execFileSync } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
+import { once } from "node:events"
+import * as nodeFs from "node:fs"
+import { createRequire } from "node:module"
 import * as nodePath from "node:path"
-import { build } from "esbuild"
-import { Miniflare } from "miniflare"
+import { createInterface } from "node:readline"
+import type { Readable } from "node:stream"
+import { build } from "vite"
 import type { FsLimits } from "../../src/index.ts"
+import { tempDir } from "./fsHarness.ts"
 
 const root = nodePath.resolve(import.meta.dirname, "../..")
+// The native program. `node_modules/.bin/workerd` is a script that starts it, and a kill stops only the script.
+const workerd: string = createRequire(import.meta.url)("workerd").default
 // Beside `node_modules`, so imports resolve, and apart from `dist`, which other suites run.
 const compiled = nodePath.join(root, "node_modules/.cache/hub-workerd")
 
@@ -121,45 +128,70 @@ async function watchMemory(address: string): Promise<MemoryWatch> {
   }
 }
 
+/** Run `wrangler.json` of `dir` on free local ports, and keep what it stores in `dir`. */
+async function serve(dir: string): Promise<{ readonly url: string; readonly inspector: string; close(): Promise<void> }> {
+  // R2 needs `--experimental`. Descriptor 3 says, one JSON line each, which ports workerd got.
+  const args = ["serve", "wrangler.json", "--experimental", "--data-dir=state", "--socket-addr=http=127.0.0.1:0", "--inspector-addr=127.0.0.1:0", "--control-fd=3"]
+  const child = spawn(workerd, args, { cwd: dir, stdio: ["ignore", "inherit", "inherit", "pipe"] })
+  const kill = (): void => void child.kill("SIGKILL")
+  process.once("exit", kill)
+  const exited = once(child, "exit").finally(() => process.off("exit", kill))
+  const failed = exited.then(([code, signal]): never => {
+    throw new Error(`workerd stopped before it was ready: ${code ?? signal}`)
+  })
+  const ready = async (): Promise<{ readonly url: string; readonly inspector: string }> => {
+    const ports = new Map<string, number>()
+    for await (const line of createInterface({ input: child.stdio[3] as Readable })) {
+      const said = JSON.parse(line) as { readonly event: string; readonly port: number }
+      ports.set(said.event, said.port)
+      const [http, inspector] = [ports.get("listen"), ports.get("listen-inspector")]
+      if (http !== undefined && inspector !== undefined) return { url: `http://127.0.0.1:${http}`, inspector: `http://127.0.0.1:${inspector}` }
+    }
+    return failed
+  }
+  const close = async (): Promise<void> => {
+    kill()
+    await exited
+  }
+  return { ...(await Promise.race([ready(), failed])), close }
+}
+
 export async function startWorkerd(secret: string, settings: { readonly FS_LIMITS?: Partial<FsLimits>; readonly COLLECT_EVERY_MS?: number } = {}): Promise<{ readonly url: string; memory(): Promise<MemoryWatch>; close(): Promise<void> }> {
   execFileSync(nodePath.join(root, "node_modules/.bin/vibelang"), ["-p", "tsconfig.json", "--outDir", compiled], { cwd: root })
-  const bundle = await build({
-    stdin: { contents: source(settings), resolveDir: root, loader: "js" },
-    bundle: true,
-    write: false,
-    format: "esm",
-    platform: "node",
-    conditions: ["workerd", "worker", "import"],
-    external: ["cloudflare:*", "node:*"]
+  const dir = tempDir()
+  nodeFs.writeFileSync(nodePath.join(dir, "entry.js"), source(settings))
+  await build({
+    root: dir,
+    configFile: false,
+    logLevel: "warn",
+    ssr: { target: "webworker", noExternal: true, resolve: { conditions: ["workerd", "worker", "import"] } },
+    build: {
+      ssr: "entry.js",
+      outDir: "bundle",
+      emptyOutDir: false,
+      minify: false,
+      target: "esnext",
+      rolldownOptions: { external: [/^(cloudflare|node):/], output: { entryFileNames: "worker.js", codeSplitting: false } }
+    }
   })
-  const miniflare = new Miniflare({
-    host: "127.0.0.1",
-    port: 0,
-    inspectorPort: 0,
-    workers: [{
-      config: {
-        name: "hub",
-        compatibilityDate: "2026-10-01",
-        compatibilityFlags: ["nodejs_compat"],
-        manifest: { mainModule: "worker.js", modules: { "worker.js": { type: "esm", contents: bundle.outputFiles[0]!.text } } },
-        env: {
-          HUB_ACCOUNTS: { type: "durable-object", worker: "hub", exportName: "HubAccount" },
-          HUB_DIRECTORY: { type: "durable-object", worker: "hub", exportName: "HubDirectory" },
-          BUCKET: { type: "r2", name: "packs" },
-          SECRET: { type: "text", value: secret }
-        },
-        exports: { HubAccount: { type: "durable-object", storage: "sqlite" }, HubDirectory: { type: "durable-object", storage: "sqlite" } }
-      }
-    }]
-  })
-  const url = await miniflare.ready
-  const inspector = await miniflare.getInspectorURL()
-  const targets = (await (await fetch(new URL("/json", inspector.toString().replace(/^ws/, "http")))).json()) as Array<{ readonly id: string; readonly webSocketDebuggerUrl: string }>
-  const target = targets.find((t) => t.id.endsWith("hub"))
+  nodeFs.writeFileSync(nodePath.join(dir, "wrangler.json"), JSON.stringify({
+    name: "hub",
+    main: "bundle/worker.js",
+    no_bundle: true,
+    // From 2026-08-04 on, a compatibility date includes `nodejs_compat`.
+    compatibility_date: "2026-10-01",
+    vars: { SECRET: secret },
+    durable_objects: { bindings: [{ name: "HUB_ACCOUNTS", class_name: "HubAccount" }, { name: "HUB_DIRECTORY", class_name: "HubDirectory" }] },
+    exports: { HubAccount: { type: "durable-object", storage: "sqlite" }, HubDirectory: { type: "durable-object", storage: "sqlite" } },
+    r2_buckets: [{ binding: "BUCKET", bucket_name: "packs" }]
+  }))
+  const server = await serve(dir)
+  const targets = (await (await fetch(`${server.inspector}/json`)).json()) as Array<{ readonly id: string; readonly webSocketDebuggerUrl: string }>
+  const target = targets.find((t) => t.id === "hub")
   if (target === undefined) throw new Error(`no isolate called hub: ${JSON.stringify(targets)}`)
   return {
-    url: url.toString().replace(/\/$/, ""),
+    url: server.url,
     memory: () => watchMemory(target.webSocketDebuggerUrl),
-    close: () => miniflare.dispose()
+    close: server.close
   }
 }
