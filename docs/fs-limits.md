@@ -3,7 +3,7 @@
 Measured 2026-12-21 on an Apple-silicon Mac, Node 26.10.0, SQLite and disk with
 fsync. **Nothing here has been measured on Cloudflare Workers.** The code also runs in
 local `workerd` with one real SQLite Durable Object per account, a directory object and
-Miniflare's R2 (`test/fsWorkerd.test.ts`), which enforces neither the 128 MB memory
+workerd's own R2 (`test/fsWorkerd.test.ts`), which enforces neither the 128 MB memory
 limit nor CPU limits.
 
 Raw results: [`bench/results/2026-12-21/`](../bench/results/2026-12-21/). Method:
