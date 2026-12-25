@@ -1412,7 +1412,7 @@ function exportPack(
   frontier = input.want
   for (let level = 1; frontier.length > 0; level++) {
     const rows = loadCommits(project, frontier)
-    frontier = sync((found, all, have, done, edges, last, bounded) => {
+    frontier = sync((found, all, have, stops, done, edges, last, bounded) => {
       const next = new Set<string>()
       for (const [oid, row] of found) {
         done.add(oid)
@@ -1420,10 +1420,11 @@ function exportPack(
         // What the receiver holds needs no walk, unless a depth moves its history's edge.
         else if (!bounded) continue
         if (row.shallow || (last && row.parents.length > 0)) edges.push(oid)
-        if (!last) for (const p of row.parents) if (!done.has(p)) next.add(p)
+        // Without a depth the receiver keeps its edges, so the walk ends at them too.
+        if (!last && (bounded || !stops.has(oid))) for (const p of row.parents) if (!done.has(p)) next.add(p)
       }
       return [...next]
-    }, rows, send, held, visited, shallow, input.depth !== undefined && level >= input.depth, input.depth !== undefined)
+    }, rows, send, held, cut, visited, shallow, input.depth !== undefined && level >= input.depth, input.depth !== undefined)
   }
   // Every tree of a commit the receiver holds is held too; only differences from a sent commit's parent travel.
   // Parents go first: a folder is walked once, so what it is compared with must have been walked before it.
@@ -1456,7 +1457,7 @@ function exportPack(
     place,
     objects: small.length + large.length,
     shallow: shallow.filter((oid) => !cut.has(oid)),
-    unshallow: [...cut].filter((oid) => visited.has(oid) && !shallow.includes(oid)),
+    unshallow: input.depth === undefined ? [] : [...cut].filter((oid) => visited.has(oid) && !shallow.includes(oid)),
     items: { small: sync((all, order) => all.sort(order), small, byPosition), large }
   }
 }

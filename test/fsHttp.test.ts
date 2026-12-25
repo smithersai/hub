@@ -406,6 +406,46 @@ describe("Git clients", () => {
     expect(clone.git("rev-list", "--count", "HEAD")).toBe("6")
     expect(clone.try("fsck", "--full").out).not.toContain("missing")
   })
+  it("fetches into a shallow clone without a depth", async () => {
+    const { project, repo, first } = await seeded()
+    const edge = repo.commit({ i: "0" })
+    await save(hub, "ada", project, "main", repo, first, edge)
+    const clone = new Repo(tempDir())
+    expect((await clone.net("clone", "-q", "--depth=1", remote(project), ".")).status).toBe(0)
+    let head = edge
+    const added: Array<string> = []
+    for (let i = 1; i < 3; i++) {
+      const next = repo.commit({ i: String(i) })
+      await save(hub, "ada", project, "main", repo, head, next)
+      head = next
+      added.unshift(next)
+      expect(await clone.net("fetch", "-q")).toEqual({ status: 0, out: "" })
+      expect(clone.git("rev-list", "origin/main").split("\n")).toEqual([...added, edge])
+    }
+    expect(clone.git("rev-parse", "--is-shallow-repository")).toBe("true")
+    expect(clone.try("fsck", "--full").status).toBe(0)
+    expect((await clone.net("fetch", "-q", "--unshallow")).status).toBe(0)
+    expect(clone.git("rev-list", "--count", "origin/main")).toBe("4")
+  })
+  it("keeps the history behind a shallow edge back, also when the client does not offer that edge", async () => {
+    const { project, repo, first } = await seeded()
+    const ours = repo.commit({ ours: "1" })
+    await save(hub, "ada", project, "main", repo, first, ours)
+    repo.git("checkout", "-q", "-b", "side", first)
+    const theirs = repo.commit({ theirs: "1" })
+    await save(hub, "ada", project, "side", repo, null, theirs)
+    const clone = new Repo(tempDir())
+    expect((await clone.net("clone", "-q", "--depth=1", "--no-single-branch", remote(project), ".")).status).toBe(0)
+    repo.git("checkout", "-q", "main")
+    repo.git("merge", "-q", "--no-ff", "-m", "merge", "side")
+    const merge = repo.git("rev-parse", "HEAD")
+    await save(hub, "ada", project, "main", repo, ours, merge)
+    // Offers `ours` and not `theirs`, as Git also does when newer commits fill its first round of offers.
+    expect(await clone.net("fetch", "-q", "--negotiation-tip=origin/main", "origin", "main")).toEqual({ status: 0, out: "" })
+    expect(clone.git("rev-list", "origin/main").split("\n").sort()).toEqual([merge, ours, theirs].sort())
+    expect(clone.try("cat-file", "-e", first).status).not.toBe(0)
+    expect(clone.try("fsck", "--full").status).toBe(0)
+  })
   it("exports to another Git host with the same IDs", async () => {
     const { project, first } = await seeded()
     const mirror = new Repo(tempDir())
