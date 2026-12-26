@@ -72,3 +72,10 @@ describe("file names", () => {
     }
   })
 })
+
+describe("file name ordering", () => {
+  it("sorts BMP and supplementary plane names in UTF-8 byte order", () => {
+    const items = ["\u{10000}", "\ue000"].map((name) => ({ name, mode: 0o100644, oid }))
+    expect(parseTree(encodeTree(items)).map((item) => item.name)).toEqual(["\ue000", "\u{10000}"])
+  })
+})
