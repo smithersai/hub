@@ -188,6 +188,9 @@ export service Hub {
     entries: ReadonlyArray<TreeEntry>
   }): PackageStoreRecord!HubError
 
+  /** Bytes and cache policy from the same metadata read. */
+  readPackageStore(manager: "pnpm" | "bun", key?: string): { bytes: Uint8Array; mutable: boolean }!HubError
+
   getPackageStoreSfs1(manager: "pnpm" | "bun", key?: string): Uint8Array!HubError
 
   syncFromPeer(input: {
@@ -579,6 +582,22 @@ export const HubLive = Layer.effect(Hub) {
       })
     }
     return sha256
+  }
+
+  function readStore(manager: "pnpm" | "bun", key?: string): { bytes: Uint8Array; mutable: boolean }!HubError {
+    const lookup = key ?? "latest"
+    const raw = meta.get(NS_STORE, storeKey(manager, lookup))
+    if (raw === undefined) {
+      throw new HubNotFoundError({
+        kind: "store",
+        id: `${manager}:${lookup}`,
+        message: `package store ${manager}:${lookup} not found`
+      })
+    }
+    const rec = sync((r) => JSON.parse(r) as PackageStoreRecord, raw)
+    const bytes = objects.get(rec.manifestSha256)
+    // Each alias stores the original pinned record, including its immutable key.
+    return { bytes, mutable: rec.key !== lookup }
   }
 
   function resolveRefInternal(actor: string, repoId: string, ref: string): ResolvedRef!HubError {
@@ -1745,26 +1764,41 @@ export const HubLive = Layer.effect(Hub) {
           arch: input.arch,
           lockfileHash: input.lockfileHash,
           manifestSha256,
-          entryCount: input.entries.length,
+          // SFS1 stores the canonical count after adding parents and folding duplicate paths.
+          entryCount: sync((b) => new DataView(b.buffer, b.byteOffset, b.byteLength).getUint32(8, true), encoded),
           createdAt: nowMs
         }
         const recJson = sync((r) => JSON.stringify(r), rec)
-        // Immutable store keys are insert-only (or idempotent if identical manifest)
-        const inserted = meta.createIfAbsent(NS_STORE, storeKey(input.manager, input.key), recJson)
-        if (!inserted) {
-          const prevRaw = meta.get(NS_STORE, storeKey(input.manager, input.key))
-          const prev = prevRaw !== undefined ? sync((r) => JSON.parse(r) as PackageStoreRecord, prevRaw) : undefined
-          if (prev?.manifestSha256 !== manifestSha256) {
-            throw new HubConflictError({
-              repo: `${input.manager}:${input.key}`,
-              message: `package store key ${input.manager}:${input.key} already exists with different manifest`
-            })
+        const pin = storeKey(input.manager, input.key)
+        const alias = storeKey(input.manager, `${input.os}-${input.arch}`)
+        const oldPin = meta.get(NS_STORE, pin)
+        const oldAlias = meta.get(NS_STORE, alias)
+        if (oldPin !== undefined) {
+          const prev = sync((r) => JSON.parse(r) as PackageStoreRecord, oldPin)
+          if (prev.key !== input.key || prev.manifestSha256 !== manifestSha256) {
+            throw new HubConflictError({ repo: pin, message: `package store key ${pin} is already in use` })
           }
         }
-        // Platform-scoped alias + legacy latest alias
-        meta.put(NS_STORE, storeKey(input.manager, `${input.os}-${input.arch}`), recJson)
-        meta.put(NS_STORE, storeKey(input.manager, "latest"), recJson)
-
+        if (oldAlias !== undefined) {
+          const prev = sync((r) => JSON.parse(r) as PackageStoreRecord, oldAlias)
+          if (prev.key === `${input.os}-${input.arch}` || prev.os !== input.os || prev.arch !== input.arch) {
+            throw new HubConflictError({ repo: alias, message: `platform alias ${alias} is already in use` })
+          }
+        }
+        // Keep the pin, platform and latest in one publication. A competing pin or
+        // platform update must not leave a partial registration on a failed retry.
+        const published = meta.atomic({
+          checks: [
+            { namespace: NS_STORE, key: pin, expectedJson: oldPin },
+            { namespace: NS_STORE, key: alias, expectedJson: oldAlias }
+          ],
+          writes: [
+            { namespace: NS_STORE, key: pin, valueJson: oldPin ?? recJson },
+            { namespace: NS_STORE, key: alias, valueJson: recJson },
+            { namespace: NS_STORE, key: storeKey(input.manager, "latest"), valueJson: recJson }
+          ]
+        })
+        if (!published) throw new HubConflictError({ repo: pin, message: `concurrent package store registration for ${pin}` })
         recordBlobScope(manifestSha256, { publicStore: true })
         for (const entry of input.entries) {
           if (entry.kind === "file") {
@@ -1775,19 +1809,16 @@ export const HubLive = Layer.effect(Hub) {
       }
     },
 
+    readPackageStore(manager, key) {
+      return withSpan("Hub.readPackageStore") {
+        return readStore(manager, key)
+      }
+    },
+
     getPackageStoreSfs1(manager, key) {
       return withSpan("Hub.getPackageStoreSfs1") {
-        const lookup = key ?? "latest"
-        const raw = meta.get(NS_STORE, storeKey(manager, lookup))
-        if (raw === undefined) {
-          throw new HubNotFoundError({
-            kind: "store",
-            id: `${manager}:${lookup}`,
-            message: `package store ${manager}:${lookup} not found`
-          })
-        }
-        const rec = sync((r) => JSON.parse(r) as PackageStoreRecord, raw)
-        return objects.get(rec.manifestSha256)
+        const store = readStore(manager, key)
+        return store.bytes
       }
     },
 

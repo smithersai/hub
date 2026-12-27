@@ -97,7 +97,7 @@ curl -H 'x-smithers-actor: ada' -X POST http://127.0.0.1:7780/v1/sandboxes/demo/
 | Method & Path | Description |
 | --- | --- |
 | `GET /v1/health` | Public health check (`{ ok: true, service: "smithers-hub" }`) |
-| `GET /v1/stores/:manager/:key/tree.sfs1` | Public `pnpm` / `bun` package store `SFS1` manifest |
+| `GET /v1/stores/:manager/:key/tree.sfs1` | Public `pnpm` / `bun` manifest. Pins are immutable. Revalidate `latest` and platform aliases using the ETag. |
 | `GET /v1/repos` | List repositories visible to the authenticated actor (respecting token scope) |
 | `GET /v1/repos/:org/:repo/refs/:ref...` | Resolve ref head commit, default branch, actor role and writability |
 | `GET /v1/repos/:org/:repo/commits/:commitId` | Fetch commit metadata |

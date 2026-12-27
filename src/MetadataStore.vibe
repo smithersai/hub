@@ -130,7 +130,7 @@ export interface MetadataScan {
 }
 
 /**
- * `HubFs` uses `atomic`, `getMany` and `scan`. Snapshot stack landing needs `atomic`,
+ * `HubFs` uses `atomic`, `getMany` and `scan`. Stack landing and package registration need `atomic`,
  * and role removal needs `scan` and `atomic`. A missing method fails that operation
  * with `HubStorageError`. `makeDurableSqlExecutor` implements all three.
  */

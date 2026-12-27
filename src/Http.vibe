@@ -106,10 +106,8 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
       return sync(() => Response.json({ error: "invalid package manager", tag: "HubInvalidInputError" }, { status: 400 }))
     }
     const key = segments[3]!
-    const isMutableAlias =
-      key === "latest" || sync((k) => /^(linux|darwin|win32|freebsd|openbsd|netbsd|aix|sunos)-[a-z0-9_]+$/.test(k), key)
     return do {
-      const bytes = Hub.getPackageStoreSfs1(manager, key)
+      const { bytes, mutable } = Hub.readPackageStore(manager, key)
       sync(
         (b, mutable) => {
           const etag = `"${sha256Hex(b)}"`
@@ -123,7 +121,7 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
           })
         },
         bytes,
-        isMutableAlias
+        mutable
       )
     } catch (e) => sync((err, st) => Response.json({ error: err.message, tag: err._tag }, { status: st }), e, errorToStatus(e))
   }
