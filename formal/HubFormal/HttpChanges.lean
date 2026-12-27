@@ -46,4 +46,44 @@ theorem batch_trace_result {α : Type} (old : Nat × α) (batches : List (α × 
     cases h : b.2.all id <;>
       simp [h, applyBatch, Nat.add_assoc, Nat.add_comm]
 
+/-- A conditional overlay save at its atomic update point. Each validation flag
+    stands for a completed check. Only the generation and overlay are modeled. -/
+def checkpoint {α : Type} (expected : Nat) (state : Nat × α) (request : α × List Bool) :
+    Nat × α :=
+  if state.1 = expected then applyBatch state request.1 request.2 else state
+
+theorem stale_checkpoints_preserve {α : Type} (expected : Nat) (state : Nat × α)
+    (requests : List (α × List Bool)) (stale : state.1 ≠ expected) :
+    requests.foldl (checkpoint expected) state = state := by
+  induction requests with
+  | nil => rfl
+  | cons request rest ih =>
+    have skipped : checkpoint expected state request = state := by
+      simp [checkpoint, stale]
+    rw [List.foldl_cons, skipped, ih]
+
+/-- Among any number of requests for the same generation, only the first valid
+    one in serialization order publishes an overlay. No valid request means no
+    change, even if all the invalid requests are retried. -/
+theorem first_valid_checkpoint_wins {α : Type} (generation : Nat) (original : α)
+    (requests : List (α × List Bool)) :
+    requests.foldl (checkpoint generation) (generation, original) =
+      match requests.find? (fun request => request.2.all id) with
+      | none => (generation, original)
+      | some winner => (generation + 1, winner.1) := by
+  induction requests with
+  | nil => rfl
+  | cons request rest ih =>
+    cases valid : request.2.all id with
+    | false =>
+      have skipped : checkpoint generation (generation, original) request =
+          (generation, original) := by simp [checkpoint, applyBatch, valid]
+      rw [List.foldl_cons, skipped, ih]
+      simp [valid]
+    | true =>
+      have saved : checkpoint generation (generation, original) request =
+          (generation + 1, request.1) := by simp [checkpoint, applyBatch, valid]
+      rw [List.foldl_cons, saved, stale_checkpoints_preserve generation _ rest (by simp)]
+      simp [valid]
+
 end HubFormal.HttpChanges

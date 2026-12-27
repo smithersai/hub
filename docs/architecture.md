@@ -172,7 +172,9 @@ One account's requests run in one Durable Object, so accounts cannot stall each 
 
 `Nested.lean` models two adjacent levels of a stack using revisions and tree labels. Its three proofs show that closing the parent prevents a later child landing, that advancing the parent invalidates an earlier parent snapshot, and that successive child and parent landings deliver the child tree to main. They assume atomic metadata transactions. The service tests inject changes and lost replies at that boundary.
 
-The state machines are mechanized in Lean 4 (`formal/lean-toolchain`: `leanprover/lean4:v4.35.0`) with **32 numbered zero-`sorry`, zero-custom-axiom theorems** (55 including helpers and the nested landing model) verified by `(cd formal && lake build)`:
+[`HttpChanges.lean`](../formal/HubFormal/HttpChanges.lean) models conditional overlay saves at the atomic metadata update. For requests carrying the same expected generation, the first valid save in serialization order wins. Rejected batches leave the generation available, and stale retries preserve both generation and overlay. The model takes validation results as inputs and assumes an atomic update. [The daemon test](../test/daemonRecovery.e2e.test.ts) checks this behavior through HTTP, then reads the winning overlay and blob from disk after a hard stop.
+
+The Lean 4 toolchain is pinned in `formal/lean-toolchain`. Run `(cd formal && lake build)` to check the proofs and `python3 scripts/check-lean.py` to count them and reject unchecked declarations. The two main state machines have 32 numbered theorems.
 
 | # | Theorem | Enforced Invariant |
 | --- | --- | --- |
