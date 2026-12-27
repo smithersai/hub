@@ -689,11 +689,9 @@ function describe(actor: string, ids: ReadonlyArray<string>): ReadonlyArray<FsPr
   }, ids, repos, acls, states, accounts, owners, actor, presentProject)
 }
 
-function listProjects(caller: FsCaller, page: FsPage, limits: FsLimits, topology: FsTopology): { projects: ReadonlyArray<FsProject>; next: string | null; version: string }!FsFailure!MetadataStore {
-  const most = clampLimit(page.limit, limits.pageRows)
-  const listed = topology.directory.list(caller.actor, page.after, most + 1)
-  const ids = listed.slice(0, most)
+function visibleProjects(caller: FsCaller, ids: ReadonlyArray<string>, topology: FsTopology): ReadonlyArray<FsProject>!FsFailure!MetadataStore {
   const visible = ids.filter((id) => caller.allowedRepos === undefined || caller.allowedRepos.includes(id))
+  if (visible.length === 0) return []
   // Older snapshot projects live beside the directory, whichever account they are in.
   const found = [...describe(caller.actor, visible)]
   const here = sync((list) => new Set(list.map((p) => p.project)), found)
@@ -709,11 +707,31 @@ function listProjects(caller: FsCaller, page: FsPage, limits: FsLimits, topology
   for (const [account, names] of away) {
     if (!topology.holds(account)) found.push(...topology.describe(account, caller.actor, names))
   }
-  const projects = sync((list, order) => {
+  return sync((list, order) => {
     const at = new Map(order.map((id, i) => [id, i]))
     return list.sort((a, b) => at.get(a.project)! - at.get(b.project)!)
   }, found, ids)
-  const next = listed.length > most ? ids[ids.length - 1]! : null
+}
+
+// Scan past filtered rows. Only an extra visible row proves that there is another
+// page. The public cursor names the last result, never a skipped directory row.
+function listProjects(caller: FsCaller, page: FsPage, limits: FsLimits, topology: FsTopology): { projects: ReadonlyArray<FsProject>; next: string | null; version: string }!FsFailure!MetadataStore {
+  const most = clampLimit(page.limit, limits.pageRows)
+  const found = sync((n, bytes) => new Page<FsProject>(n, bytes), most, limits.pageBytes)
+  let after = page.after
+  const batch = Math.min(256, most + 1)
+  for (;;) {
+    const listed = topology.directory.list(caller.actor, after, batch)
+    const visible = visibleProjects(caller, listed, topology)
+    for (const project of visible) {
+      found.add(project, sync((json) => Buffer.byteLength(json) + 1, jsonOf(project)))
+      if (found.more) break
+    }
+    if (found.more || listed.length < batch) break
+    after = listed[listed.length - 1]!
+  }
+  const projects = found.rows
+  const next = found.more ? projects[projects.length - 1]!.project : null
   return { projects, next, version: sync((d, p, n) => d(JSON.stringify([p, n])), digestOf, projects, next) }
 }
 
@@ -1209,7 +1227,12 @@ function restoreBranch(caller: FsCaller, project: string, id: string, as: string
     requireWrite(caller, opened, name)
     const existing = loadBranch(project, name)
     if (existing !== undefined) throw new FsError({ code: "branch_exists", message: `Branch ${name} already exists. Restore under another name.` })
-    const row: BranchRow = { ...entry.branch, name, updatedAt: now, revision: state.revision + 1, restoredFrom: id }
+    // Restoring under the old parent's name makes this branch independent.
+    const row: BranchRow = {
+      ...entry.branch,
+      ...(entry.branch.baseBranch === name ? { baseBranch: null, baseCommit: null } : {}),
+      name, updatedAt: now, revision: state.revision + 1, restoredFrom: id
+    }
     return {
       state: { ...state, revision: row.revision, branches: state.branches + 1, deletionsSince: name === entry.branch.name ? state.deletionsSince : state.revision + 1 },
       writes: [branchWrite(project, row), ...(state.revIndex === true ? [branchRevWrite(project, row)] : [])],
@@ -1311,10 +1334,24 @@ function listTrash(caller: FsCaller, project: string, page: FsPage, limits: FsLi
   requireWrite(caller, openGit(caller, project))
   const most = clampLimit(page.limit, limits.pageRows)
   const prefix = `${project}:`
-  const rows = MetadataStore.scan(NS_TRASH, { prefix, after: page.after === undefined ? undefined : `${prefix}${page.after}`, limit: most + 1 })
   const now = Clock.currentTimeMillis()
-  const parsed = sync((list, n) => list.slice(0, n).map((row) => JSON.parse(row.valueJson) as TrashRow), rows, most)
-  return { entries: parsed.filter((row) => row.recoverableUntil > now && row.purging === undefined).map(presentTrash), next: rows.length > most ? parsed[most - 1]!.id : null }
+  const found = sync((n, bytes) => new Page<FsTrashEntry>(n, bytes), most, limits.pageBytes)
+  let after = page.after === undefined ? undefined : prefix + page.after
+  const batch = Math.min(256, most + 1)
+  for (;;) {
+    const rows = MetadataStore.scan(NS_TRASH, { prefix, after, limit: batch })
+    for (const item of rows) {
+      const row = sync((raw) => JSON.parse(raw) as TrashRow, item.valueJson)
+      if (row.recoverableUntil <= now || row.purging !== undefined) continue
+      const entry = presentTrash(row)
+      found.add(entry, sync((json) => Buffer.byteLength(json) + 1, jsonOf(entry)))
+      if (found.more) break
+    }
+    if (found.more || rows.length < batch) break
+    after = rows[rows.length - 1]!.key
+  }
+  const entries = found.rows
+  return { entries, next: found.more ? entries[entries.length - 1]!.id : null }
 }
 
 function readTree(caller: FsCaller, project: string, oid: string, input: FsPage & { depth: "1" | "all" }, limits: FsLimits): Uint8Array!FsFailure!FsStores {

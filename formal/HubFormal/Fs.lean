@@ -76,6 +76,35 @@ theorem cached_base_after_forward {w : World} {prev tip cached : Oid} {parent : 
     subst p
     exact ⟨.self _, fun _ _ h => h⟩
 
+/-- The cursor splits a fixed, ordered scan after the last returned row.
+    The byte or row limit may choose any positive prefix size. With stable
+    visibility, the page and the remaining visible rows reconstruct the
+    result, and an empty page cannot have a continuation. -/
+theorem visible_page_progress {α : Type} (rows : List α) (visible : α → Bool)
+    (n : Nat) (positive : 0 < n) :
+    let xs := rows.filter visible
+    xs.take n ++ xs.drop n = xs ∧ (xs.drop n ≠ [] → xs.take n ≠ []) := by
+  dsimp
+  refine ⟨List.take_append_drop _ _, ?_⟩
+  cases rows.filter visible with
+  | nil => simp
+  | cons a rest =>
+    cases n with
+    | zero => exact False.elim (Nat.lt_irrefl 0 positive)
+    | succ k => simp
+
+/-- The base metadata of a restored head is either absent or still names
+    a distinct branch and an ancestor of that saved head. -/
+def restoredBase (dest : Name) (base : Option (Name × Oid)) : Option (Name × Oid) :=
+  base.filter (fun pair => pair.1 != dest)
+
+theorem restored_base_valid {w : World} {head : Oid} {base : Option (Name × Oid)}
+    (dest : Name) (known : ∀ pair, base = some pair → Reach w head pair.2)
+    (pair : Name × Oid) (kept : restoredBase dest base = some pair) :
+    pair.1 ≠ dest ∧ Reach w head pair.2 := by
+  simp [restoredBase, Option.filter_eq_some_iff] at kept
+  exact ⟨kept.2, known pair kept.1⟩
+
 structure State where
   stored : List Oid
   usage : Nat

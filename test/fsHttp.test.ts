@@ -594,3 +594,34 @@ describe("base after push over HTTP", () => {
     }
   }
 })
+
+describe("filtered pages and renamed restores", () => {
+  it("resumes after the last visible project and validates the same page on a retry", async () => {
+    const actor = "paged"
+    for (const name of ["a", "b", "c", "d", "e", "f", "g"]) await newProject(hub, actor, actor + "/" + name)
+    const scoped = { token: token(actor, ["paged/f", "paged/c"]) }
+    const one = await call(hub, scoped, "GET", "/projects?limit=1")
+    expect(one.json).toMatchObject({ projects: [{ project: "paged/c" }], next: "paged/c" })
+    expect((await call(hub, scoped, "GET", "/projects?limit=1&known=" + one.json.version)).status).toBe(304)
+    const two = await call(hub, scoped, "GET", "/projects?limit=1&after=" + encodeURIComponent(one.json.next))
+    expect(two.json).toMatchObject({ projects: [{ project: "paged/f" }], next: null })
+    expect(two.json.version).not.toBe(one.json.version)
+  })
+
+  it.each(["dev", "copy", "fix"])("restores as %s without making the branch its own base", async (as) => {
+    const { at, first, project, repo } = await seeded()
+    expect((await call(hub, "ada", "PUT", at + "/branches/dev", { requestId: "dev" })).status).toBe(201)
+    expect((await call(hub, "ada", "PUT", at + "/branches/fix", { requestId: "fix", from: { branch: "dev" } })).status).toBe(201)
+    const head = repo.commit({ a: "changed" }, "fix")
+    expect((await save(hub, "ada", project, "fix", repo, first, head)).status).toBe(200)
+    const gone = await call(hub, "ada", "DELETE", at + "/branches/fix?expectedHead=" + head)
+    expect((await call(hub, "ada", "DELETE", at + "/branches/dev?expectedHead=" + first)).status).toBe(200)
+    const restore = () => call(hub, "ada", "POST", at + "/trash/" + gone.json.id + "/restore", { as })
+    const result = await restore()
+    expect(result.status).toBe(200)
+    const base = as === "dev" ? null : { branch: "dev", commit: first, head: null, behind: false }
+    expect(result.json).toMatchObject({ name: as, head, base })
+    expect((await restore()).json).toEqual(result.json)
+    expect((await call(hub, "ada", "GET", at + "/branches/" + as)).json).toEqual(result.json)
+  })
+})

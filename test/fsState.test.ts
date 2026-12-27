@@ -793,3 +793,75 @@ describe("base after push", () => {
     }
   }
 })
+
+describe("filtered pages", () => {
+  it("walks every subset of a directory in order across page sizes", async () => {
+    const { fs, time } = await world()
+    const projects = ["ada/p", "ada/q", "ada/r", "ada/s", "ada/t"]
+    for (const project of projects.slice(1)) await time.run(fs.createProject(ada, { project, requestId: project.split("/")[1]! }))
+    for (let mask = 0; mask < 1 << projects.length; mask++) {
+      const allowedRepos = projects.filter((_, i) => (mask & (1 << i)) !== 0)
+      for (const limit of [1, 2, 3, 5]) {
+        const seen: string[] = []
+        let after: string | undefined
+        for (;;) {
+          const page = await time.run(fs.listProjects({ ...ada, allowedRepos }, { limit, after }))
+          expect(page.projects.length).toBeLessThanOrEqual(limit)
+          seen.push(...page.projects.map((p) => p.project))
+          expect(seen).toEqual(allowedRepos.slice(0, seen.length))
+          if (page.next === null) break
+          expect(page.projects.length).toBeGreaterThan(0)
+          expect(page.next).toBe(seen.at(-1))
+          after = page.next
+        }
+        expect(seen).toEqual(allowedRepos)
+      }
+    }
+  })
+
+  it("skips a run of expired deletions before paging through recoverable ones", async () => {
+    const { fs, time, git, save } = await world({ trashDays: 1 })
+    const head = git.commit({ a: "one" }, [])
+    await time.run(save("ada/p", "main", null, head))
+    // Entries of one name sort by revision, independent of the clock.
+    const remove = async (requestId: string) => {
+      await time.run(fs.createBranch(ada, "ada/p", "temp", { requestId }))
+      return time.run(fs.deleteBranch(ada, "ada/p", "temp", head))
+    }
+    for (let i = 0; i < 7; i++) await remove("old" + i)
+    time.now += DAY
+    const live = [await remove("first"), await remove("second"), await remove("third")]
+    for (const limit of [1, 2, 3, 4]) {
+      let after: string | undefined
+      for (let i = 0; i < live.length; i += limit) {
+        const page = await time.run(fs.listTrash(ada, "ada/p", { after, limit }))
+        expect(page.entries).toEqual(live.slice(i, i + limit))
+        expect(page.next).toBe(i + limit < live.length ? live[i + limit - 1]!.id : null)
+        after = page.next ?? undefined
+      }
+    }
+    time.now += DAY
+    expect(await time.run(fs.listTrash(ada, "ada/p", { limit: 1 }))).toEqual({ entries: [], next: null })
+  })
+})
+
+it("advances a single result at a time when the byte budget is smaller than a row", async () => {
+  const { fs, time, git, save } = await world({ pageBytes: 1 })
+  await time.run(fs.createProject(ada, { project: "ada/q", requestId: "q" }))
+  const first = await time.run(fs.listProjects(ada, {}))
+  expect(first).toMatchObject({ projects: [{ project: "ada/p" }], next: "ada/p" })
+  expect(await time.run(fs.listProjects(ada, { after: first.next! }))).toMatchObject({ projects: [{ project: "ada/q" }], next: null })
+  const head = git.commit({ a: "one" }, [])
+  await time.run(save("ada/p", "main", null, head))
+  for (const requestId of ["a", "b"]) {
+    await time.run(fs.createBranch(ada, "ada/p", "temp", { requestId }))
+    await time.run(fs.deleteBranch(ada, "ada/p", "temp", head))
+  }
+  const trash = await time.run(fs.listTrash(ada, "ada/p", {}))
+  expect(trash.entries).toHaveLength(1)
+  expect(trash.next).toBe(trash.entries[0]!.id)
+  const last = await time.run(fs.listTrash(ada, "ada/p", { after: trash.next! }))
+  expect(last.entries).toHaveLength(1)
+  expect(last.entries[0]!.id).not.toBe(trash.next)
+  expect(last.next).toBeNull()
+})
