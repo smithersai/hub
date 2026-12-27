@@ -1013,11 +1013,12 @@ function push(
       throw new FsError({ code: "not_fast_forward", message: `${input.head.slice(0, 12)} does not contain the commits already on ${name}.`, details: { current, head: input.head } })
     }
     const base = name === main ? undefined : loadBranch(project, row?.baseBranch ?? main)
-    // A straight line of new commits cannot change where the branch left its base.
-    const straight = forward && row !== undefined && row.baseCommit !== null && sync((r) => [...r.values()].every((c) => c.parents.length <= 1), rows)
     const left = row?.baseCommit ?? null
+    // A linear push can include some or all of a moving base. Reuse a known
+    // ancestor only if the base stayed there or no longer has a live head.
+    const keepBase = forward && left !== null && (base === undefined || base.head === left)
     // Always beneath the head, so it needs nobody to keep it, and a purge can take a commit this branch has left.
-    const baseCommit = straight
+    const baseCommit = keepBase
       ? left
       : base !== undefined
         ? (mergeBases(project, input.head, base.head, rows)[0] ?? null)

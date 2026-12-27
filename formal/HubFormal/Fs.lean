@@ -57,6 +57,25 @@ theorem Reach.trans {w : World} {a b c : Oid} (hab : Reach w a b) (hbc : Reach w
   | self => exact hbc
   | step hmem _ ih => exact .step hmem (ih hbc)
 
+/-- The cached-base path in HubFs.push. A fast-forward retains the old base
+    in its history. If the parent branch still exists, its tip must equal
+    that cached base for reuse, so every common ancestor is below it.
+    This does not assume a linear push implies an unchanged parent. -/
+theorem cached_base_after_forward {w : World} {prev tip cached : Oid} {parent : Option Oid}
+    (forward : Reach w tip prev) (known : Reach w prev cached)
+    (reuse : parent = none ∨ parent = some cached) :
+    Reach w tip cached ∧
+      ∀ p, parent = some p → Reach w p cached ∧
+        ∀ c, Reach w tip c → Reach w p c → Reach w cached c := by
+  refine ⟨forward.trans known, ?_⟩
+  intro p live
+  rcases reuse with gone | same
+  · rw [gone] at live
+    cases live
+  · have eq : p = cached := Option.some.inj (live.symm.trans same)
+    subst p
+    exact ⟨.self _, fun _ _ h => h⟩
+
 structure State where
   stored : List Oid
   usage : Nat

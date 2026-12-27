@@ -1,3 +1,5 @@
+import { Client } from "./support/fsClient.ts"
+import { histories, history } from "./support/branchHistory.ts"
 import * as nodePath from "node:path"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { call, newProject, removeTempDirs, Repo, save, startHub, tempDir, type TestHub, token } from "./support/fsHarness.ts"
@@ -557,4 +559,38 @@ describe("durability", () => {
     await two.close()
     expect(nodePath.isAbsolute(dir)).toBe(true)
   })
+})
+
+describe("base after push over HTTP", () => {
+  for (const base of ["main", "parent"]) {
+    for (const { label, tip, common } of histories) {
+      it(`${base} / ${label}`, async () => {
+        const project = `ada/p${++counter}`
+        await newProject(hub, "ada", project)
+        const at = `/projects/${project}`
+        const client = new Client()
+        const ids = history(client)
+        const push = async (branch: string, head: string, expectedHead: string | null) => {
+          const pack = client.pack(head, expectedHead === null ? [] : [expectedHead])
+          expect((await call(hub, "ada", "POST", `${at}/packs`, pack)).status).toBe(200)
+          const reply = await call(hub, "ada", "POST", `${at}/branches/${branch}/push`, { head, expectedHead })
+          expect(reply.status).toBe(200)
+          return reply.json
+        }
+        await push("main", ids.C1, null)
+        if (base !== "main") expect((await call(hub, "ada", "PUT", `${at}/branches/parent`, { requestId: "p" })).status).toBe(201)
+        const path = `${at}/branches/work`
+        expect((await call(hub, "ada", "PUT", path, { requestId: "w", from: { branch: base } })).status).toBe(201)
+        await push(base, ids.B, ids.C1)
+        const head = ids[tip]
+        const saved = await push("work", head, ids.C1)
+        // A lost reply must not move the branch twice or restore the old base.
+        const retry = await call(hub, "ada", "POST", `${path}/push`, { head, expectedHead: ids.C1 })
+        expect(retry.json).toMatchObject({ applied: false, branch: { revision: saved.branch.revision } })
+        const current = await call(hub, "ada", "GET", path)
+        expect(current.json).toMatchObject({ head, base: { branch: base, commit: ids[common], head: ids.B, behind: common !== "B" } })
+        expect(retry.json.branch).toEqual(current.json)
+      })
+    }
+  }
 })

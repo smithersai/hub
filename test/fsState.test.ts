@@ -1,3 +1,4 @@
+import { histories, history } from "./support/branchHistory.ts"
 import { randomBytes } from "node:crypto"
 import { deflateSync } from "node:zlib"
 import * as Clock from "effect/Clock"
@@ -773,4 +774,22 @@ describe("shortcuts for speed", () => {
     await w.time.run(grow(100))
     expect(await w.time.run(tag(grow(1_000)))).toBe("object_too_large")
   })
+})
+
+describe("base after push", () => {
+  for (const base of ["main", "parent"]) {
+    for (const { label, tip, common } of histories) {
+      it(`${base} / ${label}`, async () => {
+        const w = await world()
+        const ids = history(w.git)
+        await w.time.run(w.save("ada/p", "main", null, ids.C1))
+        if (base !== "main") await w.time.run(w.fs.createBranch(ada, "ada/p", base, { requestId: "parent" }))
+        await w.time.run(w.fs.createBranch(ada, "ada/p", "work", { requestId: "work", from: { branch: base } }))
+        await w.time.run(w.save("ada/p", base, ids.C1, ids.B))
+        const saved = await w.time.run(w.save("ada/p", "work", ids.C1, ids[tip]))
+        expect(saved.branch.base).toEqual({ branch: base, commit: ids[common], head: ids.B, behind: common !== "B" })
+        expect(checkStores(w.stores)).toEqual([])
+      })
+    }
+  }
 })
