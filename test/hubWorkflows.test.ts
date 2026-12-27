@@ -1,5 +1,6 @@
 /** Sandboxes, stacks and peer sync of snapshot projects, as their clients use them over real HTTP. */
 import { createHash } from "node:crypto"
+import * as Effect from "effect/Effect"
 import { afterAll, beforeAll, describe, expect, it } from "vitest"
 import { makeHubHttpPeer } from "../src/index.ts"
 import { startHub, type TestHub, token } from "./support/fsHarness.ts"
@@ -243,5 +244,60 @@ describe("a mirror of another Hub", () => {
     // Someone who may read the mirror may read what came with the sync; a stranger may not.
     expect(await files("cy", repo, second, mirror)).toEqual({ "a.txt": "peer a2", "keep.txt": "peer keep" })
     expect((await api("eve", "GET", `/blobs/${sha256("peer a2")}`, undefined, mirror)).status).toBe(403)
+  })
+})
+
+describe("the default branch of a mirror", () => {
+  const peer = () => makeHubHttpPeer(hub.url, token("ada"))
+  const source = async (name: string, defaultBranch: string) => {
+    const repo = "defaults/" + name
+    await hub.run(hub.vcs.createRepo({ actor: "ada", org: "defaults", name, defaultBranch }))
+    const first = await commit("ada", repo, defaultBranch, { init: "base" })
+    return { repo, first }
+  }
+  const sync = (repoId: string, ref: string, from = peer()) =>
+    mirror.run(mirror.vcs.syncFromPeer({ actor: "ada", peer: from, repoId, ref }))
+  const local = async (repo: string) => (await mirror.run(mirror.vcs.listRepos("ada"))).find((r) => r.id === repo)
+
+  it.each(["trunk", "release/stable", "main"])("opens a default stack and sandbox after syncing %s", async (defaultBranch) => {
+    const { repo, first } = await source(defaultBranch.replace("/", "-"), defaultBranch)
+    expect((await sync(repo, defaultBranch)).commitId).toBe(first)
+    const stack = await ok(201, "ada", "POST", "/repos/" + repo + "/stacks", {}, mirror)
+    expect(stack).toMatchObject({ baseRef: defaultBranch, baseCommitId: first })
+    const box = await ok(201, "ada", "POST", "/sandboxes", { mounts: [{ repoId: repo }] }, mirror)
+    expect(box.mounts).toMatchObject([{ ref: defaultBranch, baseCommitId: first }])
+  })
+
+  it("imports the source default even if another ref arrives first", async () => {
+    const { repo } = await source("topic-first", "trunk")
+    const stack = await ok(201, "ada", "POST", "/repos/" + repo + "/stacks", {})
+    await sync(repo, stack.headRef)
+    expect((await local(repo))?.defaultBranch).toBe("trunk")
+    await sync(repo, "trunk")
+    expect((await local(repo))?.defaultBranch).toBe("trunk")
+  })
+
+  it("keeps an existing local default", async () => {
+    const { repo } = await source("existing", "trunk")
+    await mirror.run(mirror.vcs.createRepo({ actor: "ada", org: "defaults", name: "existing", defaultBranch: "local" }))
+    await sync(repo, "trunk")
+    expect((await local(repo))?.defaultBranch).toBe("local")
+  })
+
+  it("keeps the previous main fallback for a peer without default branch metadata", async () => {
+    const { repo } = await source("legacy", "main")
+    const old = peer()
+    await sync(repo, "main", { ...old, resolveRef: (actor, id, ref) =>
+      Effect.map(old.resolveRef(actor, id, ref), (r) => ({ repoId: r.repoId, ref: r.ref, commitId: r.commitId, role: r.role, writable: r.writable })) })
+    expect((await local(repo))?.defaultBranch).toBe("main")
+  })
+
+  it("rejects a malformed peer default before creating a mirror", async () => {
+    const { repo } = await source("invalid", "trunk")
+    const invalid = peer()
+    await expect(sync(repo, "trunk", { ...invalid, resolveRef: (actor, id, ref) =>
+      Effect.map(invalid.resolveRef(actor, id, ref), (r) => ({ ...r, defaultBranch: "bad name" })) }))
+      .rejects.toMatchObject({ _tag: "HubInvalidInputError" })
+    expect(await local(repo)).toBeUndefined()
   })
 })

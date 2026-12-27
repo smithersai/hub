@@ -66,6 +66,8 @@ export interface CommitInput {
 
 export interface ResolvedRef {
   repoId: string
+  /** Older peers omit this. Only a newly created mirror adopts it. */
+  defaultBranch?: string
   ref: string
   commitId: string
   role: RepoRole
@@ -554,6 +556,7 @@ export const HubLive = Layer.effect(Hub) {
       repoId,
       ref,
       commitId: rec.commitId,
+      defaultBranch: repo.defaultBranch,
       role,
       writable: canWriteRef(actor, role, repo.defaultBranch, ref)
     }
@@ -1760,6 +1763,8 @@ export const HubLive = Layer.effect(Hub) {
 
         const resolved = input.peer.resolveRef(input.actor, input.repoId, input.ref)
         validateRepoRole("peer.role", resolved.role)
+        const sourceDefault = resolved.defaultBranch === undefined ? "main" : resolved.defaultBranch
+        validateRefName("peer.defaultBranch", sourceDefault)
         validateIdentifier("peer.commitId", resolved.commitId)
         const remoteCommit = input.peer.getCommit(input.actor, input.repoId, resolved.commitId)
         if (remoteCommit.commitId !== resolved.commitId || remoteCommit.repoId !== input.repoId) {
@@ -1850,7 +1855,7 @@ export const HubLive = Layer.effect(Hub) {
             id: input.repoId,
             org: repoParts[0]!,
             name: repoParts[1]!,
-            defaultBranch: "main",
+            defaultBranch: sourceDefault,
             visibility: input.visibility ?? "private",
             createdAt: nowMs
           }

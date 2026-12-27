@@ -99,7 +99,7 @@ curl -H 'x-smithers-actor: ada' -X POST http://127.0.0.1:7780/v1/sandboxes/demo/
 | `GET /v1/health` | Public health check (`{ ok: true, service: "smithers-hub" }`) |
 | `GET /v1/stores/:manager/:key/tree.sfs1` | Public `pnpm` / `bun` package store `SFS1` manifest |
 | `GET /v1/repos` | List repositories visible to the authenticated actor (respecting token scope) |
-| `GET /v1/repos/:org/:repo/refs/:ref...` | Resolve ref head commit, actor role, and writability |
+| `GET /v1/repos/:org/:repo/refs/:ref...` | Resolve ref head commit, default branch, actor role and writability |
 | `GET /v1/repos/:org/:repo/commits/:commitId` | Fetch commit metadata |
 | `GET /v1/repos/:org/:repo/commits/:commitId/tree.sfs1` | Fetch binary `SFS1` tree manifest |
 | `GET /v1/repos/:org/:repo/commits/:commitId/tree.json` | Fetch JSON tree entries |

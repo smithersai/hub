@@ -93,6 +93,11 @@ Crucially, `publishCommitAtomic` verifies provenance and authoritative blob byte
   - `contributor`: may write any non-default ref except another actor's `stacks/<other>/*` ref.
   - `viewer`: may write only their own `stacks/<actor>/*` refs.
 - **Changeset commits**: `Hub.commit` resolves the base tree, applies `ManifestDeltaEntry` mutations (`put`, `mkdir`, `symlink`, `tombstone`), verifies every referenced blob's provenance and exact byte size, encodes canonical `SFS1`, computes Git OIDs, writes the per-repo commit record (`repoId:commitId`), and advances `NS_REF` via `MetadataStore.compareAndSwap`.
+- **Peer defaults**. Ref resolution reports the repository’s `defaultBranch`.
+  A new mirror adopts that branch after checking its name. Older peers that
+  omit it keep the historical `main` fallback. Sync imports one ref at a
+  time, so a default stack or sandbox needs that branch to be synced first.
+  Later syncs preserve the destination repository’s own default.
 - **Stacks (`createStack` / `rebaseStack` / `landStack`)**:
   - Each stack allocates an isolated ref `stacks/<actor>/<stackId>` anchored at `baseCommitId`.
   - `rebaseStack` runs `threeWayMergeTrees(base, ours=baseRefHead, theirs=stackHead)` (`src/Merge.ts`), preserving explicit directories and flagging `modify-modify`, `modify-delete`, `add-add`, `type-conflict`, and structural `file-dir-conflict` collisions cleanly.
