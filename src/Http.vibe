@@ -10,6 +10,7 @@ import * as nodeHttp from "node:http"
 import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { assertValidAuthSecret } from "./Auth.ts"
+import { isChange, isCheckpoint } from "./internal/httpChanges.ts"
 import { sha256Hex } from "./GitFormat.ts"
 import {
   HubAuthError,
@@ -204,8 +205,8 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
     if (method === "POST" && segments[0] === "v1" && segments[1] === "repos" && segments[4] === "commits" && segments.length === 5) {
       const repoId = `${segments[2]}/${segments[3]}`
       const rawBody = readBoundedJsonBody(request, maxBodyBytes, "http.commit.json")
-      const validCommit = sync((b) => {
-        if (typeof b.targetRef !== "string" || typeof b.message !== "string" || !Array.isArray(b.delta)) {
+      const validCommit = sync((b, validChange) => {
+        if (typeof b.targetRef !== "string" || typeof b.message !== "string" || !Array.isArray(b.delta) || !b.delta.every(validChange)) {
           return undefined
         }
         if (b.baseCommitId !== undefined && typeof b.baseCommitId !== "string") return undefined
@@ -217,11 +218,11 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
           message: string
           delta: ReadonlyArray<DeltaEntry>
         }
-      }, rawBody)
+      }, rawBody, isChange)
       if (validCommit === undefined) {
         throw new HubInvalidInputError({
           field: "body",
-          message: "commit body requires string targetRef, string message, and array delta"
+          message: "commit body requires string targetRef, string message, and an array of valid delta entries"
         })
       }
       const commitRec = Hub.commit({
@@ -390,18 +391,16 @@ export function handleHubRequest(request: Request, options: HubHttpOptions = {})
     if (method === "PUT" && segments[0] === "v1" && segments[1] === "sandboxes" && segments[3] === "overlay" && segments.length === 4) {
       const sandboxId = segments[2]!
       const rawBody = readBoundedJsonBody(request, maxBodyBytes, "http.saveOverlay.json")
-      const body = sync((b) => {
-        if (!Array.isArray(b.overlay)) return undefined
-        if (b.mounts !== undefined && !Array.isArray(b.mounts)) return undefined
-        if (b.expectedGeneration !== undefined && typeof b.expectedGeneration !== "number") return undefined
+      const body = sync((b, validCheckpoint) => {
+        if (!validCheckpoint(b)) return undefined
         return b as {
           mounts?: ReadonlyArray<SandboxMountRecord>
           overlay: ReadonlyArray<OverlayEntryRecord>
           expectedGeneration?: number
         }
-      }, rawBody)
+      }, rawBody, isCheckpoint)
       if (body === undefined) {
-        throw new HubInvalidInputError({ field: "body", message: "saveOverlay body requires overlay array" })
+        throw new HubInvalidInputError({ field: "body", message: "invalid overlay entries, mounts or expectedGeneration" })
       }
       const updated = Hub.saveOverlay({
         actor,

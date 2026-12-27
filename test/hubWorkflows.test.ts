@@ -397,3 +397,82 @@ describe("nested stack landings", () => {
       expect((await files("ada", repo, result.json.commitId)).topic).toBe("edit")
     })
 })
+
+describe("HTTP change validation", () => {
+  const repoId = "edits/validation"
+  const sandbox = "/sandboxes/change-input"
+  const path = "draft"
+  const dir = { repoId, path, op: "mkdir" }
+  const save = (body: unknown) => api("ada", "PUT", sandbox + "/overlay", body)
+  const snapshot = () => ok(200, "ada", "GET", sandbox)
+  const publish = (delta: readonly unknown[]) => api("ada", "POST", `/repos/${repoId}/commits`, {
+    targetRef: "main", message: "change", delta
+  })
+
+  beforeAll(async () => {
+    await hub.legacy("ada", "edits", "validation")
+    await commit("ada", repoId, "main", { seed: "start" })
+    await ok(201, "ada", "POST", "/sandboxes", { sandboxId: "change-input", mounts: [{ repoId }] })
+    await ok(200, "ada", "PUT", sandbox + "/overlay", { overlay: [dir] })
+  })
+
+  for (const [label, body] of [
+    ["null entry", { overlay: [null] }],
+    ["invalid second entry", { overlay: [dir, null] }],
+    ["null mount", { mounts: [null], overlay: [] }],
+    ["missing mount base", { mounts: [{ repoId, ref: "main" }], overlay: [] }],
+    ["array as mount ref", { mounts: [{ repoId, ref: ["main"], baseCommitId: "bad" }], overlay: [] }],
+    ["fractional generation", { expectedGeneration: 1.5, overlay: [] }],
+    ["negative generation", { expectedGeneration: -1, overlay: [] }],
+    ["text permissions", { overlay: [{ ...dir, mode: "0755" }] }],
+    ["non-integer size", { overlay: [{ ...dir, size: 1.5 }] }],
+    ["numeric target", { overlay: [{ ...dir, op: "symlink", target: 4 }] }],
+    ["array in place of a blob name", { overlay: [{ ...dir, op: "put", sha256: [sha256("start")] }] }]
+  ] as const) {
+    it(`rejects ${label} without replacing a checkpoint`, async () => {
+      const before = await snapshot()
+      const result = await save(body)
+      expect([result.status, result.json.tag]).toEqual([400, "HubInvalidInputError"])
+      expect(await snapshot()).toEqual(before)
+    })
+  }
+
+  for (const [label, mode] of [
+    ["octal text", "0644"], ["null", null], ["fraction", 420.25], ["boolean", true],
+    ["negative", -1], ["above u32", 2 ** 32], ["array", [420]], ["object", {}]
+  ] as const) {
+    it(`rejects a commit mode of ${label} without moving main`, async () => {
+      const before = await head("ada", repoId, "main")
+      const result = await publish([{ path: "first", op: "mkdir" }, { path, op: "mkdir", mode }])
+      expect([result.status, result.json.tag]).toEqual([400, "HubInvalidInputError"])
+      expect(await head("ada", repoId, "main")).toBe(before)
+    })
+  }
+
+  it("accepts numeric modes and returns the stored file and directory modes", async () => {
+    const put = { path: "tool", op: "put", mode: 0o100755, sha256: await upload("ada", "run"), size: 3 }
+    const result = await publish([put, { path: "src", op: "mkdir", mode: 0o750 }])
+    expect(result.status).toBe(201)
+    const tree = await ok(200, "ada", "GET", `/repos/${repoId}/commits/${result.json.commitId}/tree.json`)
+    expect(tree.entries).toEqual(expect.arrayContaining([
+      expect.objectContaining({ path: "tool", mode: 0o100755 }),
+      expect.objectContaining({ path: "src", mode: 0o040750 })
+    ]))
+  })
+
+  it("accepts saved mount data and computes writability and byte sizes on the server", async () => {
+    const before = await snapshot()
+    const mount = { ...before.mounts[0], writable: false }
+    const result = await save({
+      mounts: [mount], expectedGeneration: before.generation,
+      overlay: [dir, { repoId, path: "tool", op: "put", mode: 0o755, sha256: await upload("ada", "run") },
+        { repoId, path: "link", op: "symlink", target: "tool" }, { repoId, path: "seed", op: "tombstone" }]
+    })
+    expect(result.status).toBe(200)
+    expect(result.json.generation).toBe(before.generation + 1)
+    expect(result.json.mounts[0].writable).toBe(true)
+    expect(result.json.overlay[1]).toMatchObject({ size: 3, mode: 0o755 })
+    expect(result.json.overlay[2]).toMatchObject({ size: 4, target: "tool" })
+    expect((await snapshot()).overlay).toEqual(result.json.overlay)
+  })
+})

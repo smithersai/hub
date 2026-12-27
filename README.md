@@ -117,9 +117,26 @@ curl -H 'x-smithers-actor: ada' -X POST http://127.0.0.1:7780/v1/sandboxes/demo/
 | `/v1/fs/...` | Projects, branches, commits, trash and usage: [`docs/fs-protocol.md`](docs/fs-protocol.md) |
 | `/v1/git/:account/:name.git` | Git smart HTTP. Any user name, token as password |
 
+Commit deltas and sandbox overlays take JSON objects with a string `path`
+and an `op` of `put`, `mkdir`, `symlink` or `tombstone`. For `put`, include
+the blob name in `sha256`. For `symlink`, include the string `target`.
+Supply `mode` as an unsigned 32-bit JSON integer, for example `420` for
+octal 0644. Sizes and generations must be nonnegative safe integers.
+
+Every overlay entry also needs a `repoId`. To keep the existing mounts,
+omit `mounts` when saving an overlay. To replace them, include each
+mount's `repoId`, `ref` and `baseCommitId`. The server computes writability.
+A malformed entry rejects the whole batch with HTTP 400 and leaves the
+branch head or sandbox generation unchanged.
+
 #### HTTP Error Responses
 
-`/v1/fs` has its own error table in the protocol. On the other routes, every failing authenticated or malformed request returns JSON `{ "error": "<message>", "tag": "<HubError._tag>" }` with status codes mapped from [`src/Http.vibe`](src/Http.vibe):
+See the [filesystem protocol](docs/fs-protocol.md) for `/v1/fs` errors.
+The `/v1/git` endpoint uses Git smart HTTP. On the snapshot routes, a
+typed Hub error returns JSON with an `error` message and a `tag` such as
+`HubInvalidInputError`. Check the HTTP status even when `tag` is absent.
+An unknown route (404) or an early body size rejection (413) can return
+just the `error` field. [HTTP status mapping](src/Http.vibe)
 
 - `400` — `HubInvalidInputError` or non-size `HubStorageError`
 - `401` — `HubAuthError` (missing, expired, invalid signature, or out-of-scope `sh1.` bearer token)
