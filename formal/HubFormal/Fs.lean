@@ -797,6 +797,22 @@ theorem swept_object_is_not_served {w : World} {st : State} (hr : Run w empty st
   simp only [sweep, set_same]
   exact ((inv_run (inv_empty w) hr).heldOnce p).not_mem_erase
 
+/-- Corollary of F15 for a shared object. Under the last-holder condition of Step.sweep,
+    removal from one project preserves the other holder, the stored bytes and their charge. -/
+theorem sweeping_shared_object_preserves_storage {w : World} {st : State} {p q : Proj} {o : Oid}
+    (hr : Run w empty st) (hq : q ≠ p) (hheld : o ∈ st.held q)
+    (keep : List Oid) (last : Bool) (hlast : last = true ↔ ∀ r, r ≠ p → o ∉ st.held r) :
+    o ∉ (sweep w st p o keep last).held p ∧
+    o ∈ (sweep w st p o keep last).held q ∧
+    o ∈ (sweep w st p o keep last).stored ∧
+    (sweep w st p o keep last).usage = st.usage := by
+  have hn : last ≠ true := fun h => hlast.mp h q hq hheld
+  have hs := ((inv_run (inv_empty w) hr).shared o).mpr ⟨q, hheld⟩
+  refine ⟨swept_object_is_not_served hr p o keep last, ?_, ?_, ?_⟩
+  · simpa only [sweep, set_other _ _ hq] using hheld
+  · simpa only [sweep, ite_eq_right hn] using hs
+  · simp only [sweep, ite_eq_right hn]
+
 /-- F16. After a purge, whatever only that entry kept can be swept at once: nothing saved stands in the way. -/
 theorem purged_content_can_be_swept {w : World} {st : State} {p : Proj} {h o : Oid}
     (hm : o ∈ st.held p) (ho : ∀ r, Root (purge st p h) p r → ¬ Reach w r o) :

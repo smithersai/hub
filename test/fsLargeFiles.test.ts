@@ -51,9 +51,17 @@ describe("a large file", () => {
     const whole = await call(hub, "ada", "GET", `${at}/blobs/${oid}`)
     expect([whole.status, whole.headers.get("content-length"), whole.headers.get("x-sfs-sha256")]).toEqual([200, "300000", createHash("sha256").update(content).digest("hex")])
     expect(Buffer.from(whole.bytes).equals(content)).toBe(true)
-    for (const [range, from, to] of [["bytes=0-0", 0, 1], ["bytes=70000-200000", 70_000, 200_001], ["bytes=-10", 299_990, 300_000], ["bytes=299999-", 299_999, 300_000]] as const) {
+    for (const [range, from, to] of [
+      ["bytes=0-0", 0, 1],
+      ["bytes=70000-200000", 70_000, 200_001],
+      ["bytes=-10", 299_990, 300_000],
+      ["bytes=-300000", 0, 300_000],
+      ["bytes=-300001", 0, 300_000],
+      ["bytes=299999-", 299_999, 300_000]
+    ] as const) {
       const part = await call(hub, "ada", "GET", `${at}/blobs/${oid}`, undefined, { range })
       expect([part.status, part.headers.get("content-range")]).toEqual([206, `bytes ${from}-${to - 1}/300000`])
+      expect(part.headers.get("content-length")).toBe(String(to - from))
       expect(Buffer.from(part.bytes).equals(content.subarray(from, to))).toBe(true)
     }
     expect((await call(hub, "ada", "GET", `${at}/blobs/${oid}`, undefined, { range: "bytes=300000-" })).status).toBe(416)
