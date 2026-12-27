@@ -101,7 +101,9 @@ Crucially, `publishCommitAtomic` verifies provenance and authoritative blob byte
 - **Stacks (`createStack` / `rebaseStack` / `landStack`)**:
   - Each stack allocates an isolated ref `stacks/<actor>/<stackId>` anchored at `baseCommitId`.
   - `rebaseStack` runs `threeWayMergeTrees(base, ours=baseRefHead, theirs=stackHead)` (`src/Merge.ts`), preserving explicit directories and flagging `modify-modify`, `modify-delete`, `add-add`, `type-conflict`, and structural `file-dir-conflict` collisions cleanly.
-  - `landStack` is maintainer-only and enforces CAS on `defaultBranch` against `stack.baseCommitId`, preventing concurrent double-land races.
+  - A maintainer lands onto the recorded `baseRef`, which defaults to the repository default branch. The target must still point to `baseCommitId`. Only an exact match to a stack head identifies a parent. Forks can use the same prefix.
+  - Land a child before its parent. Landing updates the parent ref and commit list and closes the child in one transaction. The transaction checks both refs and every participating stack row. A closed parent or changed input returns HTTP 409. A rejected child remains open and its commits stay on its own ref.
+  - Custom SQL executors must implement `atomic` for stack landing. An executor without it returns a storage error before any ref or stack changes.
 
 ## 5. Principal Security & HTTP Gateway
 
@@ -166,7 +168,9 @@ One account's requests run in one Durable Object, so accounts cannot stall each 
 
 ## 8. Formal Specification (`formal/HubFormal/`)
 
-The state machines are mechanized in Lean 4 (`formal/lean-toolchain`: `leanprover/lean4:v4.35.0`) with **32 numbered zero-`sorry`, zero-custom-axiom theorems** (49 with helpers) verified by `(cd formal && lake build)`:
+`Nested.lean` models two adjacent levels of a stack using revisions and tree labels. Its three proofs show that closing the parent prevents a later child landing, that advancing the parent invalidates an earlier parent snapshot, and that successive child and parent landings deliver the child tree to main. They assume atomic metadata transactions. The service tests inject changes and lost replies at that boundary.
+
+The state machines are mechanized in Lean 4 (`formal/lean-toolchain`: `leanprover/lean4:v4.35.0`) with **32 numbered zero-`sorry`, zero-custom-axiom theorems** (55 including helpers and the nested landing model) verified by `(cd formal && lake build)`:
 
 | # | Theorem | Enforced Invariant |
 | --- | --- | --- |

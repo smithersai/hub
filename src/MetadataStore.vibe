@@ -130,8 +130,9 @@ export interface MetadataScan {
 }
 
 /**
- * `atomic`, `getMany` and `scan` serve `HubFs`. An executor without them still backs `Hub`,
- * and every `HubFs` call on it fails with `HubStorageError`. `makeDurableSqlExecutor` has them.
+ * `HubFs` uses `atomic`, `getMany` and `scan`. Snapshot stack landing needs `atomic`,
+ * and role removal needs `scan` and `atomic`. A missing method fails that operation
+ * with `HubStorageError`. `makeDurableSqlExecutor` implements all three.
  */
 export interface SqlExecutor {
   atomic?(transaction: MetadataTransaction): Promise<boolean>

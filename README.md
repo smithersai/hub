@@ -106,7 +106,7 @@ curl -H 'x-smithers-actor: ada' -X POST http://127.0.0.1:7780/v1/sandboxes/demo/
 | `POST /v1/repos/:org/:repo/commits` | Publish an atomic CAS commit from a manifest delta |
 | `POST /v1/repos/:org/:repo/stacks` | Create a new changeset stack (`stacks/<actor>/<stackId>`) |
 | `POST /v1/repos/:org/:repo/stacks/:id/rebase` | 3-way rebase stack onto updated base ref |
-| `POST /v1/repos/:org/:repo/stacks/:id/land` | Maintainer-only CAS land onto base ref |
+| `POST /v1/repos/:org/:repo/stacks/:id/land` | Maintainer-only landing onto the recorded base ref. Land children before parents. A closed parent returns HTTP 409. Custom SQL executors need `atomic`. |
 | `GET /v1/blobs/:sha256` | Fetch authorized blob bytes (`private, no-store`) |
 | `PUT /v1/blobs/:sha256` | Upload blob bytes (use `auto` to derive digest) |
 | `POST /v1/blobs/batch` | Binary `BCH1` batch blob prefetch (max 128 blobs / 32 MiB) |

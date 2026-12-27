@@ -39,6 +39,7 @@ import { threeWayMergeTrees } from "./Merge.ts"
 import {
   type CommitRecord,
   MetadataStore,
+  type MetadataTransaction,
   type OverlayEntryRecord,
   type PackageStoreRecord,
   type RefRecord,
@@ -238,6 +239,41 @@ function refKey(repoId: string, ref: string): string {
 
 function stackKey(repoId: string, stackId: string): string {
   return `${repoId}:${stackId}`
+}
+
+interface Landing {
+  stack: StackRecord
+  stackRaw: string
+  headRaw: string
+  parent?: { stack: StackRecord; raw: string }
+}
+
+/** Publish exactly the tree we read, on the base we read, while both stacks are still open. */
+function landingTransaction(landing: Landing, baseRaw: string | undefined, next: RefRecord): MetadataTransaction {
+  const { stack, stackRaw, headRaw, parent } = landing
+  const key = stackKey(stack.repoId, stack.stackId)
+  const target = refKey(stack.repoId, stack.baseRef)
+  const closed: StackRecord = { ...stack, status: "landed", updatedAt: next.updatedAt }
+  const checks = [
+    { namespace: NS_REF, key: target, expectedJson: baseRaw },
+    { namespace: NS_REF, key: refKey(stack.repoId, stack.headRef), expectedJson: headRaw },
+    { namespace: NS_STACK, key, expectedJson: stackRaw }
+  ]
+  const writes = [
+    { namespace: NS_REF, key: target, valueJson: JSON.stringify(next) },
+    { namespace: NS_STACK, key, valueJson: JSON.stringify(closed) }
+  ]
+  if (parent !== undefined) {
+    const parentKey = stackKey(stack.repoId, parent.stack.stackId)
+    const updated: StackRecord = {
+      ...parent.stack,
+      commitIds: [...parent.stack.commitIds, next.commitId],
+      updatedAt: next.updatedAt
+    }
+    checks.push({ namespace: NS_STACK, key: parentKey, expectedJson: parent.raw })
+    writes.push({ namespace: NS_STACK, key: parentKey, valueJson: JSON.stringify(updated) })
+  }
+  return { checks, writes }
 }
 
 function storeKey(manager: string, key: string): string {
@@ -591,6 +627,7 @@ export const HubLive = Layer.effect(Hub) {
     message: string
     targetRef: string
     expectedRefRaw: string | undefined
+    landing?: Landing
     verifyBlobProvenance: boolean
     allowedRepos?: ReadonlyArray<string>
   }): CommitRecord!HubError {
@@ -711,8 +748,9 @@ export const HubLive = Layer.effect(Hub) {
       commitId: commitRecord.commitId,
       updatedAt: nowMs
     }
-    const nextRefJson = sync((r) => JSON.stringify(r), nextRef)
-    const casOk = meta.compareAndSwap(NS_REF, refKey(params.repoId, params.targetRef), params.expectedRefRaw, nextRefJson)
+    const casOk = params.landing !== undefined
+      ? meta.atomic(landingTransaction(params.landing, params.expectedRefRaw, nextRef))
+      : meta.compareAndSwap(NS_REF, refKey(params.repoId, params.targetRef), params.expectedRefRaw, sync((r) => JSON.stringify(r), nextRef))
     if (!casOk) {
       const currentRaw = meta.get(NS_REF, refKey(params.repoId, params.targetRef))
       const actualHead = currentRaw !== undefined ? sync((r) => (JSON.parse(r) as RefRecord).commitId, currentRaw) : undefined
@@ -1204,53 +1242,57 @@ export const HubLive = Layer.effect(Hub) {
           })
         }
 
-        const headRef = resolveRefInternal(input.actor, input.repoId, stack.headRef)
-        const targetMainRaw = meta.get(NS_REF, refKey(input.repoId, stack.baseRef))
-        if (targetMainRaw === undefined) {
+        // Forks and ordinary refs also use stacks/... . Only an exact headRef match is a parent.
+        const parentId = sync((ref) => /^stacks\/[^/]+\/([^/]+)$/.exec(ref)?.[1], stack.baseRef)
+        let parent: Landing["parent"] = undefined
+        if (parentId !== undefined) {
+          const raw = meta.get(NS_STACK, stackKey(input.repoId, parentId))
+          if (raw !== undefined) {
+            const record = sync((r) => JSON.parse(r) as StackRecord, raw)
+            if (record.headRef === stack.baseRef) {
+              if (record.status !== "open") {
+                throw new HubConflictError({
+                  repo: input.repoId,
+                  ref: stack.baseRef,
+                  message: `parent stack ${parentId} is already ${record.status}`
+                })
+              }
+              parent = { stack: record, raw }
+            }
+          }
+        }
+        const headRaw = meta.get(NS_REF, refKey(input.repoId, stack.headRef))
+        if (headRaw === undefined) {
+          throw new HubNotFoundError({ kind: "ref", id: stack.headRef, message: `stack head missing` })
+        }
+        const headRef = sync((r) => JSON.parse(r) as RefRecord, headRaw)
+        const targetRaw = meta.get(NS_REF, refKey(input.repoId, stack.baseRef))
+        if (targetRaw === undefined) {
           throw new HubNotFoundError({ kind: "ref", id: `${input.repoId}:${stack.baseRef}`, message: `target ref missing` })
         }
-        const targetMain = sync((r) => JSON.parse(r) as RefRecord, targetMainRaw)
-        if (targetMain.commitId !== stack.baseCommitId) {
+        const target = sync((r) => JSON.parse(r) as RefRecord, targetRaw)
+        if (target.commitId !== stack.baseCommitId) {
           throw new HubConflictError({
             repo: input.repoId,
             ref: stack.baseRef,
             expected: stack.baseCommitId,
-            actual: targetMain.commitId,
-            message: `${stack.baseRef} advanced from ${stack.baseCommitId} to ${targetMain.commitId}; rebase stack first`
+            actual: target.commitId,
+            message: `${stack.baseRef} advanced from ${stack.baseCommitId} to ${target.commitId}; rebase stack first`
           })
         }
 
         const headEntries = decodeCommitEntries(input.repoId, headRef.commitId)
-        // Atomic CAS on `stack.baseRef` guarantees only one concurrent land/commit wins!
-        const landedCommit = publishCommitAtomic({
+        return publishCommitAtomic({
           actor: input.actor,
           repoId: input.repoId,
-          parentIds: [targetMain.commitId],
+          parentIds: [target.commitId],
           entries: headEntries,
           message: input.message ?? `Land stack ${stack.stackId}`,
           targetRef: stack.baseRef,
-          expectedRefRaw: targetMainRaw,
+          expectedRefRaw: targetRaw,
+          landing: { stack, stackRaw, headRaw, ...(parent !== undefined ? { parent } : {}) },
           verifyBlobProvenance: true
         })
-
-        const nowMs = Clock.currentTimeMillis()
-        const key = stackKey(input.repoId, stack.stackId)
-        let prevRaw: string | undefined = stackRaw
-        for (let attempt = 0; attempt < CAS_MAX_RETRIES; attempt++) {
-          if (prevRaw === undefined) break
-          const cur = sync((r) => JSON.parse(r) as StackRecord, prevRaw)
-          if (cur.status !== "open") break
-          const closedStack: StackRecord = {
-            ...cur,
-            status: "landed",
-            updatedAt: nowMs
-          }
-          if (meta.compareAndSwap(NS_STACK, key, prevRaw, sync((s) => JSON.stringify(s), closedStack))) {
-            break
-          }
-          prevRaw = meta.get(NS_STACK, key)
-        }
-        return landedCommit
       }
     },
 

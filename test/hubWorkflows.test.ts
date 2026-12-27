@@ -301,3 +301,99 @@ describe("the default branch of a mirror", () => {
     expect(await local(repo)).toBeUndefined()
   })
 })
+
+describe("nested stack landings", () => {
+  async function pair(org: string) {
+    const repo = org + "/app"
+    const base = "/repos/" + repo + "/stacks"
+    await hub.legacy("ada", org, "app")
+    const main = await commit("ada", repo, "main", { init: "base" })
+    const parent = await ok(201, "ada", "POST", base, {})
+    const lower = await commit("ada", repo, parent.headRef, { lower: "one" })
+    const child = await ok(201, "ada", "POST", base, { baseRef: parent.headRef })
+    const upper = await commit("ada", repo, child.headRef, { upper: "two" })
+    const land = (id: string) => api("ada", "POST", base + "/" + id + "/land")
+    const state = (id: string) => hub.run(hub.vcs.getStack("ada", repo, id))
+    return { repo, base, parent, child, main, lower, upper, land, state }
+  }
+
+  it("rejects a child after its parent lands, even on a retry", async () => {
+    const { repo, parent, child, lower, upper, land, state } = await pair("closed")
+    const first = await land(parent.stackId)
+    expect(first.status).toBe(200)
+    for (let i = 0; i < 2; i++) {
+      expect((await land(child.stackId)).status).toBe(409)
+      expect(await state(child.stackId)).toMatchObject({ status: "open", commitIds: [upper] })
+      expect(await head("ada", repo, "main")).toBe(first.json.commitId)
+      expect(await head("ada", repo, parent.headRef)).toBe(lower)
+    }
+  })
+
+  it("carries the child tree through its open parent to main", async () => {
+    const { repo, parent, child, main, lower, land, state } = await pair("open")
+    const first = await land(child.stackId)
+    expect(first.status).toBe(200)
+    expect(first.json.parentIds).toEqual([lower])
+    expect(await head("ada", repo, "main")).toBe(main)
+    expect(await state(parent.stackId)).toMatchObject({ status: "open", commitIds: [lower, first.json.commitId] })
+    const last = await land(parent.stackId)
+    expect(last.status).toBe(200)
+    expect(await files("ada", repo, last.json.commitId)).toEqual({ init: "base", lower: "one", upper: "two" })
+  })
+
+  it("keeps an advanced parent intact until its child is rebased", async () => {
+    const { repo, base, parent, child, land } = await pair("ahead")
+    const newer = await commit("ada", repo, parent.headRef, { later: "three" })
+    expect((await land(child.stackId)).status).toBe(409)
+    expect(await head("ada", repo, parent.headRef)).toBe(newer)
+    await ok(200, "ada", "POST", base + "/" + child.stackId + "/rebase")
+    const first = await land(child.stackId)
+    expect(first.status).toBe(200)
+    expect(await files("ada", repo, first.json.commitId)).toEqual({ init: "base", lower: "one", upper: "two", later: "three" })
+  })
+
+  it("allows only one of two siblings from the same base", async () => {
+    const { repo, base, parent, child, land, state } = await pair("siblings")
+    const other = await ok(201, "ada", "POST", base, { baseRef: parent.headRef })
+    await commit("ada", repo, other.headRef, { other: "three" })
+    const results = await Promise.all([land(child.stackId), land(other.stackId)])
+    expect(results.map((r) => r.status).sort()).toEqual([200, 409])
+    expect(await head("ada", repo, parent.headRef)).toBe(results.find((r) => r.status === 200)!.json.commitId)
+    expect((await Promise.all([state(child.stackId), state(other.stackId)])).map((s) => s.status).sort()).toEqual(["landed", "open"])
+  })
+
+  it("cannot silently lose a child when both levels land concurrently", async () => {
+    const { repo, parent, child, lower, land, state } = await pair("both")
+    const [a, b] = await Promise.all([land(parent.stackId), land(child.stackId)])
+    expect([a.status, b.status]).toContain(200)
+    if (b.status === 200) {
+      if (a.status === 409) expect((await land(parent.stackId)).status).toBe(200)
+      expect((await files("ada", repo, await head("ada", repo, "main"))).upper).toBe("two")
+    } else {
+      expect(b.status).toBe(409)
+      expect((await state(child.stackId)).status).toBe("open")
+      expect(await head("ada", repo, parent.headRef)).toBe(lower)
+    }
+  })
+
+  it("rejects a second landing of the same child", async () => {
+    const { child, land } = await pair("duplicate")
+    const both = await Promise.all([land(child.stackId), land(child.stackId)])
+    expect(both.map((r) => r.status).sort()).toEqual([200, 409])
+  })
+
+  it.each(["release/stable", "stacks/ada/fork", "stacks/cy/same-id", "stacks/ada/deep/topic"])(
+    "still lands on an ordinary base named %s", async (name) => {
+      const { repo, base, parent, main, land } = await pair("ordinary" + name.replaceAll("/", "-"))
+      await land(parent.stackId)
+      const ref = name.replace("same-id", parent.stackId)
+      const before = await commit("ada", repo, ref, { topic: "base" }, { baseCommitId: main })
+      const stack = await ok(201, "ada", "POST", base, { baseRef: ref })
+      await commit("ada", repo, stack.headRef, { topic: "edit" })
+      const result = await land(stack.stackId)
+      expect(result.status).toBe(200)
+      expect(result.json.parentIds).toEqual([before])
+      expect(await head("ada", repo, ref)).toBe(result.json.commitId)
+      expect((await files("ada", repo, result.json.commitId)).topic).toBe("edit")
+    })
+})
