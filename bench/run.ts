@@ -10,6 +10,7 @@
  *   pnpm run bench -- --json
  */
 import assert from "node:assert/strict"
+import { snapshotWorkloads } from "./snapshots.ts"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
 import {
@@ -106,6 +107,10 @@ async function main(): Promise<void> {
   const n = (full: number, minSmoke = 30) => Math.max(minSmoke, Math.round(full * scale))
 
   const results: Array<BenchResult> = []
+
+  for (const [name, run] of snapshotWorkloads()) {
+    results.push(await measure(name, n(12, 2), n(100, 10), run))
+  }
 
   // 1. SHA-256 blob hashing (1 KiB & 64 KiB)
   const blob1k = makePayload(1024, 1)
