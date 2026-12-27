@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto"
 import * as nodeFs from "node:fs"
 import * as nodeHttp from "node:http"
 import { createRequire, syncBuiltinESMExports } from "node:module"
+import { networkInterfaces } from "node:os"
 import * as nodePath from "node:path"
 import { DatabaseSync } from "node:sqlite"
 import { gzipSync } from "node:zlib"
@@ -161,6 +162,29 @@ describe("a refused upload", () => {
     agent.destroy()
     await hub.close()
   })
+})
+
+describe("loopback URLs", () => {
+  const hasV6 = Object.values(networkInterfaces()).some((list) => list?.some((item) => item.address === "::1"))
+  for (const [host, authority] of [["127.0.0.1", "127.0.0.1"], ["::1", "[::1]"]] as const) {
+    it.skipIf(host === "::1" && !hasV6)("advertises a usable URL and serves requests on " + host, async () => {
+      const hub = await startHub({ host })
+      try {
+        const origin = "http://" + authority + ":" + hub.url.split(":").at(-1)
+        // Check the request adapter independently of the advertised URL.
+        const response = await fetch(origin + "/v1/health")
+        expect(response.status).toBe(200)
+        expect(await response.json()).toMatchObject({ ok: true })
+        expect(hub.url).toBe(origin)
+        await newProject(hub, "ada", "ada/first")
+        await newProject(hub, "ada", "ada/second")
+        const page = await call(hub, "ada", "GET", "/projects?limit=1&after=ada%2Ffirst")
+        expect(page.json).toMatchObject({ projects: [{ project: "ada/second" }], next: null })
+      } finally {
+        await hub.close()
+      }
+    })
+  }
 })
 
 describe("a bug inside", () => {

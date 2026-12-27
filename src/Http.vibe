@@ -534,7 +534,10 @@ export function startNodeHubServer(
         assertValidAuthSecret(opts.authSecret)
       }
       const maxBody = opts.maxBodyBytes ?? defaultMaxBody
-      let boundPort = p
+      // listen takes a bare IPv6 literal. HTTP URLs require brackets around it.
+      const urlHost = h.includes(":") ? "[" + h + "]" : h
+      const origin = (port: number) => "http://" + urlHost + ":" + port
+      let baseUrl = origin(p)
       /**
        * Read what a refused client is still sending, without keeping it. Otherwise it would be taken
        * for the next request on this connection. False when there is too much of it.
@@ -570,7 +573,7 @@ export function startNodeHubServer(
           const method = req.method ?? "GET"
           // Handed over unread: a route reads it after it knows who is asking, and no further than its limit.
           if (method !== "GET" && method !== "HEAD") body = Readable.toWeb(req) as ReadableStream<Uint8Array>
-          const webReq = new Request(`http://${h}:${boundPort}${req.url ?? "/"}`, {
+          const webReq = new Request(baseUrl + (req.url ?? "/"), {
             method,
             headers,
             ...(body === undefined ? {} : { body, duplex: "half" })
@@ -605,10 +608,11 @@ export function startNodeHubServer(
         server.listen(p, h, () => resolve())
       })
       const addr = server.address()
-      boundPort = typeof addr === "object" && addr !== null ? addr.port : p
+      const boundPort = typeof addr === "object" && addr !== null ? addr.port : p
+      baseUrl = origin(boundPort)
       const collector = Effect.runFork(Effect.provideContext(collecting(opts.collectEveryMs ?? every), context))
       return {
-        url: `http://${h}:${boundPort}`,
+        url: baseUrl,
         port: boundPort,
         close: async () => {
           await Effect.runPromise(Fiber.interrupt(collector))
