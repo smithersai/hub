@@ -33,4 +33,17 @@ theorem accepted_batch_advances_once {α : Type} (old : Nat × α) (next : α)
   have h : checks.all id = true := List.all_eq_true.mpr valid
   simp [applyBatch, h]
 
+/-- A batch trace advances once per accepted batch. Its final payload is the
+    last accepted value, or the original value if all batches were rejected. -/
+theorem batch_trace_result {α : Type} (old : Nat × α) (batches : List (α × List Bool)) :
+    batches.foldl (fun state b => applyBatch state b.1 b.2) old =
+      let accepted := batches.filter (fun b => b.2.all id)
+      (old.1 + accepted.length, accepted.foldl (fun _ b => b.1) old.2) := by
+  induction batches generalizing old with
+  | nil => simp
+  | cons b rest ih =>
+    rw [List.foldl_cons, ih]
+    cases h : b.2.all id <;>
+      simp [h, applyBatch, Nat.add_assoc, Nat.add_comm]
+
 end HubFormal.HttpChanges
