@@ -453,7 +453,8 @@ A branch learns that its base moved from `base.behind` (section 3).
 - `ours` is the branch, `theirs` is the base branch, as in Git. An absent side is `null`.
 - `reason`: `both_modified`, `both_added`, `deleted_by_us`, `deleted_by_them`,
   `type_changed`. At most 1,000 conflicts are listed, and fewer when they would pass `pageBytes`;
-  `total` counts all, so the list is whole only if it has `total` entries.
+  `total` counts all, so the list is whole only if it has `total` entries. A conflict on one path
+  does not suppress a file and directory clash on another path, regardless of traversal order.
 - The Hub merges whole files. Two edits to different lines of one file are a
   conflict here. `git merge` on the machine may still merge them; push the result.
 - `details.reason: "ambiguous_merge_base"` or `"no_shared_history"` with an

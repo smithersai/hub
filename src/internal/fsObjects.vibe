@@ -714,6 +714,9 @@ export function mergeTrees(
   conflicts: Array<Conflict>,
   opened: { mutable count: number }
 ): string | undefined!FsFailure!FsStores {
+  // The caller needs to know whether this directory survives, even if a
+  // different path conflicted earlier. Only conflicts in this subtree matter.
+  const conflictsAtEntry = conflicts.length
   opened.count += 1
   if (opened.count > WALK_FOLDERS) throw new FsError({ code: "push_too_large", message: "Too many folders changed on both sides. Merge it with Git.", details: { limit: WALK_FOLDERS } })
   const present = sync((ids) => [...new Set(ids.filter((id) => id !== undefined))], [base, ours, theirs])
@@ -742,7 +745,7 @@ export function mergeTrees(
     else if ("item" in file && file.item !== undefined) merged.push(file.item)
     else if (child !== undefined) merged.push(child)
   }
-  if (conflicts.length > 0 || (merged.length === 0 && prefix !== "")) return undefined
+  if (conflicts.length > conflictsAtEntry || (merged.length === 0 && prefix !== "")) return undefined
   const bytes = sync(encodeTree, merged)
   const oid = sync((hash, b) => hash("tree", b), hashObject, bytes)
   if (!present.includes(oid)) made.push({ kind: "tree", bytes })
