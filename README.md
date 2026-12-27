@@ -162,6 +162,18 @@ Import the full surface from `@smithers/hub` or individual subpaths: `./Auth`, `
 
 That run predates `HubFs`. Locally, on Node 26.5.0, 176 tests, 49 Lean theorems and helpers, 2,304 policy decisions, 4 SMT models and 34 audited modules pass.
 
+For a file or symlink blocking a new descendant, `threeWayMergeTrees` reports the
+blocking path and assigns each entry to the workspace that supplied it. Swapping
+the inputs preserves that path and swaps `ours` and `theirs`. The [Lean merge
+model](formal/HubFormal/Merge.lean) proves which side supplied each of two selected
+entries from valid trees. The snapshot test checks path detection and reporting
+in both directions on nested Unicode paths. To replay a failure, use its printed
+`FUZZ_SEED` and set `FUZZ_RUNS` to the case index plus one.
+
+For the separate HubFs merge comparison, use Git with HTTP support. Git 2.53.0
+passes the 150 generated histories. Git 2.39.5 reports different conflict paths
+for seed 3 in `test/fsMerge.test.ts`.
+
 Reproduce the checks from the repository root.
 
 ```bash
@@ -175,6 +187,7 @@ pnpm run test
 # Dedicated stateful (600-step) + adversarial (1,200+ randomized actor/blob/scope/CAS race) fuzzing
 pnpm run test:fuzz
 HUB_FUZZ_SEED=42 pnpm run test:fuzz
+FUZZ_SEED=43217 FUZZ_RUNS=100 pnpm exec vitest run test/snapshot.fuzz.test.ts test/snapshotMerge.test.ts
 
 # More random histories, crashes and races against HubFs (default 60 seeds each)
 FS_FUZZ_SEEDS=1500 pnpm exec vitest run test/fsState.test.ts

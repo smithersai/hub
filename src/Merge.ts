@@ -100,11 +100,14 @@ export function threeWayMergeTrees(
       const ancestor = path.slice(0, slash)
       const ancEntry = mergedMap.get(ancestor)
       if (ancEntry !== undefined && ancEntry.kind !== "dir") {
+        // A valid tree cannot supply both the blocker and its descendant.
+        // The other side may still have an explicit directory at this path.
+        const oursBlocks = entriesEqual(oursMap.get(ancestor), ancEntry)
         conflicts.push({
           path: ancestor,
           reason: "file-dir-conflict",
-          ours: oursMap.get(ancestor) ?? ancEntry,
-          theirs: theirsMap.get(path) ?? entry
+          ours: oursBlocks ? ancEntry : entry,
+          theirs: oursBlocks ? entry : ancEntry
         })
       }
       slash = path.indexOf("/", slash + 1)

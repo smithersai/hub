@@ -126,6 +126,14 @@ describe("conflict reporting", () => {
     expect(merge([folder], [base], [folder, child]).conflicts)
       .toEqual([{ path: "guide", reason: "file-dir-conflict", ours: base, theirs: child }])
   })
+  it("reports our new child and their blocking file when they replace the directory", () => {
+    const folder = dir("guide")
+    const child = file("guide/new")
+    expect(merge([folder], [folder, child], [base])).toEqual({
+      ok: false, merged: [],
+      conflicts: [{ path: "guide", reason: "file-dir-conflict", ours: child, theirs: base }]
+    })
+  })
   it("each blocked child is reported in path order", () => {
     const result = merge([], [base], [file("guide/z"), file("guide/a")])
     expect(result.conflicts.map(c => c.theirs?.path)).toEqual(["guide/a", "guide/z"])
