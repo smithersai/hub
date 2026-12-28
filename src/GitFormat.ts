@@ -106,6 +106,7 @@ function hashDirNode(node: DirNode): string {
 
 /**
  * Compute the canonical Git tree OID for a sorted list of TreeEntry items.
+ * Supply a blob OID for every regular file, including empty files.
  */
 export function computeGitTreeOid(entries: ReadonlyArray<TreeEntry>, blobOidsByPath: ReadonlyMap<string, string>): string {
   const root = makeDirNode()
@@ -126,7 +127,8 @@ export function computeGitTreeOid(entries: ReadonlyArray<TreeEntry>, blobOidsByP
     const oidHex =
       entry.kind === "symlink"
         ? hashGitBlob(encoder.encode(entry.target ?? ""))
-        : blobOidsByPath.get(entry.path) ?? hashGitBlob(new Uint8Array(0))
+        : blobOidsByPath.get(entry.path)
+    if (oidHex === undefined) throw new Error(`Missing Git blob OID for ${entry.path}`)
     cur.leaves.set(leafName, { gitMode: gitModeForEntry(entry), oidHex })
   }
   return hashDirNode(root)
