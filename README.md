@@ -67,7 +67,23 @@ node ./bin/hub-server.mjs --dir ./.hub-data --port 7780 --secret "replace-with-3
 node ./bin/hub-server.mjs --dir ./.hub-data --port 7780 --dev-unsigned
 ```
 
-Run `node ./bin/hub-server.mjs --help` for all CLI flags (`--dir`, `--port`, `--host`, `--secret`, `--dev-unsigned`).
+Run `node ./bin/hub-server.mjs --help` for all CLI flags (`--dir`, `--port`, `--host`, `--secret`, `--dev-unsigned`, `--request-log`).
+
+### Observe the Node daemon
+
+Add `--request-log` to emit JSON lines on stderr. The single readiness message stays on stdout. Request logging is off by default. A successful health check produces a record like this one.
+
+```json
+{"event":"hub.request","method":"GET","route":"health","status":200,"durationMs":1.8,"outcome":"finished","dropped":0}
+```
+
+Each accepted request produces at most one record. `finished` means Node finished writing the response. A disconnect before that point produces `interrupted`, even if the status was 200. The status is `null` if headers never went out. Watch interruptions separately from HTTP failures. A slow stderr consumer can cause gaps. The next write reports the number of skipped records in `dropped`. A broken sink disables logging for the process.
+
+For in-process metrics, pass `onRequestComplete(event)` in the options to `startNodeHubServer`. The callback receives a `NodeHubRequestEvent` with the five request fields above. Use `durationMs / 1000` for a latency histogram in seconds. Group requests by `method`, `route`, `outcome` and status class. The literal path prefixes map to `health`, `fs`, `git`, `hub` (stores, repos, blobs and sandboxes) or `other`. Unrecognized methods map to `OTHER`. Paths, query strings, identities, headers and bodies stay out of the event.
+
+Keep callbacks fast. The server ignores exceptions and does not wait for promises. Account for exporter failures in your collector. This hook covers the Node listener, including early size refusals. A Worker or a caller of `handleHubRequest` directly needs instrumentation in its own adapter.
+
+After building, run `pnpm exec vitest run test/nodeHttpObservation.test.ts test/daemonRecovery.e2e.test.ts` to exercise [stream interruption and backpressure](test/nodeHttpObservation.test.ts) and [logging from the packaged daemon](test/daemonRecovery.e2e.test.ts).
 
 ### Create a Repository and Fork a Sandbox
 

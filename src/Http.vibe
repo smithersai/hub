@@ -11,6 +11,7 @@ import { Readable } from "node:stream"
 import { pipeline } from "node:stream/promises"
 import { assertValidAuthSecret } from "./Auth.ts"
 import { isChange, isCheckpoint } from "./internal/httpChanges.ts"
+import { type NodeHubRequestEvent, observeNodeResponse } from "./internal/nodeHttpObservation.ts"
 import { sha256Hex } from "./GitFormat.ts"
 import {
   HubAuthError,
@@ -30,6 +31,7 @@ import { type DeltaEntry, Hub, type PeerHubClient, type ResolvedRef } from "./Hu
 import type { CommitRecord, OverlayEntryRecord, SandboxMountRecord } from "./MetadataStore.vibe"
 
 export type { HubHttpOptions } from "./HttpRequest.vibe"
+export type { NodeHubRequestEvent } from "./internal/nodeHttpObservation.ts"
 
 const PRIVATE_NO_STORE_HEADERS = { "cache-control": "private, no-store" } as const
 
@@ -509,6 +511,8 @@ export interface NodeHubServerHandle {
 export interface NodeHubServerOptions extends HubHttpOptions {
   /** How often every project is collected while the server runs. Six hours unless set. */
   collectEveryMs?: number
+  /** Called once on response finish or early close. Observer failures are isolated and promises are never awaited. */
+  onRequestComplete?: (event: NodeHubRequestEvent) => void
 }
 
 function collectIfServed(everyMs: number): void!! {
@@ -549,6 +553,9 @@ export function startNodeHubServer(
         return false
       }
       const server = nodeHttp.createServer(async (req, res) => {
+        if (opts.onRequestComplete !== undefined) {
+          observeNodeResponse(res, req.method, req.url, opts.onRequestComplete)
+        }
         let body: ReadableStream<Uint8Array> | undefined
         try {
           const contentLenHeader = req.headers["content-length"]

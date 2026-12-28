@@ -31,12 +31,15 @@ async function seedRepository(dir: string) {
   ))
 }
 
-async function daemon<A>(dir: string, signal: "SIGKILL" | "SIGTERM", use: (url: string) => Promise<A>): Promise<A> {
-  const child = spawn(process.execPath, [bin, "--dir", dir, "--host", "127.0.0.1", "--port", "0"], {
+async function daemon<A>(dir: string, signal: "SIGKILL" | "SIGTERM", use: (url: string) => Promise<A>,
+  diagnostics?: { requestLog: boolean; stderr: string; stdout: string[] }
+): Promise<A> {
+  const child = spawn(process.execPath, [bin, "--dir", dir, "--host", "127.0.0.1", "--port", "0", ...(diagnostics?.requestLog ? ["--request-log"] : [])], {
     env: { SMITHERS_HUB_AUTH_SECRET: SECRET },
     stdio: ["ignore", "pipe", "pipe"]
   })
   const lines = createInterface({ input: child.stdout })
+  if (diagnostics) lines.on("line", line => diagnostics.stdout.push(line))
   let errors = ""
   child.stderr.on("data", chunk => { errors += chunk })
   const closed = once(child, "close")
@@ -56,6 +59,7 @@ async function daemon<A>(dir: string, signal: "SIGKILL" | "SIGTERM", use: (url: 
     } finally {
       clearTimeout(timeout)
     }
+    if (diagnostics) diagnostics.stderr = errors
     return result
   } finally {
     lines.close()
@@ -72,6 +76,22 @@ function request(url: string, path: string, method = "GET", body?: string | Uint
     signal: AbortSignal.timeout(5_000)
   })
 }
+
+it.each([false, true])("keeps readiness on stdout and logs only bounded summaries (requestLog=%s)", async requestLog => {
+  const diagnostics = { requestLog, stderr: "", stdout: [] }
+  await daemon(tempDir(), "SIGTERM", async url => {
+    const response = await request(url, "health?private=do-not-log")
+    expect(await response.json()).toMatchObject({ ok: true })
+  }, diagnostics)
+  expect(diagnostics.stdout).toHaveLength(1)
+  expect(diagnostics.stderr).not.toContain("do-not-log")
+  expect(diagnostics.stderr).not.toContain(SECRET)
+  const records = diagnostics.stderr.split("\n").filter(line => line.startsWith("{")).map(line => JSON.parse(line))
+  expect(records).toStrictEqual(requestLog ? [{
+    event: "hub.request", method: "GET", route: "health", status: 200,
+    durationMs: expect.any(Number), outcome: "finished", dropped: 0
+  }] : [])
+})
 
 async function readCheckpoint(url: string) {
   const response = await request(url, "sandboxes/draft")

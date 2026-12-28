@@ -1,6 +1,8 @@
 {
   "README.md": [
     "test/snapshotSessions.e2e.test.ts",
-    "test/fsMerge.test.ts"
+    "test/fsMerge.test.ts",
+    "test/nodeHttpObservation.test.ts",
+    "test/daemonRecovery.e2e.test.ts"
   ]
 }

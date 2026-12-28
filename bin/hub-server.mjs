@@ -5,6 +5,7 @@
  *   smithers-hub --dir /path/to/state --port 7780 --secret <hmac-secret>
  *   smithers-hub --dir /path/to/state --port 7780 --dev-unsigned
  */
+import { requestLogger } from "../dist/esm/internal/nodeHttpObservation.js"
 import * as nodePath from "node:path"
 import * as Effect from "effect/Effect"
 import * as Layer from "effect/Layer"
@@ -23,6 +24,7 @@ let dataDir = nodePath.join(process.cwd(), ".hub-data")
 let port = 7780
 let host = "127.0.0.1"
 let authSecret = process.env.SMITHERS_HUB_AUTH_SECRET
+let requestLog = false
 let allowUnsignedDevActor = false
 
 function printUsage() {
@@ -36,6 +38,7 @@ function printUsage() {
       "  --host <addr>     Bind address (default: 127.0.0.1)",
       "  --secret <value>  HMAC-SHA256 signing secret, min 16 bytes (or SMITHERS_HUB_AUTH_SECRET)",
       "  --dev-unsigned    Allow unsigned x-smithers-actor header (local dev/tests only)",
+      "  --request-log     Write bounded JSON request summaries to stderr",
       "  -h, --help        Show this help message",
       ""
     ].join("\n")
@@ -67,6 +70,8 @@ for (let i = 0; i < args.length; i++) {
     host = requireFlagValue(arg, i++)
   } else if (arg === "--secret") {
     authSecret = requireFlagValue(arg, i++)
+  } else if (arg === "--request-log") {
+    requestLog = true
   } else if (arg === "--dev-unsigned") {
     allowUnsignedDevActor = true
   } else {
@@ -96,6 +101,7 @@ await Effect.runPromise(
     Effect.gen(function* () {
       const server = yield* startNodeHubServer(port, host, {
         ...(authSecret !== undefined ? { authSecret } : {}),
+        ...(requestLog ? { onRequestComplete: requestLogger(process.stderr) } : {}),
         allowUnsignedDevActor
       })
       process.stdout.write(`${JSON.stringify({ ready: true, url: server.url, port: server.port, dataDir })}\n`)
