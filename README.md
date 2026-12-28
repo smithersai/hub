@@ -172,7 +172,7 @@ in both directions on nested Unicode paths. To replay a failure, use its printed
 
 For the separate HubFs merge comparison, use Git with HTTP support. Git 2.53.0
 passes the 150 generated histories. Git 2.39.5 reports different conflict paths
-for seed 3 in `test/fsMerge.test.ts`.
+for seed 3 in the [merge tests](test/fsMerge.test.ts). Those tests compare tree IDs for clean merges and conflict paths for merges that need a resolution.
 
 Reproduce the checks from the repository root.
 
@@ -220,3 +220,14 @@ python3 scripts/check-safety-audit.py
 ## License
 
 MIT — see [`LICENSE`](LICENSE).
+
+## Checking the documented behavior
+
+The session tests use the in-memory stores. They check that workspace edits leave the base untouched,
+that an unchanged base preserves the edit series on rebase and that conflicting link edits preserve both histories.
+Landing publishes the edited snapshot with the chosen message and one base parent.
+
+After installing dependencies, run `pnpm exec vitest run test/snapshotSessions.e2e.test.ts` from the repository root.
+
+See [snapshotSessions.e2e.test.ts](test/snapshotSessions.e2e.test.ts).
+Update this page in the same change as a [linked test](.smithers/doc-tests.json).

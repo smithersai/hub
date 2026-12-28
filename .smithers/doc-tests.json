@@ -1,0 +1,6 @@
+{
+  "README.md": [
+    "test/snapshotSessions.e2e.test.ts",
+    "test/fsMerge.test.ts"
+  ]
+}
