@@ -59,7 +59,9 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Forbid sorry, admit, and custom axioms
-        run: python3 scripts/check-lean.py
+        run: |
+          python3 scripts/check-lean.py
+          python3 scripts/test-lean-inventory.py
 
       - name: Setup Lean 4 (elan)
         uses: leanprover/lean-action@v1
