@@ -14,9 +14,12 @@ npm ci --ignore-scripts
 npm run check
 npm test
 npm run build
+python3 -B check_worker.py
 ```
 
 The type and contract checks also run without Docker or the native binary. The final build uses `cf build` for the Worker and both images. Keep the tag in [Sandboxfile](Sandboxfile) equal to the installed version of `@cloudflare/sandbox`. The image context is just `image/`. Leave credentials and source checkouts outside it.
+
+The optional Python smoke test starts `cf dev` on loopback from a fresh temporary project with one-time credentials. It checks unauthorized requests, negotiates the Hub protocol and runs a fixed sandbox job, then verifies the log and returned file. Use trusted fixtures only in the Docker development emulator. No deployment or cloud account is required.
 
 ## Request paths
 
@@ -26,7 +29,7 @@ The type and contract checks also run without Docker or the native binary. The f
 | `POST /v1/sandbox` | A new instance runs one command over an uploaded tar archive. Internet access is disabled. The service tries to destroy the instance before returning and reports a cleanup failure if it cannot. |
 | Other paths | The preview exposes no other API. The desktop action API and agent pairing remain local. |
 
-Use HTTPS. Configure `SMITHERS_HUB_AUTH_SECRET` as a Worker secret of at least 16 bytes for [Hub authentication](../../docs/zig.md). Only the Hub Container receives it. Use a separate random printable bearer secret of at least 32 characters for `GROVE_SANDBOX_TOKEN`. Anyone holding this token can spend sandbox capacity. Keep it private and restrict access to the preview. Neither credential belongs in a job.
+Use HTTPS. The Worker declares three secret bindings. Set `GROVE_DISPOSABLE_PREVIEW` to `true` only for a disposable trial. Configure `SMITHERS_HUB_AUTH_SECRET` with at least 16 bytes for [Hub authentication](../../docs/zig.md). Only the Hub Container receives it. Use a separate random printable bearer secret of at least 32 characters for `GROVE_SANDBOX_TOKEN`. Anyone holding this token can spend sandbox capacity. Keep it private and restrict access to the preview. Neither credential belongs in a job.
 
 To run a job against a configured preview, set `GROVE_SANDBOX_URL` to its full HTTPS URL ending in `/v1/sandbox` and set the matching `GROVE_SANDBOX_TOKEN` in the CLI or owner API environment. From a trusted repository, run
 

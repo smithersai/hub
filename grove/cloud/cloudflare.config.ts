@@ -1,4 +1,4 @@
-import { defineConfig, defineContainer, exports } from "cf/config"
+import { bindings, defineConfig, defineContainer, exports } from "cf/config"
 import * as entrypoint from "./worker.ts" with { type: "cf-worker" }
 
 const hub = defineContainer({
@@ -18,6 +18,11 @@ export default defineConfig({
     entrypoint,
     compatibilityDate: "2026-12-28",
     compatibilityFlags: ["nodejs_compat"],
+    env: {
+      GROVE_DISPOSABLE_PREVIEW: bindings.secret(),
+      SMITHERS_HUB_AUTH_SECRET: bindings.secret(),
+      GROVE_SANDBOX_TOKEN: bindings.secret()
+    },
     exports: {
       HubContainer: exports.durableObject({ storage: "sqlite", container: hub }),
       GroveSandbox: exports.durableObject({ storage: "sqlite", container: sandbox })
