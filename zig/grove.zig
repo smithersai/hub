@@ -8,12 +8,14 @@ const state = @import("grove_state.zig");
 const overlay = @import("grove_overlay.zig");
 const sync = @import("grove_sync.zig");
 const runs = @import("grove_runs.zig");
+const meter = @import("grove_meter.zig");
+const storage = @import("grove_storage.zig");
 const Str = h.Str;
 const eq = h.eq;
 const A = h.Allocator;
 const Value = h.Value;
 
-pub const actions = [_]Str{ "state", "poll", "refresh", "tab", "branch", "open", "search", "select", "scroll", "dialog", "draft", "issue", "comment", "toggle", "chat", "edit", "discard", "export", "run_changes" };
+pub const actions = [_]Str{ "state", "storage", "poll", "refresh", "tab", "branch", "open", "search", "select", "scroll", "dialog", "draft", "issue", "comment", "toggle", "chat", "edit", "discard", "export", "run_changes" };
 
 pub fn success(a: A, data: anytype) !Str {
     return std.json.Stringify.valueAlloc(a, .{ .ok = true, .data = data }, .{});
@@ -44,7 +46,7 @@ fn openDb(a: A, io: std.Io, repo: Str) !h.Db {
     std.crypto.hash.sha2.Sha256.hash(repo, &hash, .{});
     const db = try h.Db.open(a, try std.fmt.allocPrint(a, "{s}/{s}.db", .{ root, std.fmt.bytesToHex(hash, .lower) }));
     errdefer db.deinit();
-    if (!try sync.currentSchema(db)) {
+    if (!try db.exists("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grove_meter_v1'", .{})) {
         _ = try git.root(a, io, repo);
         try db.exec("BEGIN IMMEDIATE");
         errdefer db.exec("ROLLBACK") catch {};
@@ -52,6 +54,7 @@ fn openDb(a: A, io: std.Io, repo: Str) !h.Db {
         try overlay.init(db);
         try runs.init(db);
         try sync.init(db);
+        try meter.init(db);
         try db.exec("CREATE TABLE IF NOT EXISTS grove_schema_v1(last_sync INTEGER NOT NULL); INSERT INTO grove_schema_v1 SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM grove_schema_v1); COMMIT");
     }
     return db;
@@ -95,6 +98,19 @@ pub fn dispatch(a: A, io: std.Io, raw: Str, bound_repo: ?Str, bearer: ?Str) !Str
         return success(a, null);
     }
 
+    if (eq(action, "storage")) {
+        const branch = try db.one("SELECT branch FROM grove_ui WHERE id=1", .{}) orelse return error.storage_unavailable;
+        // Never let Git walk up to a parent if this checkout disappeared.
+        const top = try git.root(a, io, repo);
+        const aggregate = if (git.tips(a, io, top, branch)) |view|
+            meter.report(db, io, repo, view, false)
+        else |_|
+            storage.unavailable(null, "incomplete");
+        const result = try success(a, aggregate);
+        try db.exec("COMMIT");
+        committed = true;
+        return result;
+    }
     if (eq(action, "run_changes")) {
         const archive = try runs.changes(db, try number(req, "id"));
         try db.exec("COMMIT");
@@ -172,7 +188,8 @@ pub fn dispatch(a: A, io: std.Io, raw: Str, bound_repo: ?Str, bearer: ?Str) !Str
     }
     if (!human and eq(action, "branch")) _ = try state.authorize(db, bearer.?, now);
     const s = try state.load(db, now);
-    const view = prior_view orelse try inspectView(a, io, repo, s, action, now, bound_repo == null);
+    const details = eq(s.dialog, "storage") and eq(action, "dialog");
+    const view = prior_view orelse try inspectView(a, io, repo, s, if (details) "refresh" else action, now, bound_repo == null);
     const stale = try overlay.stale(db, view.branch, view.head);
     const replacement = if (stale) null else try overlay.read(db, view.branch, view.head, s.path);
     var diff: Str = "";
@@ -185,6 +202,7 @@ pub fn dispatch(a: A, io: std.Io, raw: Str, bound_repo: ?Str, bearer: ?Str) !Str
     const sync_info = try std.json.parseFromSliceLeaky(Value, a, try sync.status(db, view.branch), .{});
     const result = try success(a, .{
         .version = s.version,
+        .storage = meter.report(db, io, repo, view, eq(action, "refresh") or details),
         .repo = view.repo,
         .owner = view.owner,
         .branch = view.branch,
@@ -259,6 +277,8 @@ test {
     _ = overlay;
     _ = sync;
     _ = runs;
+    _ = meter;
+    _ = storage;
 }
 
 test "unit: only recent desktop interactions in the same view reuse a cached Git snapshot" {

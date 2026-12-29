@@ -14,10 +14,17 @@ ROOT = Path(__file__).resolve().parents[1]
 def check_git_budget(repo, client, env, sizes):
     """Count processes on the real desktop path without putting a timer on CI."""
     trace = client.parent / "git-calls"
+    trees = client.parent / "full-trees"
     proxy = client.parent / "git"
     git = shutil.which("git", path=env["PATH"])
     assert git
-    proxy.write_text(f"#!/bin/sh\nprintf x >> {shlex.quote(str(trace))}\nexec {shlex.quote(git)} \"$@\"\n")
+    proxy.write_text(f"""#!/bin/sh
+printf x >> {shlex.quote(str(trace))}
+case " $* " in
+    *" ls-tree -r -l "*) printf x >> {shlex.quote(str(trees))} ;;
+esac
+exec {shlex.quote(git)} "$@"
+""")
     proxy.chmod(0o700)
     counted = {**env, "PATH": str(client.parent) + os.pathsep + env["PATH"]}
 
@@ -33,6 +40,8 @@ def check_git_budget(repo, client, env, sizes):
     # control below ensures a bypassed counter cannot silently pass.
     replies, calls = run(dict(action="state"))
     assert replies[0]["ok"] and calls > 0
+    before = replies[0]["data"]["storage"]
+    assert trees.read_bytes() == b"x" and before["views"] == 1 and before["saved_bytes"] == 256 * 5
     counts = []
     for path, size in sizes.items():
         replies, calls = run(dict(action="open", path=path))
@@ -49,6 +58,20 @@ def check_git_budget(repo, client, env, sizes):
     assert replies[:2] == [{"ok": True, "data": None}] * 2
     assert replies[2] == {"ok": False, "error": "stale_version"}
     assert calls == 0, calls
+    # The CLI and ABI may restart between actions. Never scan on navigation.
+    assert trees.read_bytes() == b"x"
+    branch = [git, "-C", repo, "branch"]
+    subprocess.run([*branch, "second"], check=True, env=env)
+    for _ in range(3):
+        reports, _ = run(dict(action="storage"))
+        result = reports[0]["data"]
+        assert result["views"] == 2 and result["used_bytes"] == result["shared_bytes"] == before["used_bytes"]
+        assert result["baseline_bytes"] == 2 * before["baseline_bytes"]
+    assert trees.read_bytes() == b"xx", "one cold tree listing per distinct tip"
+    subprocess.run([*branch, "-D", "second"], check=True, env=env, stdout=subprocess.PIPE)
+    reports, _ = run(dict(action="storage"))
+    assert reports[0]["data"] == before and trees.read_bytes() == b"xxx"
+    print("PASS cold tree budget, cross-process reuse, branch addition and removal")
     print(f"PASS Git calls for 1 and 256 entries {counts}, unchanged poll, disabled sync and stale write 0")
 
 

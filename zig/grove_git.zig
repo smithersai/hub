@@ -22,6 +22,10 @@ pub const View = struct {
     /// Empty when HEAD is detached.
     branch: Str = "",
     branches: []const Str = &.{},
+    /// Parallel to branches. Keep the observed tip and name together. Only
+    /// branch names and the selected head leave the process.
+    heads: []const Str = &.{},
+    truncated: bool = false,
     /// Empty when the branch has no commit yet.
     head: Str = "",
     message: Str = "",
@@ -39,30 +43,58 @@ pub const View = struct {
 
 const Item = struct { entry: Entry, oid: Str, submodule: bool };
 
+/// Read the refs once for both the branch chooser and the content meter.
+/// Size inspection doesn't need a file, history or a working-tree scan.
+pub fn tips(a: h.Allocator, io: std.Io, top: Str, branch: Str) !View {
+    var view: View = .{ .owner = "", .repo = "" };
+    const out = try read(a, io, top, &.{ "for-each-ref", "--count=1001", "--format=%(objectname) %(refname:lstrip=2)", "refs/heads/" }, list_max);
+    var branches: std.ArrayList(Str) = .empty;
+    var heads: std.ArrayList(Str) = .empty;
+    var rows = std.mem.tokenizeScalar(u8, out, '\n');
+    const current = try currentBranch(a, io, top);
+    view.branch = if (branch.len != 0) branch else current orelse "";
+    while (rows.next()) |row| {
+        if (heads.items.len == 1000) {
+            view.truncated = true;
+            break;
+        }
+        const space = std.mem.findScalar(u8, row, ' ') orelse return error.git_failed;
+        const name = row[space + 1 ..];
+        const head = row[0..space];
+        if (!isHash(head)) return error.git_failed;
+        if (eq(name, view.branch)) view.head = head;
+        // A lossy branch name cannot safely identify an overlay.
+        if (!std.unicode.utf8ValidateSlice(name)) view.truncated = true;
+        try branches.append(a, try text(a, name));
+        try heads.append(a, head);
+    }
+    view.branches = branches.items;
+    view.heads = heads.items;
+    if (view.branch.len == 0) {
+        view.head = line(try read(a, io, top, &.{ "rev-parse", "--verify", "HEAD^{commit}" }, 256));
+    } else if (view.head.len == 0) {
+        if (view.truncated) view.head = try branchHead(a, io, top, view.branch) orelse "";
+        // Only the checked-out branch may exist without a commit.
+        if (view.head.len == 0 and (current == null or !eq(view.branch, current.?))) return error.branch_not_found;
+    }
+    if (view.head.len != 0 and !isHash(view.head)) return error.git_failed;
+    return view;
+}
+
 pub fn inspect(a: h.Allocator, io: std.Io, repo: Str, branch: Str, path: Str) !View {
     if ((branch.len != 0 and !validBranch(branch)) or !validPath(path)) return error.invalid_request;
     const top = try root(a, io, repo);
+    var view = try tips(a, io, top, branch);
     var names = std.mem.splitBackwardsScalar(u8, top, '/');
     const base = names.first();
     const parent = names.next() orelse "";
     const url = try attempt(a, io, top, &.{ "config", "--get", "remote.origin.url" }, 8192);
-    var view: View = .{
-        .owner = try text(a, remoteOwner(url orelse "") orelse parent),
-        .repo = try text(a, base),
-        .branches = try branchNames(a, io, top),
-    };
-
-    const current = try currentBranch(a, io, top);
-    view.branch = if (branch.len != 0) branch else current orelse "";
-    if (view.branch.len == 0) {
-        view.head = line(try read(a, io, top, &.{ "rev-parse", "--verify", "HEAD^{commit}" }, 256));
-    } else view.head = try branchHead(a, io, top, view.branch) orelse {
-        // Only the checked-out branch may exist without a commit.
-        if (current == null or !eq(view.branch, current.?)) return error.branch_not_found;
+    view.owner = try text(a, remoteOwner(url orelse "") orelse parent);
+    view.repo = try text(a, base);
+    if (view.head.len == 0) {
         if (path.len != 0) return error.object_not_found;
         return view;
-    };
-    if (!isHash(view.head)) return error.git_failed;
+    }
 
     const history = try commits(a, io, top, view.head);
     if (history.len == 0) return error.git_failed;
@@ -187,7 +219,12 @@ fn show(a: h.Allocator, io: std.Io, top: Str, head: Str, format: Str) !Str {
 /// chooses the arguments, so they must never come unchecked from a request.
 /// Repository hooks, filters and explicit network commands work as usual.
 pub fn exec(a: h.Allocator, io: std.Io, repo: Str, args: []const Str, limit: usize) !Str {
-    return try run(a, io, repo, args, limit, false) orelse error.git_failed;
+    return try run(a, io, repo, args, limit, false, exec_seconds * 1000) orelse error.git_failed;
+}
+
+pub fn listSizes(a: h.Allocator, io: std.Io, repo: Str, head: Str, limit: usize, ms: i64) !Str {
+    if (!isHash(head)) return error.invalid_request;
+    return try run(a, io, repo, &.{ "ls-tree", "-r", "-l", "-z", "--full-tree", head }, limit, true, ms) orelse error.git_failed;
 }
 
 fn read(a: h.Allocator, io: std.Io, repo: Str, args: []const Str, limit: usize) !Str {
@@ -196,12 +233,12 @@ fn read(a: h.Allocator, io: std.Io, repo: Str, args: []const Str, limit: usize) 
 
 /// Returns null when Git exits with a failure.
 fn attempt(a: h.Allocator, io: std.Io, repo: Str, args: []const Str, limit: usize) !?Str {
-    return run(a, io, repo, args, limit, true);
+    return run(a, io, repo, args, limit, true, read_seconds * 1000);
 }
 
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
-fn run(a: h.Allocator, io: std.Io, repo: Str, args: []const Str, limit: usize, reader: bool) !?Str {
+fn run(a: h.Allocator, io: std.Io, repo: Str, args: []const Str, limit: usize, reader: bool, ms: i64) !?Str {
     if (repo.len == 0 or repo.len > 4096 or repo[0] != '/' or args.len == 0) return error.invalid_request;
     if (std.mem.findScalar(u8, repo, 0) != null) return error.invalid_request;
     for (args) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.invalid_request;
@@ -228,7 +265,7 @@ fn run(a: h.Allocator, io: std.Io, repo: Str, args: []const Str, limit: usize, r
         .environ_map = &env,
         .stdout_limit = .limited(limit),
         .stderr_limit = .limited(64 << 10),
-        .timeout = .{ .duration = .{ .raw = .fromSeconds(if (reader) read_seconds else exec_seconds), .clock = .awake } },
+        .timeout = .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } },
     }) catch |err| switch (err) {
         error.StreamTooLong => return error.object_too_large,
         error.Timeout => return error.busy,
@@ -253,14 +290,6 @@ fn branchHead(a: h.Allocator, io: std.Io, top: Str, branch: Str) !?Str {
     const out = line(try read(a, io, top, &.{ "for-each-ref", "--count=1", "--format=%(objectname) %(refname)", ref }, 8192));
     const space = std.mem.findScalar(u8, out, ' ') orelse return null;
     return if (eq(out[space + 1 ..], ref)) out[0..space] else null;
-}
-
-fn branchNames(a: h.Allocator, io: std.Io, top: Str) ![]const Str {
-    const out = try read(a, io, top, &.{ "for-each-ref", "--count=1000", "--format=%(refname:lstrip=2)", "refs/heads/" }, list_max);
-    var names: std.ArrayList(Str) = .empty;
-    var lines = std.mem.tokenizeScalar(u8, out, '\n');
-    while (lines.next()) |name| try names.append(a, try text(a, name));
-    return names.items;
 }
 
 fn commits(a: h.Allocator, io: std.Io, top: Str, head: Str) ![]Commit {

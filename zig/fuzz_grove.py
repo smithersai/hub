@@ -69,9 +69,30 @@ class Model:
         if do not in ("state", "export"):
             self.version += 1
 
+    def storage(self):
+        # Enumerate whole copies independently. Include binary content and
+        # count each saved replacement instead of its old file.
+        invalid = any(self.stale(b) for b in BRANCHES)
+        report = dict(scope="local_branch_views", basis="logical_content", views=len(BRANCHES),
+                      disk_bytes=None, reason="stale_edits" if invalid else None,
+                      status="unavailable" if invalid else "ready")
+        if invalid:
+            return dict(report, used_bytes=None, saved_bytes=None, baseline_bytes=None,
+                        edit_bytes=None, shared_bytes=None, private_bytes=None)
+        views = []
+        for b in BRANCHES:
+            tree = {**self.files[self.heads[b]], **{p: e[2] for p, e in self.edits[b].items()}}
+            views.append([b"\0\x12" if text is None else text.encode() for text in tree.values()])
+        full = sum(len(s) for tree in views for s in tree)
+        used = sum(map(len, set.union(*map(set, views))))
+        shared = sum(map(len, set.intersection(*map(set, views))))  # exactly two branches
+        edits = sum(len(e[2].encode()) for b in BRANCHES for e in self.edits[b].values())
+        return dict(report, used_bytes=used, saved_bytes=full-used, baseline_bytes=full,
+                    edit_bytes=edits, shared_bytes=shared, private_bytes=used-shared)
+
     def view(self):
         mine, stale = self.edits[self.branch].get(self.path), self.stale(self.branch)
-        return dict(version=self.version, branch=self.branch, branches=list(BRANCHES), head=self.heads[self.branch], path=self.path,
+        return dict(version=self.version, storage=self.storage(), branch=self.branch, branches=list(BRANCHES), head=self.heads[self.branch], path=self.path,
                     edited=mine is not None, edits_stale=stale, content=mine[2] if mine and not stale else self.tree().get(self.path))
 
     def export(self, branch):

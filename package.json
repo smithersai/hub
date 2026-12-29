@@ -105,7 +105,7 @@
     "test:grove": "zig build test-grove && pnpm run test:grove:e2e",
     "test:grove:unit": "zig build unit-grove --summary all",
     "test:grove:mutations": "python3 -B verify/grove_mutants.py",
-    "test:grove:e2e": "zig build grove && python3 -B zig/check_grove.py && python3 -B zig/check_grove_abi.py && python3 -Bu zig/check_grove_devices.py",
+    "test:grove:e2e": "zig build grove && python3 -B zig/check_grove.py && python3 -B zig/check_grove_abi.py && python3 -Bu zig/check_grove_storage.py && python3 -Bu zig/check_grove_devices.py",
     "test:grove:fuzz": "zig build grove -Doptimize=ReleaseSafe && zig build fuzz-grove-diff -Doptimize=ReleaseSafe --fuzz=10K && zig build fuzz-grove-state -Doptimize=ReleaseSafe --fuzz=2K && python3 -B zig/fuzz_grove.py --seed 3187 --steps 82 && python3 -B zig/fuzz_grove_patches.py --seed 3187 --steps 32",
     "test:grove:formal": "python3 -B scripts/check-lean.py && (cd formal && lake build) && python3 -B verify/grove_sync.py",
     "bench:grove:work": "zig build bench-grove --summary all",

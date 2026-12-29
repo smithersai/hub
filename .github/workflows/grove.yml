@@ -44,6 +44,7 @@ jobs:
           zig build grove test-grove -Doptimize=ReleaseSafe --summary all
           python3 -B zig/check_grove.py
           python3 -B zig/check_grove_abi.py
+          python3 -Bu zig/check_grove_storage.py
       - name: Eight multi-device scenarios against real Git remotes
         run: python3 -Bu zig/check_grove_devices.py
       - name: Measure cold reads, polling and edits

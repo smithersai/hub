@@ -9,6 +9,7 @@ const Value = h.Value;
 const usage =
     \\grove ACTION [--repo PATH] [--FIELD VALUE ...]
     \\grove state | branch --branch NAME | open --path FILE | tab --tab issues
+    \\grove storage | dialog --dialog storage   (logical bytes across local branch views)
     \\grove issue --title TITLE --body TEXT | comment --selected ID --body TEXT
     \\grove pair | connect --code CODE --name NAME | approve --code CODE | revoke --id ID
     \\grove run --command 'make test' [--branch NAME] [--location local|cloudflare]

@@ -117,7 +117,7 @@ fn rpc(io: Io, a: A, repo: Str, token: Str, r: V, id: V) !Str {
     if (eq(method, "ping")) return reply(a, id, V{ .object = .empty });
     if (eq(method, "tools/list")) return reply(a, id, .{ .tools = .{.{
         .name = "grove_action",
-        .description = "Inspect with state. tab {tab:code|issues|changes|runs|chat}, open {path}, branch {branch}, search {query}, select or toggle {selected:issue number}, scroll {scroll}, dialog {dialog}, draft or issue {title,body}, comment {selected,body}, chat {body}, edit {path,head,body}, discard {path}, export, run_changes {id}. Optional expected_version prevents stale writes.",
+        .description = "Inspect with state. storage returns logical used and saved bytes across local branch views compared with full copies. Disk bytes are unknown. Check status before using numbers. dialog {dialog:storage} opens details. tab {tab:code|issues|changes|runs|chat}, open {path}, branch {branch}, search {query}, select or toggle {selected:issue number}, scroll {scroll}, dialog {dialog}, draft or issue {title,body}, comment {selected,body}, chat {body}, edit {path,head,body}, discard {path}, export, run_changes {id}. Optional expected_version prevents stale writes.",
         .inputSchema = .{ .type = "object", .properties = .{ .action = .{ .type = "string", .@"enum" = core.actions } }, .required = .{"action"}, .additionalProperties = true },
     }} });
     if (!eq(method, "tools/call")) return error.unknown_method;

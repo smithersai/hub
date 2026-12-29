@@ -67,6 +67,7 @@ def exercise(root):
     invitation = cli("pair")["pairing"]
     agent = cli("connect", "--name", "Moss", "--code", invitation["code"], "--location", "local")["token"]
     assert cli("state", token=agent, fail=True) == "unauthenticated"
+    assert cli("storage", token=agent, fail=True) == "unauthenticated"
     assert cli("approve", "--code", invitation["code"], token=agent, fail=True) == "forbidden"
     assert cli("connect", "--name", "Other", "--code", invitation["code"], fail=True)
     approved = cli("approve", "--code", invitation["code"])
@@ -95,6 +96,16 @@ def exercise(root):
 
         post("state", 401, bearer="wrong")
         post("state", 403, repo="/")
+        post("storage", 401, bearer="wrong")
+        post("storage", 403, repo="/")
+        summary = post("storage")
+        assert summary == first["storage"] == cli("storage", token=agent)
+        assert summary["status"] == "ready" and summary["views"] == 2
+        # The target of the symlink is a private directory. Only the link
+        # text itself counts, even after that directory starts filling up.
+        shared = len(os.fsencode(root / "private")) + len(b"original\n") + 2
+        assert summary["shared_bytes"] == summary["saved_bytes"] == shared
+        assert summary["used_bytes"] == shared + len(b"# Example\n# Example\nWelcome\n")
         post("pair", 403)
         post("run", 403, command="false")
         assert post("poll", version=approved["version"]) is None
@@ -130,6 +141,9 @@ def exercise(root):
         assert cli("state")["scroll"] == 12
         calls = [
             ("initialize", {}), ("tools/list", {}),
+            ("tools/call", {"name": "grove_action", "arguments": {"action": "storage"}}),
+            ("tools/call", {"name": "grove_action", "arguments": {"action": "dialog", "dialog": "storage"}}),
+            ("tools/call", {"name": "grove_action", "arguments": {"action": "dialog", "dialog": ""}}),
             ("tools/call", {"name": "grove_action", "arguments": {"action": "chat", "body": "hello"}}),
         ]
         with subprocess.Popen([BIN, "mcp", "--repo", repo], env={**env, "GROVE_AGENT_TOKEN": agent},
@@ -138,7 +152,11 @@ def exercise(root):
                            for i, (method, params) in enumerate(calls))
             output, _ = mcp.communicate(data, timeout=20)
             replies = [json.loads(line)["result"] for line in output.splitlines()]
-            assert len(replies) == 3 and not replies[-1]["isError"]
+            assert len(replies) == len(calls) and all(not r["isError"] for r in replies[2:])
+            meter = json.loads(replies[2]["content"][0]["text"])["data"]
+            dialog = json.loads(replies[3]["content"][0]["text"])["data"]
+            assert dialog["dialog"] == "storage" and meter == dialog["storage"] == post("storage")
+            assert set(meter).isdisjoint({"branch", "path", "repo", "head", "body", "token"})
         assert post("state", bearer=owner)["chat"][0]["body"] == "hello"
         # All four requests are based on the same version. Even an owner
         # racing an agent must refresh before overwriting a newer draft.
@@ -165,6 +183,7 @@ def exercise(root):
         print("PASS simultaneous writers, stale responses and rollback of failed navigation")
         cli("revoke", "--id", ident)
         post("state", 401)
+        post("storage", 401)
         print("PASS real CLI, MCP and HTTP clients share issues and chat. Revocation enforced")
         if os.environ.get("GROVE_TEST_DOCKER") == "1":
             run = cli("run", "--command", "cat src/hello.txt && echo changed > output")
