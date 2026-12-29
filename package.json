@@ -102,7 +102,9 @@
     "check": "vibelang -p tsconfig.json --noEmit && vibelang -p tsconfig.test.json --noEmit",
     "test": "vitest run",
     "test:fuzz": "vitest run test/fuzz.test.vibe test/adversarial.fuzz.test.vibe test/snapshot.fuzz.test.ts",
-    "test:grove": "zig build grove test-grove && python3 -B zig/check_grove.py",
+    "test:grove": "zig build grove test-grove && python3 -B zig/check_grove.py && python3 -B zig/check_grove_abi.py",
+    "test:grove:fuzz": "zig build grove -Doptimize=ReleaseSafe && zig build test-grove -Doptimize=ReleaseSafe --fuzz=10000 && python3 -B zig/fuzz_grove.py --seed 3187 --steps 82",
+    "bench:grove": "python3 -B bench/grove.py",
     "test:zig": "zig fmt --check build.zig build.zig.zon zig/*.zig && zig build test && zig build && python3 -B zig/check_fs.py && python3 -B zig/check_snapshot.py && vitest run --config zig/vitest.config.ts test/fsHttp.test.ts",
     "test:watch": "vitest",
     "bench": "node bench/run.ts"

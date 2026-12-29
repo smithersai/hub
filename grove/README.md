@@ -78,10 +78,40 @@ See [cloud adapters](cloud/README.md) for the preview endpoint. Sending a job to
 
 ## Verification
 
+Grove follows [Guillotine’s testing approach](https://github.com/evmts/guillotine/tree/47e4c41cefc4c249247d7b17662e2a44979d107f). Run these commands from the Hub root with Zig 0.17.1, a C compiler, SQLite and zlib development libraries, Git and Python 3. Keep Python assertions enabled. The tests create disposable repositories and private Grove homes.
+
 ```sh
-zig build grove test-grove
-python3 -B zig/check_grove.py
-GROVE_TEST_DOCKER=1 pnpm run test:grove
+pnpm run test:grove
+pnpm run test:grove:fuzz
+(cd grove/cloud && npm ci --ignore-scripts && npm run check && npm test)
+(cd formal && lake build)
+python3 scripts/check-lean.py
+python3 -B verify/grove_sync.py
 ```
 
-The Docker variant requires the image above. The checks use temporary Git fixtures, test a real fast-forward and a conflict, exercise CLI, loopback and MCP clients, and confirm that user files survive private editing. [Desktop checks](desktop/README.md) exercise GPUI separately.
+| Check | What a failure means |
+| --- | --- |
+| Unit tests | Zig compares the named top-level tests in formatted `zig/grove*.zig` files with the tests compiled into the binary. Boundary cases exercise exact file and byte limits, replacement and rollback. |
+| End to end | CLI, HTTP, MCP and a separately linked C program exercise the real core. Contending clients must have a single winner. Restarts must preserve comments and revocations. Git must apply exported patches byte for byte to a scratch index while the checkout stays unchanged. |
+| Fuzzing | A native coverage-guided target reconstructs both sides of a diff even under a tight work budget. With enough budget it also checks minimum edit cost against an independent dynamic program. A separate [stateful test](../zig/fuzz_grove.py) checks the CLI and two HTTP clients against a model through edits, stale requests, races, head changes and restarts. |
+| Formal verification | [Lean](../formal/HubFormal/GroveSync.lean) proves properties of the branch sync decision given transitive, antisymmetric ancestry. A permitted update preserves the previous head and last agreement. Zig checks all 16 combinations against the generated table. The [drift check](../verify/grove_sync.py) flags changes to how Zig gathers facts and acts on decisions. Review the proof assumptions before updating any digest. Git commands, disk I/O and the network remain outside this proof. |
+| Benchmarks | The [harness](../bench/grove.py) verifies results before reporting CLI startup, saved state, HTTP state, polling, open, edit and discard times on a fixed repository with 241 files, 60 commits and nine branches. Cold starts use a new Grove home. The OS file cache may be warm. |
+
+For sandbox execution, preload `alpine:3.20` and run `GROVE_TEST_DOCKER=1 pnpm run test:grove`. The [cloud tests](cloud/check_log.ts) simulate S3 failures, retries after lost acknowledgements and rebuilding a stale cache. Set `GROVE_LOG_SEED` to replay a push sequence. The [Mac tests](desktop/README.md) exercise the real Rust and Zig bridge and a separate GPUI interaction smoke test.
+
+[Grove CI](../.github/workflows/grove.yml) runs on pull requests and pushes to main. It saves raw benchmark samples and runs a fixed sequence plus 10,000 native fuzz iterations. Nightly and manual runs add a 600-step sequence and increase the native budget to one million. On a sequence failure, rerun the printed command with the same Python version and binary. For example, run `python3 -B zig/fuzz_grove.py --seed 3187 --steps 82`. Preserve failing inputs as regression tests. The [main CI workflow](../.github/workflows/ci.yml) and Smithers formal verification run the Lean comparison.
+
+### Comparing performance
+
+On a quiet machine, build the reference revision and record a baseline. Repeat the build and comparison on the candidate revision using the same machine and toolchain.
+
+```sh
+export GROVE_BUILD=ReleaseSafe
+zig build grove -Doptimize=ReleaseSafe
+GROVE_REVISION=$(jj log --no-graph -r @ -T commit_id) python3 -B bench/grove.py --output /tmp/grove-base.json
+
+# After building the candidate
+GROVE_REVISION=$(jj log --no-graph -r @ -T commit_id) python3 -B bench/grove.py --baseline /tmp/grove-base.json --output /tmp/grove-candidate.json
+```
+
+Full runs use three warmups and 40 measured rounds with ten polls per round. Reports include raw samples, median, p95, machine details and the binary digest. A median slowdown must exceed all three thresholds to exit with code 1 — 10%, 0.25 ms and three combined estimated standard errors. Exit code 2 indicates an invalid comparison or run. Shared CI runners use `--smoke` to check correctness and publish measurements. Compare timings on matching hosts.

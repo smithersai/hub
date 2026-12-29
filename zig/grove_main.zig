@@ -92,3 +92,36 @@ test {
     _ = core;
     _ = transports;
 }
+
+// Compare the formatted, top-level test declarations with the compiler's
+// actual test list. A new file with no import must fail the normal suite.
+test "all named Grove unit tests are present in the binary" {
+    const t = std.testing;
+    const dir = try std.Io.Dir.cwd().openDir(t.io, "zig", .{ .iterate = true });
+    defer dir.close(t.io);
+    var files = dir.iterate();
+    var checked: usize = 0;
+    while (try files.next(t.io)) |entry| {
+        if (!std.mem.startsWith(u8, entry.name, "grove") or !std.mem.endsWith(u8, entry.name, ".zig")) continue;
+        const source = try dir.readFileAlloc(t.io, entry.name, t.allocator, .limited(4 << 20));
+        defer t.allocator.free(source);
+        var lines = std.mem.splitScalar(u8, source, '\n');
+        while (lines.next()) |line| {
+            if (!std.mem.startsWith(u8, line, "test \"")) continue;
+            const end = std.mem.findScalarLast(u8, line, '"') orelse return error.MalformedTest;
+            const name = try std.zig.string_literal.parseAlloc(t.allocator, line[5 .. end + 1]);
+            defer t.allocator.free(name);
+            const stem = entry.name[0 .. entry.name.len - ".zig".len];
+            const expected = try std.fmt.allocPrint(t.allocator, "{s}.test.{s}", .{ stem, name });
+            defer t.allocator.free(expected);
+            for (@import("builtin").test_functions) |item| {
+                if (std.mem.eql(u8, item.name, expected)) break;
+            } else {
+                std.debug.print("Test missing from test-grove: {s}\n", .{expected});
+                return error.UnregisteredTest;
+            }
+            checked += 1;
+        }
+    }
+    try t.expect(checked != 0);
+}

@@ -1,0 +1,112 @@
+name: Grove
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '12 4 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: grove-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  GROVE_REVISION: ${{ github.sha }}
+  GROVE_BUILD: ReleaseSafe
+  GROVE_LOG_SEED: ${{ github.event_name == 'schedule' && github.run_number || 1196578373 }}
+
+jobs:
+  core:
+    name: Zig, CLI, HTTP, MCP, C ABI and Docker
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      GROVE_TEST_DOCKER: "1"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.17.1
+      - name: Prepare native dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libsqlite3-dev zlib1g-dev
+          docker pull alpine:3.20
+      - name: Native tests and public clients
+        run: |
+          zig fmt --check build.zig zig/grove*.zig
+          zig build grove test-grove -Doptimize=ReleaseSafe --summary all
+          python3 -B zig/check_grove.py
+          python3 -B zig/check_grove_abi.py
+      - name: Measure cold reads, polling and edits
+        run: |
+          python3 -B bench/check_grove.py
+          python3 -B bench/grove.py --smoke --output grove-benchmark.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: grove-benchmark
+          path: grove-benchmark.json
+          if-no-files-found: error
+      - name: Replay private edits against an independent model
+        run: python3 -B zig/fuzz_grove.py --seed 3187 --steps 82
+      - name: Nightly stateful campaign
+        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+        run: python3 -B zig/fuzz_grove.py --seed "$GITHUB_RUN_NUMBER" --steps 600
+      - name: Coverage-guided diff testing
+        run: |
+          zig build test-grove -Doptimize=ReleaseSafe --summary all \
+            --fuzz=${{ (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && '1M' || '10K' }}
+      - name: Save native crash inputs
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: grove-fuzz
+          path: |
+            .zig-cache/f/
+            .fuzz-crashes/
+          include-hidden-files: true
+          if-no-files-found: ignore
+
+  adapters:
+    name: Cloud storage and sandbox contracts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: grove/cloud
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: '26.15.1'
+          package-manager-cache: false
+      - run: npm ci --ignore-scripts
+      - run: npm run check && npm test
+
+  mac:
+    name: GPUI linked to Zig
+    if: github.event_name != 'schedule'
+    runs-on: macos-26
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: mlugg/setup-zig@d1434d08867e3ee9daa34448df10607b98908d29
+        with:
+          version: 0.17.1
+      - run: zig build grove -Doptimize=ReleaseSafe
+      - name: Rust unit tests and native bridge
+        working-directory: grove/desktop
+        run: |
+          cargo fmt --check
+          cargo test --locked --features gpui_platform/runtime_shaders
+          cargo build --locked --features capture,gpui_platform/runtime_shaders

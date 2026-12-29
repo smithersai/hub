@@ -410,3 +410,97 @@ test "every small script rebuilds both sides, with and without search" {
         try t.expectEqual(new.len, j);
     };
 }
+
+test "overlay file and byte ceilings admit replacements and reject overflow atomically" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const db = try h.Db.open(a, ":memory:");
+    defer db.deinit();
+    try init(db);
+
+    for (0..limits.files) |i| {
+        const path = try fmt(a, "file-{d}", .{i});
+        try edit(db, "many", head_a, path, "a", "b");
+    }
+    try t.expectError(error.push_too_large, edit(db, "many", head_a, "extra", "a", "c"));
+    try edit(db, "many", head_a, "file-0", "a", "replacement");
+    try t.expectEqual(limits.files, (try exportChanges(db, "many")).len);
+    try t.expectEqualStrings("replacement", (try read(db, "many", head_a, "file-0")).?);
+    try t.expect(try read(db, "many", head_a, "extra") == null);
+
+    const full = try a.alloc(u8, limits.fileBytes);
+    @memset(full, 'x');
+    const count = limits.branchBytes / limits.fileBytes;
+    for (0..count) |i| {
+        try edit(db, "big", head_a, try fmt(a, "file-{d}", .{i}), "", full);
+    }
+    try t.expectError(error.push_too_large, edit(db, "big", head_a, "extra", "", "y"));
+    try edit(db, "big", head_a, "file-0", "", full[1..]);
+    try edit(db, "big", head_a, "extra", "", "y");
+    try t.expectError(error.push_too_large, edit(db, "big", head_a, "extra", "", "yz"));
+    try t.expectEqualStrings("y", (try read(db, "big", head_a, "extra")).?);
+    try t.expectEqualStrings("replacement", (try read(db, "many", head_a, "file-0")).?);
+}
+
+// Independent quadratic oracle for the bounded line sequences below.
+// Insertions and deletions each cost one. There is no substitution operation.
+fn distance(old: []const Str, new: []const Str) usize {
+    var row: [33]usize = undefined;
+    for (0..new.len + 1) |j| row[j] = j;
+    for (old, 1..) |x, i| {
+        var diagonal = row[0];
+        row[0] = i;
+        for (new, 1..) |y, j| {
+            const above = row[j];
+            row[j] = if (std.mem.eql(u8, x, y)) diagonal else 1 + @min(above, row[j - 1]);
+            diagonal = above;
+        }
+    }
+    return row[new.len];
+}
+
+fn fuzzScript(_: void, smith: *t.Smith) !void {
+    const alphabet = [_]Str{ "a\n", "b\n", "a\r\n", "\n", "枝\n", "🌿\n" };
+    var buffers: [2][32]Str = undefined;
+    var sides: [2][]const Str = undefined;
+    for (&buffers, &sides) |*buf, *side| {
+        const n = smith.value(u8) % (buf.len + 1);
+        for (buf[0..n]) |*line| line.* = alphabet[smith.value(u8) % alphabet.len];
+        if (n > 0 and smith.value(bool)) buf[n - 1] = "last";
+        side.* = buf[0..n];
+    }
+    const old, const new = sides;
+    for ([_]usize{ smith.value(u8), max_work }) |budget| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        var work = budget;
+        var i: usize = 0;
+        var j: usize = 0;
+        var edits: usize = 0;
+        for (try script(arena.allocator(), old, new, &work)) |op| {
+            try t.expect(op.mark == ' ' or op.mark == '+' or op.mark == '-');
+            if (op.mark != ' ') edits += 1;
+            if (op.mark != '+') {
+                try t.expect(i < old.len);
+                try t.expectEqualStrings(old[i], op.line);
+                i += 1;
+            }
+            if (op.mark != '-') {
+                try t.expect(j < new.len);
+                try t.expectEqualStrings(new[j], op.line);
+                j += 1;
+            }
+        }
+        try t.expectEqual(old.len, i);
+        try t.expectEqual(new.len, j);
+        if (budget == max_work) try t.expectEqual(distance(old, new), edits);
+    }
+}
+
+test "fuzz diff reconstructs both files and matches minimum edit distance" {
+    try t.fuzz({}, fuzzScript, .{ .corpus = &.{
+        "",                          "\x00\x01b\x01",                "\x03aaa\x00\x03aba\x00",
+        "\x04abab\x01\x05babab\x00", "\x06abcdef\x00\x06fedcba\x01", "\x20aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb\x00\x10bbbbbbbbbbbbbbbb\x00",
+    } });
+}

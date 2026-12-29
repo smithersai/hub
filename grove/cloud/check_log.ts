@@ -571,3 +571,78 @@ test("stock Git rebuilds refs, commits and files from the bucket alone", async (
   git(root, ["clone", "-q", fresh.path, "clone"])
   assert.equal(readFileSync(join(root, "clone", "file.txt"), "utf8"), lines.join("\n"))
 })
+
+// This oracle stores the visible heads and a count. It neither reads the
+// serialized index nor calls the production update or replay helpers.
+test("seeded push histories agree with a ref map across cold starts and lost acknowledgements", async () => {
+  const seed = Number(process.env.GROVE_LOG_SEED ?? 0x47525645)
+  assert.ok(Number.isSafeInteger(seed))
+  let state = seed >>> 0
+  const sample = (count: number): number => {
+    state = (Math.imul(state, 1664525) + 1013904223) >>> 0
+    return Math.floor((state / 2 ** 32) * count)
+  }
+  const { s3 } = await newProject()
+  const heads = new Map<string, number>()
+  let published = 0
+  let cache = new MemoryCache()
+  const modes = ["advance", "delete", "stale", "lost", "outage", "replay"] as const
+  const counts = new Map<string, number>()
+  for (let step = 1; step <= 72; step++) {
+    const mode = modes[step % modes.length]!
+    const ref = "refs/heads/test-" + sample(5)
+    const prior = heads.get(ref) ?? null
+    const next = mode === "delete" && prior !== null ? null : step
+    const old = mode === "stale" ? 1000 + step : prior
+    const request = {
+      operation: "publish-" + step,
+      updates: [change(ref, old, next)],
+      pack: next === null ? null : fakePack("payload-" + sample(8))
+    }
+    const context = "seed=" + seed + " step=" + step + " mode=" + mode
+    try {
+      const writer = openLog(s3, { attempts: 1 })
+      s3.intercept = (call) => {
+        if (isIndexPut(call) && mode === "outage") throw new TypeError("connection interrupted")
+        const reply = call.deliver()
+        if (isIndexPut(call) && mode === "lost") throw new TypeError("response lost")
+        return reply
+      }
+      if (mode === "stale") {
+        await fails(writer.push(request), "ref-conflict")
+      } else {
+        if (mode === "outage" || mode === "lost") {
+          await fails(writer.push(request), "unknown-outcome")
+          s3.intercept = null
+          const observed = await openLog(s3).read()
+          assert.equal(observed.seq, published + Number(mode === "lost"))
+          const retry = await openLog(s3).push(request)
+          assert.equal(retry.replayed, mode === "lost")
+        } else {
+          assert.equal((await writer.push(request)).replayed, false)
+        }
+        published++
+        if (next === null) heads.delete(ref)
+        else heads.set(ref, next)
+        if (mode === "replay") {
+          const repeat = await openLog(s3).push(request)
+          assert.equal(repeat.seq, published)
+          assert.ok(repeat.replayed)
+        }
+      }
+      counts.set(mode, (counts.get(mode) ?? 0) + 1)
+      // Occasionally let one reader lag across several publications.
+      if (step % 7 === 0) continue
+      if (step % 13 === 0) cache = new MemoryCache()
+      const cursor = await openLog(s3).hydrate(cache)
+      assert.equal(cursor.seq, published)
+      assert.deepEqual(cache.refs, new Map([...heads].map(([name, value]) => [name, oid(value)])))
+    } catch (cause) {
+      throw new Error(context, { cause })
+    } finally {
+      s3.intercept = null
+      s3.calls.length = 0
+    }
+  }
+  for (const mode of modes) assert.equal(counts.get(mode), 12)
+})
