@@ -37,6 +37,10 @@ See [`docs/architecture.md`](docs/architecture.md) for the full technical design
 - **Backs [Smithers](https://smithers.sh) (`smithersai/smithers`) sandboxes and workflows:** Supplies immutable SHA-256 content-addressed blobs, byte-for-byte `SFS1` binary tree manifests, `BCH1` sibling prefetch batches for `sfsd`, O(1) sandbox forks, generation-guarded overlays, and shared `pnpm`/`bun` package stores across local `smithers-hub` daemons and Cloudflare Workers (R2 + SQL).
 - **Pairs with [Smithers CI](https://ci.smithers.sh) (`smithersai/smithers-ci`) & [Smithers Action](https://github.com/smithersai/action):** Supports isolated stacked-changeset and sandbox workflows across Smithers Cloud factories, while this repository runs its own durable `gardening` and `formal-verify` flows declared in [`.smithers/factory.json`](.smithers/factory.json).
 
+## Native Zig server
+
+[Run the native Hub daemon](docs/zig.md) for local Git hosting, SFS reads, snapshots and peer sync. Use a fresh data directory. The native binary uses its own SQLite schema and runs independently of the Node and Worker entry points. The [S3 push log](docs/s3-push-log.md) is a planned storage design.
+
 ## Features
 
 - **Injected `ObjectStore`**: Immutable SHA-256 content-addressed blobs & `SFS1` binary tree manifests with integrity verification on every `put`/`get` (`ObjectStoreDisk` with atomic temp+fsync+dir-fsync-chain, `ObjectStoreR2`, `ObjectStoreMemory`).

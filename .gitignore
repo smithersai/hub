@@ -6,3 +6,8 @@ formal/.lake/
 *.db
 *.db-shm
 *.db-wal
+
+# Native Zig server
+.zig-cache/
+zig-out/
+.hub-zig/

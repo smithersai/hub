@@ -1,0 +1,7 @@
+.{
+    .name = .smithers_hub,
+    .version = "0.1.0",
+    .minimum_zig_version = "0.17.1",
+    .fingerprint = 0x35ba15055a6831d1,
+    .paths = .{ "build.zig", "build.zig.zon", "zig", "LICENSE", "docs/zig.md" },
+}
