@@ -73,7 +73,7 @@ jobs:
       - name: Build and verify Lean 4 proofs
         working-directory: formal
         run: lake build
-      - name: Check every Grove synchronization decision against the Lean table
+      - name: Regenerate Grove sync, publication and private edit contracts
         run: python3 -B verify/grove_sync.py
 
   documentation:

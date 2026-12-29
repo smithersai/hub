@@ -80,26 +80,52 @@ See [cloud adapters](cloud/README.md) for the preview endpoint. Sending a job to
 
 Grove follows [Guillotine’s testing approach](https://github.com/evmts/guillotine/tree/47e4c41cefc4c249247d7b17662e2a44979d107f). Run these commands from the Hub root with Zig 0.17.1, a C compiler, SQLite and zlib development libraries, Git and Python 3. Keep Python assertions enabled. The tests create disposable repositories and private Grove homes.
 
+| Run from the Hub root | What it checks |
+| --- | --- |
+| `pnpm run test:grove:unit` | Isolated Zig tests using memory and in-memory SQLite. Covers draft ownership, navigation, versions, exact UTF-8 limits, Git tree parsing, cache identity and expiry, branch isolation, rollback, capacity and retention. Needs no repo, network or running service. |
+| `pnpm run test:grove:mutations` | Runs a clean control, then compiles ten [individual faults](../verify/grove_mutants.py) in a disposable copy. Each must fail the named unit test. An unrelated failure or a broken build fails the check. |
+| `pnpm run test:grove:e2e` | Builds Grove, drives CLI, HTTP and MCP clients and links a separate C caller. Checks simultaneous edits, abrupt restart, revocation, patch application and eight [device scenarios](../zig/check_grove_devices.py) with real Git clones. |
+| `pnpm run test:grove:fuzz` | Two coverage-guided Zig targets, a CLI and HTTP state machine, and a differential patch test using Git. See replay instructions below. |
+| `pnpm run test:grove:formal` | Checks the theorem inventory, builds Lean, tests source drift detection and regenerates each fixture byte for byte. Requires the toolchain in `formal/lean-toolchain`. |
+| `pnpm run bench:grove:work` | Fails when a production operation exceeds a deterministic work budget. The timing harness below measures latency separately. |
+
+Run `pnpm run test:grove` for the whole native binary and end-to-end suite. The native binary checks the named test inventory against the compiler's test list and exercises the Lean fixtures. Set `GROVE_TEST_DOCKER=1` with Docker running and `alpine:3.20` preloaded to require the local sandbox test. For the TypeScript adapters run `(cd grove/cloud && npm ci --ignore-scripts && npm run check && npm test)`. The [Mac tests](desktop/README.md) exercise the Rust and Zig bridge and a separate GPUI interaction smoke test.
+
+The device suite gives each clone its own Grove home. A temporary file remote permits deterministic disconnects, rewinds, competing updates and delayed pushes. It checks refs, working files, index, commit history, saved agreements and status. Replay a subset with `python3 -Bu zig/check_grove_devices.py ignored_collision overlap`. Production sync uses HTTPS. These fixtures exercise Git locally and simulate S3 with a test transport. Live network providers require separate integration testing.
+
+### Fuzzing and replay
+
+* [Diff search](../zig/grove_overlay.zig) must reconstruct both sides under limited search. With sufficient budget it must match the minimum edit cost from an independent dynamic program.
+* [State histories](../zig/grove_state_fuzz.zig) compare observable state and errors after each action with a model that never reads SQLite. Inputs mix users and agents, malformed fields, rollbacks and dependent edits. A mismatch prints a reduced sequence to preserve in `regressions`. A planted defect exercises the reducer.
+* [Private edits](../zig/fuzz_grove.py) drives three clients through races, offline revisions, restarts and stale exports. It checks source bytes and refs. [Patch replay](../zig/fuzz_grove_patches.py) applies each growing patch to a separate Git index, checks every file's bytes and executable bit, then reverses it and checks the original tree ID.
+
+[Grove CI](../.github/workflows/grove.yml) runs 10,000 diff inputs, 2,000 state histories, 82 client operations and 32 patch rounds on pushes to main and pull requests. Scheduled and manual runs raise the native budgets to one million and 50,000 and add 600 client operations and 128 patch rounds seeded by the workflow run number. Reproduce a failure with the printed seed, step count, Python version and binary. CI saves native crash inputs on failure.
+
 ```sh
-pnpm run test:grove
-pnpm run test:grove:fuzz
-(cd grove/cloud && npm ci --ignore-scripts && npm run check && npm test)
-(cd formal && lake build)
-python3 scripts/check-lean.py
-python3 -B verify/grove_sync.py
+zig build fuzz-grove-diff -Doptimize=ReleaseSafe --fuzz=1M
+zig build fuzz-grove-state -Doptimize=ReleaseSafe --fuzz=50K
+zig build grove -Doptimize=ReleaseSafe
+python3 -B zig/fuzz_grove.py --seed 3187 --steps 82
+python3 -B zig/fuzz_grove_patches.py --seed 3187 --steps 32
 ```
 
-| Check | What a failure means |
-| --- | --- |
-| Unit tests | Zig compares the named top-level tests in formatted `zig/grove*.zig` files with the tests compiled into the binary. Boundary cases exercise exact file and byte limits, replacement and rollback. |
-| End to end | CLI, HTTP, MCP and a separately linked C program exercise the real core. Contending clients must have a single winner. Restarts must preserve comments and revocations. Git must apply exported patches byte for byte to a scratch index while the checkout stays unchanged. |
-| Fuzzing | A native coverage-guided target reconstructs both sides of a diff even under a tight work budget. With enough budget it also checks minimum edit cost against an independent dynamic program. A separate [stateful test](../zig/fuzz_grove.py) checks the CLI and two HTTP clients against a model through edits, stale requests, races, head changes and restarts. |
-| Formal verification | [Lean](../formal/HubFormal/GroveSync.lean) proves properties of the branch sync decision given transitive, antisymmetric ancestry. A permitted update preserves the previous head and last agreement. Zig checks all 16 combinations against the generated table. The [drift check](../verify/grove_sync.py) flags changes to how Zig gathers facts and acts on decisions. Review the proof assumptions before updating any digest. Git commands, disk I/O and the network remain outside this proof. |
-| Benchmarks | The [harness](../bench/grove.py) verifies results before reporting CLI startup, saved state, HTTP state, polling, open, edit and discard times on a fixed repository with 241 files, 60 commits and nine branches. Cold starts use a new Grove home. The OS file cache may be warm. |
+### What the proofs cover
 
-For sandbox execution, preload `alpine:3.20` and run `GROVE_TEST_DOCKER=1 pnpm run test:grove`. The [cloud tests](cloud/check_log.ts) simulate S3 failures, retries after lost acknowledgements and rebuilding a stale cache. Set `GROVE_LOG_SEED` to replay a push sequence. The [Mac tests](desktop/README.md) exercise the real Rust and Zig bridge and a separate GPUI interaction smoke test.
+Lean checks models over histories of arbitrary length. The finite comparisons exercise production code against those models. [Source pins](../verify/grove_sync.py) require review when a corresponding implementation changes. Recheck the model assumptions, counterexamples and correspondence tests before updating a digest. The [main workflow](../.github/workflows/ci.yml) and Smithers run the comparison after building Lean.
 
-[Grove CI](../.github/workflows/grove.yml) runs on pull requests and pushes to main. It saves raw benchmark samples and runs a fixed sequence plus 10,000 native fuzz iterations. Nightly and manual runs add a 600-step sequence and increase the native budget to one million. On a sequence failure, rerun the printed command with the same Python version and binary. For example, run `python3 -B zig/fuzz_grove.py --seed 3187 --steps 82`. Preserve failing inputs as regression tests. The [main CI workflow](../.github/workflows/ci.yml) and Smithers formal verification run the Lean comparison.
+| Model | Safety property | Production comparison |
+| --- | --- | --- |
+| [Branch sync](../formal/HubFormal/GroveSync.lean) | Given transitive, antisymmetric ancestry, a permitted move preserves the prior head and last agreement. Only one result per generation can publish. Disabling sync retires pending results even across re-enabling. | Zig checks all 16 ancestry inputs and compares SQLite after every step of 625 four-event schedules. These cover two delayed completions, a fresh check and changes of consent. The generation guard protects recorded state. It cannot cancel a Git command already in flight. |
+| [Private edits](../formal/HubFormal/GroveOverlay.lean) | Each branch retains one base and obeys file and byte limits. A stale edit cannot overwrite another. An uninterrupted edit retains its first original. Other branches cannot change this branch's answers or rows. | [SQLite replay](../zig/grove_overlay_contract.zig) checks 21 actions in all 375 reachable states of the chosen finite inputs, starting empty, one file short of capacity or three bytes short of capacity. It checks results, private rows, bytes, reads and staleness. |
+| [Push publication](../formal/HubFormal/GrovePublication.lean) | With immutable staged packs and atomic index replacement using non-reused versions, committed history remains a prefix, IDs stay unique, and retries and stale deliveries cannot republish a push. | [Adapter tests](cloud/check_log.ts) compare the durable index and rehydrated refs after each of 384 events across 96 two-writer schedules with dropped requests, lost replies and retries. |
+
+The models assume correct storage primitives. They do not prove SQLite, Git, the network, the compiler or a deployed object store correct.
+
+### Resource budgets
+
+[SQL measurements](../zig/grove_cost.zig) use SQLite statement counters on the real queries. For up to 512 issues with three comments each, loading discussions must take at most six statements and stay within a linear instruction budget. Exporting one private file with 4,096 unrelated edits must avoid scans and sorts. Reading the latest 50 runs from 4,096 rows must fit a 128 KiB application buffer for the fixture, even with four 1 MiB archives. Diff search checks constant search work for one substitution with growing unchanged context, and bounded search on disjoint files. Scanning input and writing output still take linear work.
+
+For the cloud adapter, a warm read requires one index request. Catch-up requires one additional GET per missing pack in the fixture. Any failed fetch must leave the visible cursor and refs at the last complete replay.
 
 ### Comparing performance
 
