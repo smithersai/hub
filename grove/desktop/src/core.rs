@@ -70,7 +70,25 @@ pub struct Run {
 }
 
 #[derive(Default, Deserialize)]
+#[serde(default)]
+pub struct Storage {
+    pub status: String,
+    pub reason: Option<String>,
+    pub scope: String,
+    pub basis: String,
+    pub views: Option<u64>,
+    pub used_bytes: Option<u64>,
+    pub saved_bytes: Option<u64>,
+    pub baseline_bytes: Option<u64>,
+    pub shared_bytes: Option<u64>,
+    pub private_bytes: Option<u64>,
+    pub edit_bytes: Option<u64>,
+}
+
+#[derive(Default, Deserialize)]
 pub struct Workspace {
+    #[serde(default)]
+    pub storage: Option<Storage>,
     pub version: i64,
     pub owner: String,
     pub repo: String,
@@ -155,6 +173,14 @@ pub struct Update {
     pub started: Instant,
 }
 
+fn poll_plan(failures: u8) -> (Duration, Option<&'static str>) {
+    match failures {
+        0 => (Duration::from_millis(550), Some("poll")),
+        1..=5 => (Duration::from_secs(2 << (failures - 1)), Some("state")),
+        _ => (Duration::from_secs(30), None),
+    }
+}
+
 pub fn connect(repo: String) -> (Sender<Request>, async_channel::Receiver<Update>) {
     let (tx, rx) = mpsc::channel::<Request>();
     let (out, updates) = async_channel::bounded(4);
@@ -197,7 +223,10 @@ pub fn connect(repo: String) -> (Sender<Request>, async_channel::Receiver<Update
         let mut enabled_branch = None;
         let mut version = None;
         let mut refresh = true;
+        let mut failures = 0u8;
         loop {
+            let (delay, read) = poll_plan(failures);
+            let mut timed = false;
             let Request { mut data, started } = if refresh {
                 refresh = false;
                 Request {
@@ -205,19 +234,34 @@ pub fn connect(repo: String) -> (Sender<Request>, async_channel::Receiver<Update
                     started: Instant::now(),
                 }
             } else {
-                match rx.recv_timeout(Duration::from_millis(550)) {
+                match rx.recv_timeout(delay) {
                     Ok(request) => request,
                     Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
-                        let Some(v) = version else { continue };
+                        let (Some(v), Some(method)) = (version, read) else {
+                            continue;
+                        };
+                        timed = true;
                         Request {
-                            data: json!({"action":"poll","version":v}),
+                            data: if method == "poll" {
+                                json!({"action":"poll","version":v})
+                            } else {
+                                json!({"action":"state"})
+                            },
                             started: Instant::now(),
                         }
                     }
                 }
             };
-            let action = data["action"].as_str().unwrap().to_owned();
+            let action = if timed {
+                "poll"
+            } else {
+                data["action"].as_str().unwrap()
+            }
+            .to_owned();
+            if action == "reload" {
+                data = json!({"action":"state"});
+            }
             data["repo"] = Value::String(repo.clone());
             let result = match dispatch(&data) {
                 Ok(Some(mut workspace)) => {
@@ -250,19 +294,19 @@ pub fn connect(repo: String) -> (Sender<Request>, async_channel::Receiver<Update
                         .max_by_key(|(_, line)| line.len())
                         .map(|(i, _)| i);
                     version = Some(workspace.version);
+                    failures = 0;
                     Ok(workspace)
                 }
-                Ok(None) if action == "poll" => continue,
+                Ok(None) if data["action"] == "poll" => continue,
                 Ok(None) => Err("No workspace was returned.".into()),
-                Err(error) => {
-                    // Re-read after a rejected write. Never replay the mutation.
-                    refresh = action != "state" && action != "poll";
-                    if !refresh {
-                        version = None;
-                    }
-                    Err(error)
-                }
+                Err(error) => Err(error),
             };
+            if result.is_err() {
+                refresh = !matches!(action.as_str(), "state" | "poll" | "reload");
+                if !refresh && version.is_some() {
+                    failures = failures.saturating_add(1);
+                }
+            }
             if out
                 .send_blocking(Update {
                     action,
@@ -288,6 +332,17 @@ mod tests {
         process::Command,
         time::{SystemTime, UNIX_EPOCH},
     };
+
+    #[test]
+    fn failed_polls_force_bounded_full_reads() {
+        assert_eq!(poll_plan(0).1, Some("poll"));
+        for n in 1..=5 {
+            assert_eq!(poll_plan(n).1, Some("state"));
+            assert!(poll_plan(n).0 > poll_plan(n - 1).0);
+        }
+        assert_eq!(poll_plan(6).1, None);
+        assert_eq!(poll_plan(u8::MAX).1, None);
+    }
 
     const CHILD: &str = "GROVE_WORKER_TEST_REPO";
     const FILE: &str = "雪.txt";

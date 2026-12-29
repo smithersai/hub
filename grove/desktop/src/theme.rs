@@ -3,7 +3,9 @@ use gpui::{
     Context, Div, ElementId, Entity, Focusable, FontWeight, Role, Stateful, Svg, Window, div,
     prelude::*, px, rgb, svg,
 };
+use gpui::{ObjectFit, RenderImage, img};
 use serde_json::Value;
+use std::sync::{Arc, OnceLock};
 
 pub const CREAM: u32 = 0xfff9df;
 pub const FOREST: u32 = 0x103933;
@@ -115,6 +117,93 @@ pub fn control(
         .active(|s| s.opacity(0.7))
         .on_click(cx.listener(move |view, _, w, cx| view.invoke(action.clone(), w, cx)))
 }
+static LEAF: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+static TWIG: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
+
+pub fn leaf_face(button: Stateful<Div>, large: bool, cx: &mut Context<Grove>) -> Stateful<Div> {
+    let leaf = LEAF.get_or_init(|| {
+        cx.svg_renderer()
+            .render_single_frame(include_bytes!("../assets/leaf.svg"), 2.)
+            .ok()
+    });
+    let (x, y, lift) = if large { (10., 11., 2.) } else { (2., 2., 1.) };
+    let button = button
+        .relative()
+        .group("grove-leaf")
+        .rounded_full()
+        .text_color(rgb(0x14372b))
+        .focus_visible(|s| s.border(px(0.)).underline())
+        .active(|s| s.opacity(0.92));
+    let Some(leaf) = leaf else {
+        return button.bg(rgb(CREAM)).hover(|s| s.bg(rgb(0xffefb3)));
+    };
+    button
+        .child(
+            div()
+                .absolute()
+                .left(px(-x))
+                .right(px(-x))
+                .top(px(-y))
+                .bottom(px(-y))
+                .group_hover("grove-leaf", move |s| {
+                    s.top(px(-y - lift)).bottom(px(-y + lift))
+                })
+                .child(img(leaf.clone()).size_full().object_fit(ObjectFit::Fill)),
+        )
+        .when(large, |button| {
+            let twig = TWIG.get_or_init(|| {
+                cx.svg_renderer()
+                    .render_single_frame(include_bytes!("../assets/twig.svg"), 2.)
+                    .ok()
+            });
+            button.when_some(twig.clone(), |button, twig| {
+                button.child(
+                    div()
+                        .absolute()
+                        .left(px(-21.))
+                        .top(px(-10.))
+                        .size(px(62.))
+                        .group_hover("grove-leaf", |s| s.left(px(-23.)).top(px(-13.)))
+                        .child(img(twig).size_full().object_fit(ObjectFit::Fill)),
+                )
+            })
+        })
+}
+
+pub fn leaf_action(
+    id: &'static str,
+    label: &str,
+    shortcut: Option<&str>,
+    action: Value,
+    cx: &mut Context<Grove>,
+) -> Stateful<Div> {
+    let button = control(id, label, action, cx);
+    leaf_face(button, true, cx)
+        .w(px(220.))
+        .h(px(54.))
+        .flex_none()
+        .justify_center()
+        .pl(px(38.))
+        .pr(px(27.))
+        .gap(px(12.))
+        .text_size(px(17.))
+        .line_height(px(23.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .whitespace_nowrap()
+        .child(div().relative().flex_none().child(label.to_owned()))
+        .when_some(shortcut, |e, key| {
+            e.child(
+                div()
+                    .relative()
+                    .flex_none()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(0x306439))
+                    .child(key.to_owned()),
+            )
+        })
+}
+
 pub fn button(
     id: impl Into<ElementId>,
     label: &str,
@@ -123,38 +212,49 @@ pub fn button(
     primary: bool,
     cx: &mut Context<Grove>,
 ) -> Stateful<Div> {
-    let (bg, fg, line, hover) = if primary {
-        (ACCENT, CREAM, FOREST, 0x11533e)
-    } else {
-        (WHITE, INK, BORDER, HOVER)
-    };
-    control(id, label, action, cx)
+    let button = control(id, label, action, cx)
         .h(px(33.))
         .flex_none()
         .justify_center()
         .px(px(12.))
-        .rounded(px(7.))
-        .border_1()
-        .border_color(rgb(line))
         .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
-        .bg(rgb(bg))
-        .text_color(rgb(fg))
-        .hover(move |s| s.bg(rgb(hover)))
-        .when(!symbol.is_empty(), |e| e.child(icon(symbol, 16., fg)))
-        .child(label.to_owned())
+        .whitespace_nowrap();
+    let button = if primary {
+        leaf_face(button, false, cx)
+            .px(px(13.))
+            .font_weight(FontWeight::SEMIBOLD)
+    } else {
+        button
+            .rounded_full()
+            .border_1()
+            .border_color(rgb(0xb7c8b3))
+            .bg(rgb(WHITE))
+            .text_color(rgb(INK))
+            .hover(|s| s.bg(rgb(HOVER)).border_color(rgb(0xb59a56)))
+    };
+    button
+        .when(!symbol.is_empty(), |e| {
+            e.child(icon(symbol, 16., if primary { 0x306439 } else { ACCENT }))
+        })
+        .child(div().relative().child(label.to_owned()))
 }
 pub fn field(input: &Entity<Field>, height: f32, w: &Window, cx: &Context<Grove>) -> Div {
     let focused = input.focus_handle(cx).is_focused(w);
     row()
         .w_full()
         .h(px(height))
-        .px(px(10.))
-        .py(px(6.))
+        .px(px(if focused { 9. } else { 10. }))
+        .py(px(if focused { 5. } else { 6. }))
         .bg(rgb(WHITE))
-        .rounded(px(7.))
+        .text_color(rgb(INK))
+        .rounded(px(9.))
         .border_1()
-        .border_color(rgb(if focused { ACCENT } else { BORDER }))
+        .border_color(rgb(0x98ada0))
+        .when(!focused, |e| e.hover(|s| s.border_color(rgb(0x648775))))
+        .when(focused, |e| {
+            e.border_2().border_color(rgb(ACCENT)).bg(rgb(0xfffdf0))
+        })
         .child(input.clone())
 }
 pub fn avatar(name: &str) -> Div {

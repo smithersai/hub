@@ -20,7 +20,7 @@ grove state --repo "$PWD"
 open grove/desktop/target/Grove.app --args --repo "$PWD"
 ```
 
-The response includes `ok: true`, the selected Git commit, the root directory and an empty issue list on first use. Choose **Open repository** to change projects. Use the root of an existing, trusted, non-bare Git checkout. The tree shows the selected commit. Changes already on disk stay in the original working tree. A detached HEAD can be viewed.
+The response includes `ok: true`, the selected Git commit, the root directory and an empty issue list on first use. Use **Choose a folder** to change projects. Use the root of an existing, trusted, non-bare Git checkout. The tree shows the selected commit. Changes already on disk stay in the original working tree. A detached HEAD can be viewed.
 
 From the repository root, try a discussion.
 

@@ -25,6 +25,7 @@ use std::{
 };
 
 struct Grove {
+    welcome_art: std::cell::OnceCell<Option<views::WelcomeArt>>,
     repo: String,
     cli: String,
     state: Workspace,
@@ -33,6 +34,9 @@ struct Grove {
     pending: bool,
     writing_input: bool,
     error: Option<String>,
+    passive_error: bool,
+    rejected_draft: bool,
+    navigated_at: Instant,
     focus: FocusHandle,
     search: Entity<Field>,
     title: Entity<Field>,
@@ -74,6 +78,7 @@ impl Grove {
             .detach();
         }
         let mut view = Self {
+            welcome_art: std::cell::OnceCell::new(),
             repo: String::new(),
             cli: views::cli_command(),
             state: Workspace::default(),
@@ -82,6 +87,9 @@ impl Grove {
             pending: false,
             writing_input: false,
             error: None,
+            passive_error: false,
+            rejected_draft: false,
+            navigated_at: Instant::now(),
             focus,
             search,
             title,
@@ -98,6 +106,8 @@ impl Grove {
         };
         if let Some(path) = repo {
             view.open(path, w, cx);
+        } else {
+            view.welcome_art.get_or_init(views::WelcomeArt::load);
         }
         #[cfg(feature = "capture")]
         capture::start(w, cx);
@@ -111,6 +121,8 @@ impl Grove {
         self.pending = true;
         self.writing_input = false;
         self.error = None;
+        self.passive_error = false;
+        self.rejected_draft = false;
         self.state = Workspace::default();
         self.search_dirty = false;
         self.draft_dirty = false;
@@ -143,14 +155,23 @@ impl Grove {
     }
 
     fn choose(&self, w: &mut Window, cx: &mut Context<Self>) {
-        let picked = cx.prompt_for_paths(PathPromptOptions {
-            files: false,
-            directories: true,
-            multiple: false,
-            prompt: Some("Open repository".into()),
+        #[cfg(feature = "capture")]
+        let stub = capture::pick();
+        #[cfg(not(feature = "capture"))]
+        let stub: Option<std::path::PathBuf> = None;
+        let picked = stub.is_none().then(|| {
+            cx.prompt_for_paths(PathPromptOptions {
+                files: false,
+                directories: true,
+                multiple: false,
+                prompt: Some("Choose a folder".into()),
+            })
         });
         cx.spawn_in(w, async move |view, cx| {
-            let result = picked.await;
+            let result = match picked {
+                Some(picked) => picked.await,
+                None => Ok(Ok(Some(vec![stub.unwrap()]))),
+            };
             let _ = view.update_in(cx, |view, w, cx| match result {
                 Ok(Ok(Some(paths))) if !paths.is_empty() => match paths[0].to_str() {
                     Some(path) => view.open(path.to_string(), w, cx),
@@ -164,6 +185,7 @@ impl Grove {
     }
 
     fn fail(&mut self, error: impl Into<String>, cx: &mut Context<Self>) {
+        self.passive_error = false;
         self.error = Some(error.into());
         cx.notify();
     }
@@ -184,14 +206,30 @@ impl Grove {
 
     fn receive(&mut self, update: Update, w: &mut Window, cx: &mut Context<Self>) {
         let action = update.action.as_str();
-        if !matches!(action, "poll" | "sync_tick") {
+        let passive = matches!(action, "poll" | "sync_tick" | "state");
+        if passive && !self.state.repo.is_empty() {
+            if self.pending || update.started < self.navigated_at {
+                return;
+            }
+        } else if action != "sync_tick" {
             self.pending = false;
             self.writing_input = false;
         }
         let next = match update.result {
             Ok(next) => next,
             Err(error) => {
-                if matches!(action, "draft" | "edit" | "issue" | "chat" | "comment") {
+                if passive {
+                    if self.error.is_none() || self.passive_error {
+                        self.fail(error, cx);
+                        self.passive_error = true;
+                    }
+                    return;
+                }
+                if matches!(action, "draft" | "edit" | "issue" | "chat" | "comment")
+                    || self.draft_dirty
+                {
+                    self.rejected_draft = true;
+                    self.debounce = None;
                     self.draft_dirty = true;
                 }
                 if action == "search" {
@@ -215,7 +253,18 @@ impl Grove {
             next.selected,
         );
         let new_dialog = next.dialog != old.dialog;
-        if navigated || new_dialog {
+        if self.rejected_draft && passive && (navigated || new_dialog || old.head != next.head) {
+            return;
+        }
+        if clears_error(action, self.passive_error) {
+            self.error = None;
+            self.passive_error = false;
+        }
+        if !passive && !matches!(action, "scroll" | "draft" | "search") {
+            self.rejected_draft = false;
+        }
+        if navigated || new_dialog || action == "reload" {
+            self.navigated_at = Instant::now();
             self.draft_dirty = false;
             self.search_dirty = false;
             self.scroll_timer = None;
@@ -284,7 +333,7 @@ impl Grove {
     }
 
     fn flush(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.pending {
+        if self.pending || self.rejected_draft {
             return;
         }
         if let Some(action) = self.queued.take() {
@@ -308,7 +357,7 @@ impl Grove {
                 .await;
             let _ = view.update(cx, |s, cx| {
                 s.scroll_timer = None;
-                if s.pending || !s.state.dialog.is_empty() {
+                if s.pending || s.rejected_draft || !s.state.dialog.is_empty() {
                     return;
                 }
                 let y = if s.virtual_tree()
@@ -340,7 +389,6 @@ impl Grove {
             && tx.send(request).is_ok()
         {
             self.pending = true;
-            self.error = None;
             cx.notify();
         } else {
             self.fail("The workspace closed. Open the repository again.", cx);
@@ -370,7 +418,15 @@ impl Grove {
                 }
             }
             "submit" => self.submit(w, cx),
-            "retry" => self.open(self.repo.clone(), w, cx),
+            "retry" => {
+                if !self.pending && self.state.repo.is_empty() {
+                    self.send(json!({"action":"state"}), cx);
+                }
+            }
+            action
+                if self.rejected_draft
+                    && !matches!(action, "reload" | "edit" | "issue" | "chat" | "comment")
+                    && !(action == "dialog" && data["dialog"] == "") => {}
             _ if self.pending => {
                 // Serialize follow-up gestures behind debounced input writes.
                 if self.writing_input && self.queued.is_none() {
@@ -403,8 +459,40 @@ impl Grove {
         match (k.modifiers.platform, k.key.as_str()) {
             (true, "q" | "w") => w.remove_window(),
             (true, "o") => self.choose(w, cx),
-            (true, "r") if self.connection.is_some() => {
-                self.invoke(json!({"action":"refresh"}), w, cx)
+            (true, "u")
+                if k.modifiers.shift
+                    && self.connection.is_some()
+                    && self.state.dialog.is_empty()
+                    && ![&self.search, &self.title, &self.body]
+                        .iter()
+                        .any(|field| field.focus_handle(cx).is_focused(w)) =>
+            {
+                self.invoke(dialog("storage"), w, cx)
+            }
+            (false, "enter" | "return")
+                if self.state.repo.is_empty()
+                    && self.state.dialog.is_empty()
+                    && !self.pending
+                    && self.focus.is_focused(w)
+                    && !k.modifiers.shift
+                    && !k.modifiers.control
+                    && !k.modifiers.alt =>
+            {
+                self.choose(w, cx)
+            }
+            (true, "r")
+                if self.connection.is_some()
+                    && !event.is_held
+                    && !k.modifiers.shift
+                    && !k.modifiers.alt
+                    && !k.modifiers.control =>
+            {
+                let action = if self.rejected_draft {
+                    "reload"
+                } else {
+                    "refresh"
+                };
+                self.invoke(json!({"action":action}), w, cx)
             }
             (true, "f")
                 if self.state.tab == "code"
@@ -413,7 +501,7 @@ impl Grove {
             {
                 w.focus(&self.search.focus_handle(cx), cx)
             }
-            (true, "s") if self.state.dialog == "edit" => self.submit(w, cx),
+            (true, "s") if self.state.dialog == "edit" && !event.is_held => self.submit(w, cx),
             (false, "escape") if !self.state.dialog.is_empty() => self.invoke(dialog(""), w, cx),
             (false, "escape") => w.focus(&self.focus, cx),
             (false, "tab") if k.modifiers.shift => w.focus_prev(cx),
@@ -422,6 +510,28 @@ impl Grove {
         }
         cx.stop_propagation();
     }
+}
+
+fn clears_error(action: &str, passive: bool) -> bool {
+    match action {
+        "state" | "poll" => passive,
+        "scroll" | "draft" | "search" | "sync_tick" => false,
+        _ => true,
+    }
+}
+
+#[test]
+fn background_updates_preserve_rejections() {
+    for action in ["state", "poll"] {
+        assert!(clears_error(action, true));
+        assert!(!clears_error(action, false));
+    }
+    for action in ["scroll", "draft", "search", "sync_tick"] {
+        assert!(!clears_error(action, true));
+        assert!(!clears_error(action, false));
+    }
+    assert!(clears_error("tab", false));
+    assert!(clears_error("edit", false));
 }
 
 fn dialog(name: &str) -> Value {
@@ -448,7 +558,16 @@ fn main() {
         .with_assets(assets::Artwork)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
-            let bounds = Bounds::centered(None, size(px(1220.), px(810.)), cx);
+            let dimensions = size(px(1220.), px(810.));
+            #[cfg(feature = "capture")]
+            let dimensions = if std::env::var_os("GROVE_CAPTURE").is_some()
+                && std::env::var_os("GROVE_COMPACT").is_some()
+            {
+                size(px(760.), px(530.))
+            } else {
+                dimensions
+            };
+            let bounds = Bounds::centered(None, dimensions, cx);
             let options = WindowOptions {
                 #[cfg(feature = "capture")]
                 show: std::env::var_os("GROVE_CAPTURE").is_none(),

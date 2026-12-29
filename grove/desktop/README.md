@@ -1,6 +1,6 @@
 # Grove for macOS
 
-Open **Grove.app**, choose **Open repository**, and select the root of an existing Git working tree. The Code tab shows the selected commit, directories and README. Branch selection changes the view while your checkout stays put. Open a text file, choose **Edit**, save with ⌘S, then open **Changes** to review the private edit. Reopen the same repository to recover your view and saved work.
+Open **Grove.app**, use **Choose a folder**, and select the root of an existing Git working tree. The Code tab shows the selected commit, directories and README. Branch selection changes the view while your checkout stays put. Open a text file, choose **Edit**, save with ⌘S, then open **Changes** to review the private edit. Reopen the same repository to recover your view and saved work.
 
 The app links the Zig core and includes a local CLI. There is no server to start. It reads Git commits and stores workspace state under `~/.grove` by default. Use a private absolute directory for `GROVE_HOME` when testing. An error about the data folder means Grove could not verify that it is private and belongs to you.
 
@@ -40,6 +40,18 @@ Trace events measure dispatch to UI response and the next frame callback. The sm
 
 ## Workspace controls
 
+Launch without arguments for **Your workspace**. Choose a local Git root with the primary action or ⌘O. Unlike the browser's **Advanced** public GitHub import, this picker accepts only an existing local checkout. The app has no second import method. An explicit `--repo /absolute/path` skips the welcome screen. Native pairing becomes available after choosing a project because access is scoped to that project.
+
+Choose the local file totals or press ⇧⌘U outside a text field for the storage breakdown. An empty project and an unknown size look different. When sizes are unavailable the project can still work. The **Refresh** control checks Git again after changes outside Grove.
+
+### Recovery
+
+A local database failure affects workspace operations independently of the size comparison. Check free space, permissions or drive availability when the message identifies that cause. Keep the data directory intact. When a background read fails in an open workspace, Grove attempts up to five fresh reads with increasing delays. It never resubmits a rejected edit. If a save fails, copy unsaved text somewhere private before reloading with ⌘R. Check the current revision before saving again. Export existing saved changes before resolving a stale base.
+
+Run `python3 -Bu zig/check_grove_storage.py recovery` at the repository root to exercise database access failure, damage, rollback and recovery on disposable fixtures. Mac tests use a capture-only folder selection stub. A normal build always uses the OS picker.
+
+### Shortcuts
+
 Use ⌘O for another repository, ⌘F to filter a directory, ⌘R to refresh Git, Tab and Shift-Tab for focus, Escape to close a dialog and ⌘Return to submit a discussion. The README preview renders a subset of Markdown for up to 125 lines. Open the file for its source. Source and diff rows are virtualized. Large or binary files may have no text preview.
 
 **Connect agent** opens a local, code-matched invitation. Give the generated command only to the intended agent. Verify its name and matching code before approval. The workspace shares navigation, drafts, private edits, discussions and runs with authorized clients. The Mac folder picker, clipboard and approval decisions stay with the human. **Disconnect** revokes the agent. The GUI reads run results and logs. Jobs are started with the CLI or API.
@@ -47,3 +59,4 @@ Use ⌘O for another repository, ⌘F to filter a directory, ⌘R to refresh Git
 To update this development build, quit Grove and replace the app bundle with a build from the same revision as its core. Keep your Grove home when replacing or removing the app. Saved private edits and discussions live there. There is no automated migration or recovery from a deleted data folder.
 
 The forest painting, sprout and app icon come from the [Grove site](https://github.com/smithersai/smithers/tree/f2509271a23c64c680032d37858da6509179dc61/packages/fs/site). They are bundled and available offline.
+The primary action uses the site's [illustrated button](https://github.com/smithersai/smithers/tree/06e33a1861919b1a626264226e09eb6f228d87d8/packages/fs/site) with bundled leaf and twig SVGs. The hit area stays fixed while the artwork responds to hover. There is no animation loop.
