@@ -312,7 +312,7 @@ const oid_b: [40]u8 = @splat('b');
 const head_a: Str = &oid_a;
 const head_b: Str = &oid_b;
 
-test "edits stay private to a branch and survive a moved head" {
+test "unit: edits stay private to a branch and survive a moved head" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const db = try h.Db.open(arena.allocator(), ":memory:");
@@ -347,7 +347,7 @@ test "edits stay private to a branch and survive a moved head" {
     try edit(db, "main", head_b, "src/a.txt", "new\n", "newer\n");
 }
 
-test "unsafe paths, binary text and large files are refused" {
+test "unit: unsafe paths, binary text and large files are refused" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const db = try h.Db.open(arena.allocator(), ":memory:");
@@ -363,7 +363,7 @@ test "unsafe paths, binary text and large files are refused" {
     try t.expectError(error.object_too_large, edit(db, "main", head_a, "a", "a", large));
 }
 
-test "diff is a patch with context, hunks and final newline marks" {
+test "unit: diff is a patch with context, hunks and final newline marks" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const db = try h.Db.open(arena.allocator(), ":memory:");
@@ -384,7 +384,7 @@ test "diff is a patch with context, hunks and final newline marks" {
     );
 }
 
-test "every small script rebuilds both sides, with and without search" {
+test "unit: every small script rebuilds both sides, with and without search" {
     for (0..16) |left| for (0..32) |right| for ([_]usize{ 0, 3, max_work }) |budget| {
         var arena = std.heap.ArenaAllocator.init(t.allocator);
         defer arena.deinit();
@@ -411,7 +411,7 @@ test "every small script rebuilds both sides, with and without search" {
     };
 }
 
-test "overlay file and byte ceilings admit replacements and reject overflow atomically" {
+test "unit: overlay file and byte ceilings admit replacements and reject overflow atomically" {
     var arena = std.heap.ArenaAllocator.init(t.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -503,4 +503,75 @@ test "fuzz diff reconstructs both files and matches minimum edit distance" {
         "",                          "\x00\x01b\x01",                "\x03aaa\x00\x03aba\x00",
         "\x04abab\x01\x05babab\x00", "\x06abcdef\x00\x06fedcba\x01", "\x20aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb\x00\x10bbbbbbbbbbbbbbbb\x00",
     } });
+}
+
+test "unit: literal keys and a 64-digit base survive reversion and rejected exports" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const db = try h.Db.open(a, ":memory:");
+    defer db.deinit();
+    try init(db);
+    const oid: [64]u8 = @splat('f');
+    for ([_]Str{ "Fix_%", "fix_A", "Fix_B" }) |branch| {
+        for ([_]Str{ "src/%_.zig", "src/ab.zig" }) |path|
+            try edit(db, branch, &oid, path, "α", "β");
+    }
+    try edit(db, "Fix_%", &oid, "src/%_.zig", "later", "α");
+    try t.expectEqual(1, (try exportChanges(db, "Fix_%")).len);
+    try t.expectEqualStrings("β", (try read(db, "Fix_%", &oid, "src/ab.zig")).?);
+    for ([_]Str{ "fix_A", "Fix_B" }) |branch| {
+        const edits = try exportChanges(db, branch);
+        try t.expectEqual(2, edits.len);
+        try t.expectEqualStrings("src/%_.zig", edits[0].path);
+        try t.expectEqualStrings(&oid, edits[0].base);
+    }
+    const block = try a.alloc(u8, 1 << 20);
+    @memset(block, 'a');
+    const replacement = try a.alloc(u8, block.len);
+    @memset(replacement, 'b');
+    try edit(db, "wide", &oid, "a", block, replacement);
+    try t.expect((try diff(db, "wide", &oid)).len > 2 << 20);
+    try edit(db, "wide", &oid, "b", block, replacement);
+    try t.expectError(error.object_too_large, diff(db, "wide", &oid));
+    try t.expectError(error.edits_stale, diff(db, "wide", head_b));
+    const intact = try exportChanges(db, "wide");
+    try t.expectEqual(2, intact.len);
+    for (intact) |change| {
+        try t.expectEqualStrings(block, change.original);
+        try t.expectEqualStrings(replacement, change.body);
+    }
+}
+
+test "work budget: diff search ignores unchanged flanks and caps disjoint replacements" {
+    for ([_]usize{ 1, 128, 32768 }) |n| {
+        var arena = std.heap.ArenaAllocator.init(t.allocator);
+        defer arena.deinit();
+        const a = arena.allocator();
+        const old = try a.alloc(Str, n * 2 + 1);
+        @memset(old, "a\n");
+        const new = try a.dupe(Str, old);
+        new[n] = "b\n";
+        var work: usize = max_work;
+        const localized = try script(a, old, new, &work);
+        try t.expectEqual(old.len + 1, localized.len);
+        for (localized, 0..) |op, i| {
+            const expected: u8 = if (i == n) '-' else if (i == n + 1) '+' else ' ';
+            try t.expectEqual(expected, op.mark);
+            try t.expectEqualStrings(if (expected == '+') "b\n" else "a\n", op.line);
+        }
+        // Five diagonals for a single substitution, independent of context.
+        try t.expect(max_work - work <= 5);
+        @memset(new, "b\n");
+        work = max_work;
+        const replaced = try script(a, old, new, &work);
+        try t.expectEqual(old.len * 2, replaced.len);
+        for (replaced, 0..) |op, i| {
+            try t.expectEqual(@as(u8, if (i < old.len) '-' else '+'), op.mark);
+            try t.expectEqualStrings(if (i < old.len) "a\n" else "b\n", op.line);
+        }
+        // Independent ceiling even if someone raises the production depth.
+        try t.expect(max_work - work <= 131841);
+        try t.expect(max_work - work > 0);
+    }
 }

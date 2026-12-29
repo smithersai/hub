@@ -91,7 +91,9 @@ pub fn main(init: std.process.Init) !void {
 test {
     _ = core;
     _ = transports;
+    _ = @import("grove_cost.zig");
     _ = @import("grove_overlay_contract.zig");
+    _ = @import("grove_state_fuzz.zig");
 }
 
 // Compare the formatted, top-level test declarations with the compiler's

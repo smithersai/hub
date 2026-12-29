@@ -390,7 +390,7 @@ fn testCommit(a: h.Allocator, repo: Str, args: []const Str) !Str {
     return exec(a, t.io, repo, try std.mem.concat(a, Str, &.{ &config, args }), 4096);
 }
 
-test "branch, path and remote validation" {
+test "unit: branch, path and remote validation" {
     for ([_]Str{ "main", "feature/a-b", "é" }) |name| try t.expect(validBranch(name));
     for ([_]Str{ "", "-x", "a..b", "a@{1}", "a:b", "a^", "a b", "/a", "a/", "a//b", ".a", "a/.b", "a.lock", "a*" }) |name| try t.expect(!validBranch(name));
     for ([_]Str{ "", "a", "a/b", ":(glob)x", "-x" }) |path| try t.expect(validPath(path));
@@ -470,4 +470,29 @@ test "reads a fresh repository, then its commits" {
     try t.expectEqualStrings("", detached.branch);
     try t.expectEqualStrings(view.head, detached.head);
     try t.expectEqual(@as(usize, 2), (try inspect(a, io, repo, "main", "")).history.len);
+}
+
+test "unit: NUL-delimited trees keep exact filenames, modes, sizes and object IDs" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const oid = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const long = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+    const items = try parseTree(a, "100755 blob " ++ oid ++ "     0\té\t 🌱\n \x00" ++
+        "120000 blob " ++ long ++ "  42\tlink\x00" ++
+        "160000 commit " ++ oid ++ " -\tsub\x00" ++
+        "040000 tree " ++ long ++ "  -\tSrc\x00");
+    try t.expectEqual(4, items.len);
+    const names = [_]Str{ "é\t 🌱\n ", "link", "sub", "Src" };
+    const kinds = [_]Str{ "file", "link", "dir", "dir" };
+    const sizes = [_]?i64{ 0, 42, null, null };
+    for (items, 0..) |item, i| {
+        try t.expectEqualStrings(names[i], item.entry.name);
+        try t.expectEqualStrings(kinds[i], item.entry.kind);
+        try t.expectEqual(sizes[i], item.entry.size);
+        try t.expectEqualStrings(if (i % 2 == 0) oid else long, item.oid);
+        try t.expectEqual(i == 2, item.submodule);
+    }
+    for ([_]Str{ "missing-tab\x00", "\tpath\x00", "100755 blob\tno-id\x00" }) |bad|
+        try t.expectError(error.git_failed, parseTree(a, bad));
 }

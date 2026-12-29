@@ -48,5 +48,17 @@ fn addGrove(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
         if (lib) artifact.bundle_compiler_rt = true;
         step.dependOn(&b.addInstallArtifact(artifact, .{}).step);
         if (!lib) check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
+        if (!lib) {
+            inline for (.{ "diff", "state" }) |name| {
+                const fuzz = b.addRunArtifact(b.addTest(.{ .root_module = mod, .filters = &.{"fuzz " ++ name} }));
+                b.step("fuzz-grove-" ++ name, "Fuzz Grove " ++ name ++ " with an independent oracle").dependOn(&fuzz.step);
+            }
+            const units = b.addRunArtifact(b.addTest(.{ .root_module = mod, .filters = &.{"unit:"} }));
+            b.step("unit-grove", "Exercise isolated Grove contracts without external processes").dependOn(&units.step);
+            const costs = b.addRunArtifact(b.addTest(.{ .root_module = mod, .filters = &.{"work budget:"} }));
+            costs.stdio = .inherit; // Print work counters directly from the standalone runner.
+            costs.setEnvironmentVariable("GROVE_BENCH_LOG", "1");
+            b.step("bench-grove", "Check deterministic Grove work budgets").dependOn(&costs.step);
+        }
     }
 }
