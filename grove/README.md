@@ -103,6 +103,8 @@ For sandbox execution, preload `alpine:3.20` and run `GROVE_TEST_DOCKER=1 pnpm r
 
 ### Comparing performance
 
+The [desktop bridge test](../zig/check_grove_abi.py) counts Git invocations on every run. Listing 256 entries must take no more calls than listing one, with a ceiling of nine. An unchanged poll, a disabled sync check and a stale write together must invoke Git zero times. This catches unnecessary work even on a busy CI host.
+
 On a quiet machine, build the reference revision and record a baseline. Repeat the build and comparison on the candidate revision using the same machine and toolchain.
 
 ```sh

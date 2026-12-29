@@ -3,10 +3,53 @@
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
+
+
+def check_git_budget(repo, client, env, sizes):
+    """Count processes on the real desktop path without putting a timer on CI."""
+    trace = client.parent / "git-calls"
+    proxy = client.parent / "git"
+    git = shutil.which("git", path=env["PATH"])
+    assert git
+    proxy.write_text(f"#!/bin/sh\nprintf x >> {shlex.quote(str(trace))}\nexec {shlex.quote(git)} \"$@\"\n")
+    proxy.chmod(0o700)
+    counted = {**env, "PATH": str(client.parent) + os.pathsep + env["PATH"]}
+
+    def run(*actions):
+        trace.write_bytes(b"")
+        data = "".join(json.dumps(dict(repo=str(repo), **a)) + "\n" for a in actions)
+        raw = subprocess.check_output([client], input=data.encode(), cwd=repo, env=counted, timeout=60)
+        replies = [json.loads(line) for line in raw.splitlines()]
+        assert len(replies) == len(actions)
+        return replies, trace.stat().st_size
+
+    # Initialize the private DB outside the measured calls. The positive
+    # control below ensures a bypassed counter cannot silently pass.
+    replies, calls = run(dict(action="state"))
+    assert replies[0]["ok"] and calls > 0
+    counts = []
+    for path, size in sizes.items():
+        replies, calls = run(dict(action="open", path=path))
+        view = replies[0]["data"]
+        assert view["path"] == path and len(view["entries"]) == size
+        assert all(e["message"] == "base" for e in view["entries"])
+        counts.append(calls)
+    # A wider listing must not add a subprocess per file. Nine is the
+    # measured budget including the tree and its bounded annotation walk.
+    assert 0 < counts[1] <= counts[0] <= 9, counts
+    version = view["version"]
+    replies, calls = run(dict(action="poll", version=version), dict(action="sync_tick"),
+                         dict(action="draft", expected_version=version - 1, title="", body="stale"))
+    assert replies[:2] == [{"ok": True, "data": None}] * 2
+    assert replies[2] == {"ok": False, "error": "stale_version"}
+    assert calls == 0, calls
+    print(f"PASS Git calls for 1 and 256 entries {counts}, unchanged poll, disabled sync and stale write 0")
 
 
 def check(root):
@@ -38,9 +81,15 @@ def check(root):
     }
     for path, (original, _) in cases.items():
         (repo / path).write_bytes(original.encode())
+    sizes = {"small": 1, "wide": 256}
+    for dirname, size in sizes.items():
+        (repo / dirname).mkdir()
+        for n in range(size):
+            (repo / dirname / f"file-{n}.txt").write_bytes(b"text\n")
     git("add", ".")
     git("commit", "-qm", "base")
     head = git("rev-parse", "HEAD").decode().strip()
+    check_git_budget(repo, client, env, sizes)
     requests = ["{", "null"]
 
     def send(action, **fields):
