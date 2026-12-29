@@ -39,7 +39,9 @@ See [`docs/architecture.md`](docs/architecture.md) for the full technical design
 
 ## Native Zig server
 
-[Run the native Hub daemon](docs/zig.md) for local Git hosting, SFS reads, snapshots and peer sync. Use a fresh data directory. The native binary uses its own SQLite schema and runs independently of the Node and Worker entry points. The [S3 push log](docs/s3-push-log.md) is a planned storage design.
+[Run the native Hub daemon](docs/zig.md) for local Git hosting, SFS reads, snapshots and peer sync. Use a fresh data directory. The native binary uses its own SQLite schema and runs independently of the Node and Worker entry points. The [S3 push log](docs/s3-push-log.md) has a separately tested [storage adapter](grove/cloud/README.md). The live daemon still stores its data in SQLite.
+
+[**Try Grove on Mac**](grove/README.md) to browse a local Git repository, edit a private copy, connect an MCP agent, discuss issues and run a sandbox by hand. The Rust GPUI app embeds its Zig core and includes a CLI.
 
 ## Features
 

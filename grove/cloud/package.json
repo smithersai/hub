@@ -1,0 +1,22 @@
+{
+  "name": "grove-cloud",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "check": "tsc --noEmit",
+    "test": "node --test check_*.ts",
+    "build": "cf build"
+  },
+  "dependencies": {
+    "@cloudflare/sandbox": "1.0.3",
+    "aws4fetch": "1.0.20"
+  },
+  "devDependencies": {
+    "@cloudflare/vite-plugin": "2.2.3",
+    "@cloudflare/workers-types": "5.20261225.1",
+    "@types/node": "24.19.5",
+    "cf": "1.4.0",
+    "typescript": "5.9.3",
+    "vite": "8.4.6"
+  }
+}

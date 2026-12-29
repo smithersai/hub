@@ -1,0 +1,11 @@
+# Keep this tag equal to the installed @cloudflare/sandbox version.
+FROM docker.io/library/debian:trixie-slim
+COPY --from=docker.io/cloudflare/sandbox:1.0.3 /usr/local/bin/sandbox-shim /usr/local/bin/sandbox-shim
+
+# sandbox.ts needs these. The GNU flags fail here instead of on a request.
+RUN command -v bash && command -v env && command -v tail \
+  && base64 -w0 /dev/null && stat -c %s /dev/null \
+  && tar --version && timeout --kill-after=1 1 true
+
+RUN mkdir /workspace
+CMD ["sleep", "infinity"]

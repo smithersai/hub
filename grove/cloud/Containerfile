@@ -1,0 +1,8 @@
+# Supply a static Linux x86_64 build of the native daemon in ./image.
+# This preview deliberately uses a disposable, unprivileged data directory.
+FROM docker.io/library/alpine:3.23
+COPY --chmod=0755 smithers-hub /usr/local/bin/smithers-hub
+USER 65534:65534
+RUN ["/usr/local/bin/smithers-hub", "--help"]
+EXPOSE 7780
+ENTRYPOINT ["/usr/local/bin/smithers-hub", "--host", "0.0.0.0", "--dir", "/tmp/hub", "--port", "7780"]
