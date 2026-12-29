@@ -27,6 +27,10 @@ const eq = h.eq;
 const State = enum { off, pending, synced, conflict, @"error" };
 const Outcome = struct { state: State, message: Str };
 
+pub fn currentSchema(db: h.Db) !bool {
+    return db.exists("SELECT 1 FROM pragma_table_info('grove_sync') WHERE name='generation'", .{});
+}
+
 pub fn init(db: h.Db) !void {
     try overlay.init(db);
     try db.exec(
@@ -41,9 +45,14 @@ pub fn init(db: h.Db) !void {
         \\  remote TEXT,
         \\  checked INTEGER,
         \\  synced INTEGER,
-        \\  failures INTEGER NOT NULL DEFAULT 0
+        \\  failures INTEGER NOT NULL DEFAULT 0,
+        \\  generation INTEGER NOT NULL DEFAULT 0
         \\) STRICT;
     );
+    // Check again under openDb's write transaction. Another process may
+    // already have upgraded the database while this one waited for the lock.
+    if (!try currentSchema(db))
+        try db.exec("ALTER TABLE grove_sync ADD COLUMN generation INTEGER NOT NULL DEFAULT 0");
 }
 
 fn optional(rows: h.Rows, i: c_int) !?Str {
@@ -80,11 +89,11 @@ pub fn status(db: h.Db, branch: Str) !Str {
 /// a changed origin. Turning it on while it is on changes nothing.
 pub fn setEnabled(db: h.Db, branch: Str, enabled: bool) !void {
     try checkBranch(branch);
-    if (!enabled) return db.run("UPDATE grove_sync SET enabled=0,state='off',message='Sync is off.' WHERE branch=?", .{branch});
+    if (!enabled) return db.run("UPDATE grove_sync SET enabled=0,state='off',message='Sync is off.',generation=generation+1 WHERE branch=? AND enabled=1", .{branch});
     try db.run(
         \\INSERT INTO grove_sync(branch,enabled,state,message) VALUES(?,1,'pending','Waiting for the first check.')
         \\ON CONFLICT(branch) DO UPDATE SET enabled=1,state=excluded.state,message=excluded.message,
-        \\  origin=NULL,agreed=NULL,local=NULL,remote=NULL,checked=NULL,synced=NULL,failures=0
+        \\  origin=NULL,agreed=NULL,local=NULL,remote=NULL,checked=NULL,synced=NULL,failures=0,generation=generation+1
         \\WHERE grove_sync.enabled=0
     , .{branch});
 }
@@ -106,19 +115,25 @@ fn stepWith(db: h.Db, io: std.Io, repo: Str, branch: Str, files: bool) !void {
         .ref = try std.mem.concat(db.a, u8, &.{ "refs/heads/", branch }),
         .files = files,
     };
-    {
-        const rows = try db.query("SELECT origin,agreed FROM grove_sync WHERE branch=? AND enabled=1", .{branch});
+    const generation = blk: {
+        const rows = try db.query("SELECT origin,agreed,generation FROM grove_sync WHERE branch=? AND enabled=1", .{branch});
         defer rows.deinit();
         if (!try rows.next()) return;
         run.origin = try optional(rows, 0);
         run.agreed = try optional(rows, 1);
-    }
+        break :blk rows.int(2);
+    };
     const outcome = run.advance() catch |err| try failed(err, "Git could not check this repository. The next check will try again.");
-    // Sync may have been turned off during the check. Leave that state alone.
-    try db.run(
+    try publish(run, generation, outcome, std.Io.Timestamp.now(io, .real).toMilliseconds());
+}
+
+// A timestamp or head can repeat. An accepted result and a change of consent
+// each retire the generation that a check read before contacting Git.
+fn publish(run: Run, generation: i64, outcome: Outcome, now: i64) !void {
+    try run.db.run(
         \\UPDATE grove_sync SET state=?1,message=?2,origin=?3,agreed=?4,local=?5,remote=?6,checked=?7,
-        \\  synced=CASE WHEN ?8 THEN ?7 ELSE synced END,failures=CASE WHEN ?9 THEN failures+1 ELSE 0 END
-        \\WHERE branch=?10 AND enabled=1
+        \\  synced=CASE WHEN ?8 THEN ?7 ELSE synced END,failures=CASE WHEN ?9 THEN failures+1 ELSE 0 END,generation=generation+1
+        \\WHERE branch=?10 AND enabled=1 AND generation=?11
     , .{
         @as(Str, @tagName(outcome.state)),
         outcome.message,
@@ -126,10 +141,11 @@ fn stepWith(db: h.Db, io: std.Io, repo: Str, branch: Str, files: bool) !void {
         run.agreed,
         run.local,
         run.remote,
-        std.Io.Timestamp.now(io, .real).toMilliseconds(),
+        now,
         outcome.state == .synced,
         outcome.state == .@"error",
-        branch,
+        run.branch,
+        generation,
     });
 }
 
@@ -290,8 +306,8 @@ const Run = struct {
         if (!eq(line(try s.exec(&.{ "rev-parse", "--symbolic-full-name", "HEAD" })), s.ref))
             return pending("Origin has new commits. Another worktree has this branch checked out, so Grove did not move it.");
         if (changes.len != 0) return pending("Origin has new commits. Commit or undo the changes in the working copy to receive them.");
-        // The merge refuses to overwrite an untracked file or a late change.
-        _ = s.exec(&.{ "merge", "--quiet", "--ff-only", "--no-squash", "--no-autostash", remote }) catch |err| return s.unmoved(err, local);
+        // Git normally overwrites ignored files, including local settings.
+        _ = s.exec(&.{ "merge", "--quiet", "--ff-only", "--no-squash", "--no-autostash", "--no-overwrite-ignore", remote }) catch |err| return s.unmoved(err, local);
         s.local = try s.head(s.ref);
         if (s.local == null or !eq(s.local.?, remote)) return pending("The local branch moved during the check. The next check will try again.");
         return s.agree(remote);
@@ -354,7 +370,7 @@ fn safeRemote(url: Str, files: bool) bool {
 
 const t = std.testing;
 
-test "only plain HTTPS origins and exact branch names are accepted" {
+test "unit: only plain HTTPS origins and exact branch names are accepted" {
     for ([_]Str{ "https://example.org/acme/hub.git", "https://example.org:8443/a" }) |url| try t.expect(safeRemote(url, false));
     for ([_]Str{ "", "http://example.org/a", "https://user:token@example.org/a", "https://user@example.org/a", "https:///a", "https://example.org", "https://example.org/", "https://-x/a", "https://example.org/a\nhttps://example.org/b", "https://example.org/a?b", "git@example.org:a/b", "ext::sh -c id", "file:///tmp/a", "--upload-pack=x" }) |url| try t.expect(!safeRemote(url, false));
     try t.expect(safeRemote("file:///tmp/a", true));
@@ -365,7 +381,7 @@ test "only plain HTTPS origins and exact branch names are accepted" {
     try t.expect(find("99 refs/heads/a/b\n", ' ', "refs/heads/a") == null);
 }
 
-test "only a fast-forward that respects the last agreement moves a side" {
+test "unit: only a fast-forward that respects the last agreement moves a side" {
     const all: Facts = .{ .local_behind = false, .remote_behind = false, .local_kept = true, .remote_kept = true };
     var f = all;
     try t.expectEqual(Move.diverged, decide(f));
@@ -501,7 +517,7 @@ test "a branch publishes, pulls, waits, conflicts and recovers against a bare or
 
 // formal/GroveSyncCases.lean prints the fixture. Each row holds the four facts
 // in field order as bits, then the move. Rows count up from 0000 to 1111.
-test "every decision matches the Lean model" {
+test "unit: every decision matches the Lean model" {
     var rows = std.mem.splitScalar(u8, @embedFile("grove_sync_cases.txt"), '\n');
     for (0..16) |n| {
         const f: Facts = .{
@@ -521,4 +537,92 @@ test "every decision matches the Lean model" {
         try t.expectEqualStrings(rows.next() orelse return error.MissingCase, actual);
     }
     try t.expectEqualStrings("", rows.rest());
+}
+
+test "unit: delayed sync cannot outlive a consent change or a result in the same millisecond" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const db = try h.Db.open(arena.allocator(), ":memory:");
+    defer db.deinit();
+    try init(db);
+    try setEnabled(db, "main", true);
+    try setEnabled(db, "other", true);
+    const other = try status(db, "other");
+    // Exercise the upgrade with pre-existing agreements.
+    try db.exec("UPDATE grove_sync SET agreed='original' WHERE branch='main'");
+    const original = try status(db, "main");
+    try db.exec("ALTER TABLE grove_sync DROP COLUMN generation");
+    try t.expect(!try currentSchema(db));
+    try init(db);
+    try init(db);
+    try t.expectEqualStrings(original, try status(db, "main"));
+
+    const run: Run = .{ .db = db, .io = t.io, .repo = "", .branch = "main", .ref = "", .files = false, .agreed = "new" };
+    try publish(run, 0, .{ .state = .synced, .message = "winner" }, 10);
+    const winner = try status(db, "main");
+    try t.expect(try db.exists("SELECT 1 FROM grove_sync WHERE branch='main' AND state='synced' AND agreed='new' AND synced=10 AND generation=1", .{}));
+    for ([_]i64{ 10, 9, 11 }) |now| {
+        try publish(run, 0, conflict("delayed"), now);
+        try t.expectEqualStrings(winner, try status(db, "main"));
+    }
+    try setEnabled(db, "main", false);
+    const off = try status(db, "main");
+    try publish(run, 1, pending("late"), 12);
+    try t.expectEqualStrings(off, try status(db, "main"));
+    try setEnabled(db, "main", true);
+    try setEnabled(db, "main", true);
+    const reset = try status(db, "main");
+    try publish(run, 1, conflict("old origin"), 13);
+    try t.expectEqualStrings(reset, try status(db, "main"));
+    try publish(run, 3, pending("fresh"), 8);
+    try t.expect(try db.exists("SELECT 1 FROM grove_sync WHERE branch='main' AND message='fresh' AND checked=8 AND generation=4", .{}));
+    try t.expectEqualStrings(other, try status(db, "other"));
+}
+
+test "all short histories of overlapping checks and consent changes match Lean" {
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const db = try h.Db.open(arena.allocator(), ":memory:");
+    defer db.deinit();
+    try init(db);
+    try setEnabled(db, "main", true);
+    var lines = std.mem.tokenizeScalar(u8, @embedFile("grove_check_cases.txt"), '\n');
+    var count: usize = 0;
+    while (lines.next()) |row| {
+        try db.exec("SAVEPOINT history");
+        var fields = std.mem.tokenizeScalar(u8, row, ' ');
+        const events = fields.next() orelse return error.BadTable;
+        try t.expectEqual(4, events.len);
+        for (events, 0..) |ev, i| {
+            errdefer std.debug.print("schedule {s}, step {d}\n", .{ events, i });
+            switch (ev) {
+                'x', 'y' => try setEnabled(db, "main", ev == 'y'),
+                'A', 'B', 'F' => {
+                    const generation = if (ev == 'F') blk: {
+                        const rows = try db.query("SELECT generation FROM grove_sync WHERE branch='main'", .{});
+                        defer rows.deinit();
+                        try t.expect(try rows.next());
+                        break :blk rows.int(0);
+                    } else 0;
+                    const run: Run = .{
+                        .db = db,
+                        .io = t.io,
+                        .repo = "",
+                        .branch = "main",
+                        .ref = "",
+                        .files = false,
+                        .agreed = if (ev == 'A') "1" else if (ev == 'B') "2" else "3",
+                    };
+                    try publish(run, generation, .{ .state = .synced, .message = "ok" }, 1);
+                },
+                else => return error.BadTable,
+            }
+            const observed = try db.one("SELECT enabled||generation||coalesce(agreed,'0') FROM grove_sync WHERE branch='main'", .{});
+            try t.expectEqualStrings(fields.next() orelse return error.BadTable, observed orelse return error.MissingRow);
+        }
+        try t.expect(fields.next() == null);
+        try db.exec("ROLLBACK TO history; RELEASE history");
+        count += 1;
+    }
+    try t.expectEqual(625, count);
 }

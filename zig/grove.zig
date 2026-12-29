@@ -44,7 +44,7 @@ fn openDb(a: A, io: std.Io, repo: Str) !h.Db {
     std.crypto.hash.sha2.Sha256.hash(repo, &hash, .{});
     const db = try h.Db.open(a, try std.fmt.allocPrint(a, "{s}/{s}.db", .{ root, std.fmt.bytesToHex(hash, .lower) }));
     errdefer db.deinit();
-    if (!try db.exists("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grove_schema_v1'", .{})) {
+    if (!try sync.currentSchema(db)) {
         _ = try git.root(a, io, repo);
         try db.exec("BEGIN IMMEDIATE");
         errdefer db.exec("ROLLBACK") catch {};
@@ -259,4 +259,45 @@ test {
     _ = overlay;
     _ = sync;
     _ = runs;
+}
+
+test "unit: only recent desktop interactions in the same view reuse a cached Git snapshot" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const db = try h.Db.open(a, ":memory:");
+    defer db.deinit();
+    try state.init(db);
+    var s = try state.load(db, 0);
+    s.branch = "topic";
+    s.path = "src";
+    // Invalid repo names make any cache miss observable before Git can spawn.
+    const prior = retained;
+    retained = try std.json.Stringify.valueAlloc(std.heap.c_allocator, Cached{
+        .repo = "",
+        .branch = s.branch,
+        .path = s.path,
+        .time = 50,
+        .view = .{ .owner = "owner", .repo = "fixture", .head = "cached" },
+    }, .{});
+    defer {
+        std.heap.c_allocator.free(retained.?);
+        retained = prior;
+    }
+    for ([_]Str{ "scroll", "search", "draft", "dialog", "chat", "comment", "issue", "select", "tab" }) |action| {
+        for ([_]i64{ 50, 64 }) |now| try t.expectEqualStrings("cached", (try inspectView(a, t.io, "", s, action, now, true)).head);
+        for ([_]i64{ 49, 65 }) |now| try t.expectError(error.invalid_request, inspectView(a, t.io, "", s, action, now, true));
+        try t.expectError(error.invalid_request, inspectView(a, t.io, "", s, action, 50, false));
+    }
+    for ([_]Str{ "refresh", "branch", "open", "edit", "discard", "poll", "state" }) |action|
+        try t.expectError(error.invalid_request, inspectView(a, t.io, "", s, action, 50, true));
+    try t.expectError(error.invalid_request, inspectView(a, t.io, "other", s, "draft", 50, true));
+    s.tab = "changes";
+    try t.expectError(error.invalid_request, inspectView(a, t.io, "", s, "tab", 50, true));
+    s.path = "Src";
+    try t.expectError(error.invalid_request, inspectView(a, t.io, "", s, "draft", 50, true));
+    s.path = "src";
+    s.branch = "Topic";
+    try t.expectError(error.invalid_request, inspectView(a, t.io, "", s, "draft", 50, true));
 }

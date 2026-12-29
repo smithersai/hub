@@ -245,3 +245,61 @@ def row (f : Facts) : String :=
       (nextMove f).name]
 
 end HubFormal.GroveSync
+
+/- Publication of a branch check is separate from the Git operation. We
+   model the generation and agreement columns of a single existing row.
+   Each command corresponds to one atomic SQL update. -/
+namespace HubFormal.GroveSync.Check
+
+structure Row where
+  enabled : Bool
+  generation : Nat
+  agreed : Option Nat
+
+inductive Command where
+  | set (enabled : Bool)
+  | finish (observed agreement : Nat)
+
+def apply (s : Row) : Command → Row
+  | .set b =>
+      if s.enabled = b then s else ⟨b, s.generation + 1, if b then none else s.agreed⟩
+  | .finish g a =>
+      if s.enabled ∧ s.generation = g then ⟨true, g + 1, some a⟩ else s
+
+def run (s : Row) (cs : List Command) := cs.foldl apply s
+
+theorem monotone (s : Row) (cs : List Command) :
+    s.generation ≤ (run s cs).generation := by
+  induction cs generalizing s with
+  | nil => exact Nat.le_refl _
+  | cons c cs ih =>
+    apply Nat.le_trans _ (ih (apply s c))
+    cases c <;> simp only [apply] <;> split <;> simp_all
+
+theorem retired (s : Row) (g a : Nat) (later : List Command)
+    (old : g < s.generation) :
+    apply (run s later) (.finish g a) = run s later := by
+  have neq := Nat.ne_of_gt (Nat.lt_of_lt_of_le old (monotone s later))
+  simp [apply, neq]
+
+/-- After one check wins, no sibling can change ANY field, even when
+    the head and wall clock return to their previous values. -/
+theorem one_winner (s : Row) (a b : Nat) (later : List Command) (on : s.enabled) :
+    let first := apply s (.finish s.generation a)
+    first.agreed = some a ∧
+      apply (run first later) (.finish s.generation b) = run first later := by
+  dsimp only
+  constructor
+  · simp [apply, on]
+  · apply retired
+    simp [apply, on]
+
+/-- Turning sync off retires all outstanding checks, including when the
+    next action immediately re-enables it against a new origin. -/
+theorem consent_reset (s : Row) (a : Nat) (later : List Command) (on : s.enabled) :
+    let after := run (apply s (.set false)) later
+    apply after (.finish s.generation a) = after := by
+  apply retired
+  simp [apply, on]
+
+end HubFormal.GroveSync.Check
