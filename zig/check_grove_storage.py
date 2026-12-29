@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import re
 import select
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -454,6 +455,49 @@ def scopes(lab, c):
         client.literal(status=status)
 
 
+def recovery(lab, c):
+    """A broken local DB is a failed request. A missing file size is a valid report with nulls."""
+    lab.commit("main", MAIN)
+    c.save("main", "README.md", b"retained\n")
+    held = c.act("state")
+    db, = c.home.glob("*.db")
+    # Move the entire fixture as one unit, including any WAL sidecars.
+    aside = c.home.with_suffix(".held")
+    c.home.rename(aside)
+    c.home.mkdir(mode=0o700)
+    try:
+        db.mkdir()
+        for way in c.ways:
+            c.act("poll", via=way, version=held["version"], error="storage_open_failed")
+        db.rmdir()
+        db.write_bytes(b"unreadable private test fixture" * 50)
+        for way in c.ways:
+            c.act("state", via=way, error="corrupt_object")
+        db.unlink()
+    finally:
+        c.home.rename(c.home.with_suffix(".failed"))
+        aside.rename(c.home)
+
+    # Refuse the last UPDATE after the replacement and meter invalidation.
+    # A failed request must leave the old version, text and totals together.
+    def execute(sql):
+        con = sqlite3.connect(db)
+        try:
+            con.executescript(sql)
+        finally:
+            con.close()
+    execute("""CREATE TRIGGER reject_edit AFTER UPDATE ON grove_edits
+               BEGIN SELECT RAISE(ABORT, 'private details stay local'); END;""")
+    c.save("main", "README.md", b"refused\n", error="storage_unavailable")
+    execute("DROP TRIGGER reject_edit")
+    for way in c.ways:
+        state = c.act("state", via=way)
+        assert state["version"] == held["version"] and state["content"] == "retained\n"
+        assert state["storage"] == held["storage"]
+    c.save("main", "README.md", b"explicit new save\n")
+    c.look()
+
+
 def missing(lab, c):
     """A lost object on a branch that nobody is viewing makes the total unknown."""
     lab.commit("main", MAIN)
@@ -509,7 +553,7 @@ def supports_sha256(scratch):
 
 
 def main():
-    suite = (overlap, replies, refs, stale, detached, excluded, scopes, missing, names, vast)
+    suite = (overlap, replies, refs, stale, detached, excluded, scopes, recovery, missing, names, vast)
     both = (overlap, refs, stale)  # These also run on a SHA-256 repository.
     selected = set(sys.argv[1:])
     if not __debug__ or not BIN.is_file() or selected - {case.__name__ for case in suite}:

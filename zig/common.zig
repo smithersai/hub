@@ -10,7 +10,17 @@ pub fn eq(a: Str, b: Str) bool {
 
 pub const Blob = struct { data: Str };
 
-fn check(result: c_int) !void {
+fn check(result: c_int, workspace: bool) !void {
+    // Give local clients actionable categories without returning SQLite's
+    // error text (which can contain file paths or private data). Preserve
+    // the existing Hub protocol for non-workspace databases.
+    if (workspace) switch (result & 0xff) {
+        c.SQLITE_FULL => return error.storage_full,
+        c.SQLITE_READONLY, c.SQLITE_PERM => return error.storage_read_only,
+        c.SQLITE_CANTOPEN => return error.storage_open_failed,
+        c.SQLITE_IOERR => return error.storage_io,
+        else => {},
+    };
     switch (result) {
         c.SQLITE_OK => {},
         c.SQLITE_BUSY, c.SQLITE_LOCKED => return error.busy,
@@ -24,8 +34,17 @@ fn check(result: c_int) !void {
 pub const Db = struct {
     conn: *c.sqlite3,
     a: Allocator,
+    workspace: bool = false,
 
     pub fn open(a: Allocator, path: Str) !Db {
+        return openWithDiagnostics(a, path, false);
+    }
+
+    pub fn openWorkspace(a: Allocator, path: Str) !Db {
+        return openWithDiagnostics(a, path, true);
+    }
+
+    fn openWithDiagnostics(a: Allocator, path: Str, workspace: bool) !Db {
         const name = try a.dupeSentinel(u8, path, 0);
         defer a.free(name);
         var conn: ?*c.sqlite3 = null;
@@ -33,8 +52,8 @@ pub const Db = struct {
         errdefer if (conn) |db| {
             _ = c.sqlite3_close(db);
         };
-        try check(rc);
-        const db: Db = .{ .conn = conn.?, .a = a };
+        try check(rc, workspace);
+        const db: Db = .{ .conn = conn.?, .a = a, .workspace = workspace };
         try db.exec("PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;");
         return db;
     }
@@ -46,13 +65,13 @@ pub const Db = struct {
     pub fn exec(db: Db, sql: Str) !void {
         const str = try db.a.dupeSentinel(u8, sql, 0);
         defer db.a.free(str);
-        try check(c.sqlite3_exec(db.conn, str.ptr, null, null, null));
+        try check(c.sqlite3_exec(db.conn, str.ptr, null, null, null), db.workspace);
     }
 
     pub fn query(db: Db, sql: Str, args: anytype) !Rows {
         var stmt: ?*c.sqlite3_stmt = null;
-        try check(c.sqlite3_prepare_v2(db.conn, sql.ptr, @intCast(sql.len), &stmt, null));
-        var rows: Rows = .{ .arena = std.heap.ArenaAllocator.init(std.heap.c_allocator), .a = db.a, .stmt = stmt orelse return error.storage_unavailable };
+        try check(c.sqlite3_prepare_v2(db.conn, sql.ptr, @intCast(sql.len), &stmt, null), db.workspace);
+        var rows: Rows = .{ .arena = std.heap.ArenaAllocator.init(std.heap.c_allocator), .a = db.a, .workspace = db.workspace, .stmt = stmt orelse return error.storage_unavailable };
         errdefer rows.deinit();
         inline for (args, 1..) |v, i| try rows.bind(i, v);
         return rows;
@@ -81,6 +100,7 @@ pub const Db = struct {
 pub const Rows = struct {
     stmt: *c.sqlite3_stmt,
     a: Allocator,
+    workspace: bool,
 
     arena: std.heap.ArenaAllocator,
 
@@ -98,7 +118,7 @@ pub const Rows = struct {
                 break :blk c.sqlite3_bind_text(rows.stmt, i, (try rows.arena.allocator().dupe(u8, str)).ptr, @intCast(str.len), null);
             },
         };
-        try check(rc);
+        try check(rc, rows.workspace);
     }
 
     pub fn deinit(rows: Rows) void {
@@ -110,7 +130,7 @@ pub const Rows = struct {
         const rc = c.sqlite3_step(rows.stmt);
         if (rc == c.SQLITE_ROW) return true;
         if (rc == c.SQLITE_DONE) return false;
-        try check(rc);
+        try check(rc, rows.workspace);
         return error.storage_unavailable;
     }
 

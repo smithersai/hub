@@ -44,7 +44,7 @@ fn openDb(a: A, io: std.Io, repo: Str) !h.Db {
     if (c.lstat(name.ptr, &stat) != 0 or (stat.st_mode & 0o170000) != 0o040000 or (stat.st_mode & 0o077) != 0 or stat.st_uid != c.geteuid()) return error.home_must_be_private;
     var hash: [32]u8 = undefined;
     std.crypto.hash.sha2.Sha256.hash(repo, &hash, .{});
-    const db = try h.Db.open(a, try std.fmt.allocPrint(a, "{s}/{s}.db", .{ root, std.fmt.bytesToHex(hash, .lower) }));
+    const db = try h.Db.openWorkspace(a, try std.fmt.allocPrint(a, "{s}/{s}.db", .{ root, std.fmt.bytesToHex(hash, .lower) }));
     errdefer db.deinit();
     if (!try db.exists("SELECT 1 FROM sqlite_master WHERE type='table' AND name='grove_meter_v1'", .{})) {
         _ = try git.root(a, io, repo);
@@ -320,4 +320,34 @@ test "unit: only recent desktop interactions in the same view reuse a cached Git
     s.path = "src";
     s.branch = "Topic";
     try t.expectError(error.invalid_request, inspectView(a, t.io, "", s, "draft", 50, true));
+}
+
+test "unit: SQLite failures distinguish capacity and access while preserving the previous save" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const db = try h.Db.openWorkspace(a, ":memory:");
+    defer db.deinit();
+    try overlay.init(db);
+    try meter.init(db);
+    const head: [40]u8 = @splat('a');
+    try overlay.edit(db, "main", &head, "file", "original", "first");
+    try db.exec("PRAGMA query_only=ON");
+    try t.expectError(error.storage_read_only, overlay.edit(db, "main", &head, "file", "original", "second"));
+    try db.exec("PRAGMA query_only=OFF; PRAGMA max_page_count=1");
+    // Force SQLITE_FULL deterministically in memory. The user's disk is untouched.
+    const large = try a.alloc(u8, 512 << 10);
+    @memset(large, 'z');
+    try db.exec("BEGIN IMMEDIATE");
+    try t.expectError(error.storage_full, overlay.edit(db, "main", &head, "file", "original", large));
+    db.exec("ROLLBACK") catch {};
+    try t.expectEqualStrings("first", (try overlay.read(db, "main", &head, "file")).?);
+    try db.exec("PRAGMA max_page_count=2000");
+    try overlay.edit(db, "main", &head, "file", "original", "recovered");
+    try t.expectEqualStrings("recovered", (try overlay.read(db, "main", &head, "file")).?);
+    const legacy = try h.Db.open(a, ":memory:");
+    defer legacy.deinit();
+    try legacy.exec("PRAGMA query_only=ON");
+    try t.expectError(error.storage_unavailable, legacy.exec("CREATE TABLE t(id)"));
 }

@@ -47,6 +47,7 @@ fn connection(io: Io, repo: Str, owner: Str, stream: Io.net.Stream, slots: *Io.S
             error.forbidden, error.wrong_project, error.account_forbidden => .forbidden,
             error.stale_version, error.stale_head, error.edits_stale, error.conflict => .conflict,
             error.object_not_found => .not_found,
+            error.busy, error.storage_unavailable, error.storage_open_failed, error.storage_read_only, error.storage_full, error.storage_io, error.corrupt_object => .service_unavailable,
             else => .bad_request,
         };
         return respond(&req, status, body);
