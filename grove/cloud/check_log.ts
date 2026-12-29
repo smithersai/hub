@@ -646,3 +646,100 @@ test("seeded push histories agree with a ref map across cold starts and lost ack
   }
   for (const mode of modes) assert.equal(counts.get(mode), 12)
 })
+
+// The Lean model fixes the expected durable history after *each* event.
+// Both clients throw away their connections before either index PUT arrives.
+test("every ordering of two delayed publications, drops and fresh retries matches Lean", async () => {
+  const rows = readFileSync(join(import.meta.dirname, "publication_cases.txt"), "utf8").trim().split("\n")
+  assert.equal(rows.length, 96)
+  assert.equal(new Set(rows.map(row => row.split(" ")[0])).size, 96)
+  const request = (id: string) => ({
+    operation: "writer-" + id,
+    updates: ["left", "right"].map(side => change(`refs/heads/${side}-${id}`, null, Number(id))),
+    pack: fakePack("writer-" + id),
+  })
+  for (const row of rows) {
+    const [order, ...states] = row.split(" ")
+    assert.ok(order && order.length === 4 && states.length === 4, row)
+    const { s3 } = await newProject()
+    const delayed = new Map<string, Call>()
+    for (const id of ["1", "2"]) {
+      s3.intercept = call => {
+        if (!isIndexPut(call)) return call.deliver()
+        delayed.set(id, call)
+        throw new TypeError("request still in flight")
+      }
+      await fails(openLog(s3, { attempts: 1 }).push(request(id)), "unknown-outcome")
+    }
+    s3.intercept = null
+    assert.equal(delayed.size, 2)
+    assert.equal(s3.packs().length, 2)
+    const cache = new MemoryCache()
+    assert.equal((await openLog(s3).hydrate(cache)).seq, 0)
+    assert.deepEqual(cache.packs, [])
+    let prior = ""
+    for (const [step, action] of [...order].entries()) {
+      const expected = states[step]!.slice(1)
+      const context: string = `${order} after ${step + 1} (${action})`
+      const id = action.toLowerCase() === "a" ? "1" : "2"
+      if (action === "A" || action === "B") {
+        const result = delayed.get(id)!.deliver()
+        assert.equal(result.status, prior.length === 0 ? 200 : 412, context)
+      } else if (action === "a" || action === "b") {
+        const result = await openLog(s3).push(request(id))
+        assert.equal(result.replayed, prior.includes(id), context)
+        assert.equal(result.seq, expected.indexOf(id) + 1, context)
+      } else {
+        assert.ok(action === "x" || action === "y")
+      }
+      const snapshot = await openLog(s3).read()
+      assert.deepEqual(snapshot.entries.map(e => e.operation), [...expected].map(i => "writer-" + i), context)
+      const refs = new Map([...expected].flatMap(i => request(i).updates.map(u => [u.ref, u.new!] as const)))
+      assert.deepEqual(snapshot.refs, refs, context)
+      const cursor = await openLog(s3).hydrate(cache)
+      assert.equal(cursor.seq, expected.length, context)
+      assert.deepEqual(cache.refs, refs, context)
+      assert.deepEqual(cache.packs, snapshot.entries.map(e => e.pack!.sha256), context)
+      prior = expected
+    }
+    assert.equal(prior.length, 2, row)
+  }
+})
+
+test("hydration fetches exactly the missing suffix and never publishes a partial replay", async () => {
+  const { s3, log } = await newProject()
+  const cache = new MemoryCache()
+  async function append(i: number) {
+    await log.push({ operation: "pack-" + i, updates: [change(MAIN, i === 1 ? null : i - 1, i)], pack: fakePack(String(i)) })
+  }
+  async function measure(missing: number, seq: number) {
+    s3.calls.length = 0
+    const cursor = await openLog(s3).hydrate(cache)
+    assert.equal(cursor.seq, seq)
+    assert.equal(cache.refs.get(MAIN), oid(seq))
+    assert.equal(s3.calls.length, 1 + missing)
+    assert.ok(s3.calls.every(call => call.method === "GET"))
+    assert.equal(s3.calls[0]!.key, INDEX)
+    assert.equal(new Set(s3.calls.slice(1).map(call => call.key)).size, missing)
+  }
+  for (let i = 1; i <= 64; i++) await append(i)
+  await measure(64, 64)
+  await measure(0, 64)
+  await append(65)
+  await measure(1, 65)
+  for (let i = 66; i <= 69; i++) await append(i)
+  for (let fail = 1; fail <= 4; fail++) {
+    let reads = 0
+    s3.intercept = call => {
+      if (call.key.endsWith(".pack") && ++reads === fail) throw new TypeError("offline")
+      return call.deliver()
+    }
+    await fails(openLog(s3).hydrate(cache), "unavailable")
+    assert.equal(reads, fail)
+    assert.equal(cache.cursor?.seq, 65)
+    assert.deepEqual(cache.refs, new Map([[MAIN, oid(65)]]))
+  }
+  s3.intercept = null
+  await measure(4, 69)
+  await measure(0, 69)
+})
