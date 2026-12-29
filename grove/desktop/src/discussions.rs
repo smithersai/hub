@@ -32,7 +32,16 @@ impl Grove {
     fn compose(&self, label: &str, w: &Window, cx: &mut Context<Self>) -> Div {
         col()
             .gap(px(11.))
-            .child(field(&self.body, 100., w, cx))
+            .child(field(
+                &self.body,
+                if self.state.tab == "chat" && w.viewport_size().height < px(640.) {
+                    70.
+                } else {
+                    100.
+                },
+                w,
+                cx,
+            ))
             .child(row().child(note("⌘↵ to send")).child(space()).child(button(
                 "send",
                 label,
@@ -163,11 +172,16 @@ impl Grove {
     pub fn chat(&self, w: &Window, cx: &mut Context<Self>) -> Div {
         let mut page = col().gap(px(17.)).child(heading("Repository chat"));
         if self.state.chat.is_empty() {
-            page = page.child(panel().child(blank(
-                "chat",
-                "Start a conversation",
-                "Messages stay with this repository and are visible to connected agents.",
-            )));
+            page = page.child(
+                panel().child(
+                    blank(
+                        "chat",
+                        "Start a conversation",
+                        "Messages stay with this repository and are visible to connected agents.",
+                    )
+                    .when(w.viewport_size().height < px(640.), |e| e.py(px(4.))),
+                ),
+            );
         }
         for m in &self.state.chat {
             page = page.child(message(&m.author, &m.body, m.created));

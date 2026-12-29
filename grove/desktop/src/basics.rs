@@ -11,12 +11,49 @@ const SYMBOLS: &[&str] = &[
 impl Grove {
     pub(crate) fn canopy(width: f32) -> Div {
         let size = (width * 0.09).clamp(36., 68.);
-        div().relative().w_full().h(px(184.)).flex_none().rounded(px(24.)).overflow_hidden()
+        div()
+            .relative()
+            .w_full()
+            .h(px(184.))
+            .flex_none()
+            .rounded(px(24.))
+            .overflow_hidden()
             .child(forest(184.))
-            .child(col().absolute().inset_0().justify_center().px(px(if width < 600. { 18. } else { 32. })).gap(px(5.)).bg(rgba(0x04252288)).text_color(rgb(CREAM))
-                .child(div().font_weight(FontWeight::BOLD).text_size(px(12.)).text_color(rgb(GOLD)).child("GROVE UI"))
-                .child(div().font_family(SERIF).italic().text_size(px(size)).line_height(px(size * 1.1)).child("Components"))
-                .child(div().max_w(px(550.)).text_size(px(14.)).line_height(px(20.)).child("Try the controls from the workspace. These examples use sample data and reset on reload.")))
+            .child(
+                col()
+                    .absolute()
+                    .inset_0()
+                    .justify_center()
+                    .px(px(if width < 600. { 18. } else { 32. }))
+                    .gap(px(5.))
+                    .bg(rgba(0x04252288))
+                    .text_color(rgb(CREAM))
+                    .child(
+                        div()
+                            .font_weight(FontWeight::BOLD)
+                            .text_size(px(12.))
+                            .text_color(rgb(GOLD))
+                            .mb(px(4.))
+                            .child("GROVE UI"),
+                    )
+                    .child(
+                        div()
+                            .font_family(SERIF)
+                            .italic()
+                            .text_size(px(size))
+                            .line_height(px(size * 1.1))
+                            .child("Components"),
+                    )
+                    .child(
+                        div()
+                            .max_w(px(550.))
+                            .text_size(px(14.))
+                            .line_height(px(20.))
+                            .child(
+                                "Try the controls with sample data. Reopen the gallery to reset.",
+                            ),
+                    ),
+            )
     }
 }
 
@@ -200,6 +237,8 @@ impl Grove {
                         .child(
                             row()
                                 .flex_wrap()
+                                .pl(px(14.))
+                                .gap(px(18.))
                                 .child(leaf_action(
                                     "review-toggle",
                                     if reviewing {

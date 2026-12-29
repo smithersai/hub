@@ -556,8 +556,16 @@ impl Grove {
                     self.invoke(demo("dismiss"), w, cx);
                     w.focus(&self.focus, cx);
                 }
-                (false, "tab") if k.modifiers.shift => w.focus_prev(cx),
-                (false, "tab") => w.focus_next(cx),
+                (false, "tab") => {
+                    if self.gallery.as_ref().is_some_and(|g| g.sort_open()) {
+                        self.invoke(demo("dismiss"), w, cx);
+                    }
+                    if k.modifiers.shift {
+                        w.focus_prev(cx);
+                    } else {
+                        w.focus_next(cx);
+                    }
+                }
                 (true, "1" | "2" | "3" | "4" | "5" | "6" | "7") => {
                     self.invoke(demo(&format!("page:{}", key.as_bytes()[0] - b'1')), w, cx);
                     w.focus(&self.focus, cx);

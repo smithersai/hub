@@ -234,10 +234,29 @@ pub fn start(w: &Window, cx: &mut Context<Grove>) {
                     let g = v.gallery.as_ref().unwrap();
                     assert!(!g.on("radio:compact") && g.on("radio:roomy"));
                     assert!(!g.on("menu:name") && g.on("menu:date"));
+                    v.invoke(demo("menu:name+"), w, cx);
+                    let g = v.gallery.as_ref().unwrap();
+                    assert!(g.sort_open());
+                    assert_eq!(g.sort_index(), 0);
+                })
+                .unwrap();
+                type_keys(cx, "down enter");
+                settle(&view, cx).await;
+                view.read_with(cx, |v, _| {
+                    let g = v.gallery.as_ref().unwrap();
+                    assert!(!g.sort_open() && g.on("menu:date"));
+                    assert_eq!(g.last, "menu:date");
                 })
                 .unwrap();
                 type_keys(cx, "escape cmd-7");
-                for key in ["retry", "complete", "meter"] {
+                for key in [
+                    "retry",
+                    "complete",
+                    "meter",
+                    "size:zero",
+                    "size:unavailable",
+                    "size:ready",
+                ] {
                     view.update_in(cx, |v, w, cx| v.invoke(demo(key), w, cx))
                         .unwrap();
                     settle(&view, cx).await;
