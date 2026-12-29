@@ -2,6 +2,8 @@
 
 `@smithers/hub` is the platform-agnostic **Layer 1 CitC VCS Hub** for the Smithers stack. It pairs a content-addressed SHA-256 `ObjectStore` with a compare-and-swap (CAS) `MetadataStore`, exposing a uniform HTTP/Worker API for repositories, stacked changesets, O(1) forked sandboxes, durable overlays, hub-to-hub sync, and shared `pnpm`/`bun` package store trees.
 
+The [S3 push log decision](s3-push-log.md) describes the planned Git storage model. The sections below describe the existing service.
+
 ## 1. Layered Service Architecture
 
 All storage and transport boundaries are modeled as Effect v4 services compiled via VibeLang:
