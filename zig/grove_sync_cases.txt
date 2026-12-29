@@ -1,0 +1,16 @@
+0 0 0 0 diverged
+0 0 0 1 diverged
+0 0 1 0 diverged
+0 0 1 1 diverged
+0 1 0 0 remote_rewound
+0 1 0 1 push
+0 1 1 0 remote_rewound
+0 1 1 1 push
+1 0 0 0 local_rewound
+1 0 0 1 local_rewound
+1 0 1 0 pull
+1 0 1 1 pull
+1 1 0 0 local_rewound
+1 1 0 1 local_rewound
+1 1 1 0 pull
+1 1 1 1 pull

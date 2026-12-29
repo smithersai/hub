@@ -11,7 +11,7 @@ const leanVerify = CiJob.make("lean-zero-sorry", {
     },
     {
       name: "lake-build",
-      run: "if command -v lake >/dev/null 2>&1; then (cd formal && lake build); else echo 'lake not installed on runner; skipping lake build'; fi",
+      run: "(cd formal && lake build) && python3 -B verify/grove_sync.py",
       timeoutSeconds: 600
     }
   ]

@@ -498,3 +498,27 @@ test "a branch publishes, pulls, waits, conflicts and recovers against a bare or
     try f.expect("synced");
     try t.expectEqualStrings(third, try f.run(bare, &.{ "rev-parse", "refs/heads/main" }));
 }
+
+// formal/GroveSyncCases.lean prints the fixture. Each row holds the four facts
+// in field order as bits, then the move. Rows count up from 0000 to 1111.
+test "every decision matches the Lean model" {
+    var rows = std.mem.splitScalar(u8, @embedFile("grove_sync_cases.txt"), '\n');
+    for (0..16) |n| {
+        const f: Facts = .{
+            .local_behind = n & 8 != 0,
+            .remote_behind = n & 4 != 0,
+            .local_kept = n & 2 != 0,
+            .remote_kept = n & 1 != 0,
+        };
+        const actual = try std.fmt.allocPrint(t.allocator, "{d} {d} {d} {d} {s}", .{
+            @intFromBool(f.local_behind),
+            @intFromBool(f.remote_behind),
+            @intFromBool(f.local_kept),
+            @intFromBool(f.remote_kept),
+            @tagName(decide(f)),
+        });
+        defer t.allocator.free(actual);
+        try t.expectEqualStrings(rows.next() orelse return error.MissingCase, actual);
+    }
+    try t.expectEqualStrings("", rows.rest());
+}
