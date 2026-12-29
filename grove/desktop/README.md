@@ -4,6 +4,16 @@ Open **Grove.app**, choose **Open repository**, and select the root of an existi
 
 The app links the Zig core and includes a local CLI. There is no server to start. It reads Git commits and stores workspace state under `~/.grove` by default. Use a private absolute directory for `GROVE_HOME` when testing. An error about the data folder means Grove could not verify that it is private and belongs to you.
 
+## Product reference
+
+Use the shipping [web workspace](https://grovefs.org/app/) as the official UX reference. Design and validate there first, then compare the native app at matching sizes with screenshots and interaction checks. The browser product is moving toward TypeScript and currently ships JavaScript modules. Grove for Mac uses its own optimized Rust/GPUI views over Zig. Keep controls, copy, layout, states and behavior aligned except where capabilities differ. See the [Grove agent guide](../AGENTS.md).
+
+On Mac, open a Git repository with the system picker. The app keeps saved private changes on this Mac. The browser works with tab data and offers a public repository option. A local Mac session has no sign-in or hosted dependency. Local agent pairing is optional. An agent's own model service may need a network and receive project context. Optional HTTPS Git sync sends committed changes to the selected origin. Private edits and local discussions stay in the workspace. Review the [feature matrix](../README.md#local-first-acceptance-criteria) before enabling remote features.
+
+The [storage indicator](../README.md#storage-used-and-saved) compares file contents in this checkout's local branch views with equivalent full copies. Open it for exact bytes, the shared and single-view split and saved edit sizes. It estimates logical duplication avoided, without measuring physical disk. The app reads local Git and a private text overlay. It does not measure separate SFS copies. Use **Refresh** after outside Git changes.
+
+Compare shared productivity flows with web. The future multiplayer 3D world is native-only and remains subject to local-first design. No browser game or browser-capable game engine is required. This build has no game or mode switch.
+
 ## Build and verify
 
 The reference environment is an Apple silicon Mac with a graphical session, Metal, Xcode command line tools, Rust 1.100.0, GPUI 0.3.0, Git and the [Hub Zig toolchain](../../docs/zig.md). The native library and UI must target the same architecture. From the Hub repository root run

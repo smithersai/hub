@@ -2,6 +2,8 @@
 
 Engineering rules and verification commands for contributors and coding agents working on Layer 1 (`@smithers/hub`).
 
+**Working on Grove?** Start with [Grove agent guidance](grove/AGENTS.md), including for `zig/grove*` and the CLI. The [shipping web workspace](https://grovefs.org/app/) defines UX and behavior. Validate on web first and match it in a separate native Rust/GPUI implementation backed by Zig. [Local scope and measurement rules](grove/README.md#storage-used-and-saved) apply across clients.
+
 ## Version Control
 
 - Use **Jujutsu (`jj`) ONLY** — never invoke `git` directly.

@@ -2,6 +2,12 @@
 
 Open a real Git repository, inspect a committed branch and discuss a change with an agent. The [Rust GPUI desktop](desktop/README.md) links the same [Zig core](../zig/grove.zig) as the CLI. It needs no account, network connection, daemon or separate Hub installation. The local database survives quitting and restarting.
 
+## Two first-class apps
+
+The shipping [web workspace](https://grovefs.org/app/) is the source of truth for product design and behavior. Design, deploy, review and test there first. The web direction is standard TypeScript. The current browser workspace includes JavaScript `.mjs` modules. The [Mac app](desktop/README.md) independently implements the same experience with Rust and GPUI, native platform integration and an embedded Zig core. We do not plan to share the GPUI view tree through WebAssembly. Compare the same flows at the same window sizes and document differences. [Agent guidance](AGENTS.md) covers the review process. Full parity is still a goal.
+
+This parity rule covers shared productivity features. The planned multiplayer 3D world is a **native-only** experience with the same local-first principles. There will be no web game. No engine has been selected and there is no game mode to enable in this build.
+
 ## Try a repository
 
 Use Apple silicon, Xcode command line tools, Git, Zig 0.17.1, SQLite, zlib and the Rust toolchain. From the Hub checkout, build the CLI and the desktop library.
@@ -26,12 +32,52 @@ grove state
 
 The discussion appears in the open app on its next poll. Reopen it to verify persistence. Without `--repo`, all commands use the current directory. A packaged app includes the same command at `Grove.app/Contents/Helpers/grove`.
 
+## Local-first acceptance criteria
+
+Choose the local path whenever possible. Every feature should disclose its prerequisites, what leaves the device and what happens offline **before** somebody opts in. No local feature below needs a Grove login, a Grove account, cloud sync or a hosted relay.
+
+| Feature and mode | Prerequisites and data movement | Offline behavior and verification |
+| --- | --- | --- |
+| Launch, open, browse, measure, edit, export and reopen on Mac | Installed app, local Git and a private writable home. All artwork is bundled. Read local objects without fetching. Nothing is uploaded. An export goes to the requesting client. | Launch with no arguments, choose a Git root, edit, inspect totals and reopen. Test missing objects with [the storage suite](../zig/check_grove_storage.py). Incomplete data stays unavailable offline. |
+| Discussions, local agents and API | Local process, standard I/O or authenticated loopback. Pair explicitly in this checkout. Approved clients can read local project state. | Works offline. [Client tests](../zig/check_grove.py) exercise approval, shared state and revocation. A separately configured agent may require a provider account and transmit code or prompts for inference. Verify the agent's own network configuration separately. |
+| Optional Git sync | Opt into one branch at an HTTPS origin. Git credentials, commits and ref updates go to that origin. It need not be Grove Cloud. | Without a network keep local work. Reconnect to retry. [Device tests](../zig/check_grove_devices.py) simulate remote failures and divergence. |
+| Manual local run | Local Docker and preloaded image. A committed archive goes to an isolated local container. | Works offline once provisioned. Run the client tests with `GROVE_TEST_DOCKER=1`. Missing Docker must report an error without remote fallback. |
+| Optional hosted run | Explicitly configured trusted Cloudflare endpoint for remote execution. A Git archive and command leave this device. Logs and results return. | Network required for that job. Verify the [adapter tests](cloud/README.md) and test the chosen deployment separately. A deployment is distinct from a required Grove account. |
+| Browser pairing and remote collaboration | A same-machine browser agent should pair directly without a Grove relay. Browser integration is owned by the web app. Separately hosted coordination would require its chosen service to transport authorized messages between machines. | Check the deployed web version separately. Verify same-device pairing with hosted access blocked before claiming support. Native pairing does not establish browser support or hosted team sync. |
+
 ## What is local
 
 - One SQLite database per canonical checkout path lives under `~/.grove`. Override with an absolute, user-owned `GROVE_HOME` with mode 0700. If Grove reports `home_must_be_private`, choose a private directory. Use the same directory for each client. Moving a checkout changes the key. Do not reuse a path for a different project without retiring the original state.
 - Browsing or selecting branches never checks out, creates or deletes a Git branch. The browser shows up to 1,000 local branches and 50 recent commits. File annotations use a bounded walk through 200 first-parent commits. **Refresh** rereads Git after outside changes.
 - Editing an existing text file creates a private, branch-specific overlay. The underlying checkout and Git index stay untouched. Use **Changes** to see the patch. With no private edits, it shows the selected commit. `grove export` returns the original and edited text and base IDs as JSON. If the branch moved, export before discarding and reconcile the edits outside Grove. You can export by original branch name even if the branch disappeared. The editor supports 1 MiB per file and 16 MiB across 256 edits per branch. This is a local editor overlay. A mounted SFS copy, creating files, deleting files and landing reviews are separate work.
 - This is a new local schema. There is no migration from Node Hub, the browser workspace or other tools. With every client stopped, back up the whole state directory before upgrading. Restore it as a unit with the corresponding app version. To retire a trial, first export edits, quit the app, stop any listeners and remove only the dedicated trial directory.
+
+## Storage used and saved
+
+Open storage details in the workspace or run `grove storage --repo /absolute/path`. The agent, CLI and HTTP API all accept `{"action":"storage"}` for the aggregate alone. The same report is in `data.storage` on full workspace responses. Use `{"action":"dialog","dialog":"storage"}` to open the details in the connected app. This changes the shared dialog like other navigation. Prefer the read-only action when inspecting in the background.
+
+**One checkout, one Grove home.** Count one tree per local branch tip, plus detached HEAD when selected. Apply saved edits based on those exact tips in place of the original files. This is a logical comparison across the visible file contents of these views. It makes no claim about how much disk Git or the computer has allocated.
+
+| Field | Meaning in bytes |
+| --- | --- |
+| `baseline_bytes` | Independent full copies. Add each file at each path in every view. |
+| `used_bytes` | Count each distinct file body once, even across different paths. Git blob identity includes saved replacement text hashed in the repository's object format. |
+| `saved_bytes` | Full copies minus used. This estimates duplication avoided relative to that baseline. Repeated files in one view can also contribute. |
+| `shared_bytes` and `private_bytes` | Unique contents present in multiple views and in exactly one view, respectively. These sum to used. This classification says nothing about who can access a file. |
+| `edit_bytes` | Sum of saved replacement text in scope. It overlaps the other totals. Never add it to used. |
+| `disk_bytes` | Always null. No filesystem allocation or billing data is read. |
+
+For example, in a test with two branches that each contain the same 11 bytes across two distinct files, independent copies total 22 B. Used, shared and saved are each 11 B. Change one 6 B file to a new 8 B body on the second branch and the totals become 24 B full, 19 B used and 5 B saved. The two versions contribute 14 B to single-view content. The 8 B edit is already included.
+
+Link text counts. Submodule contents, remote-only refs, history, checkout changes on disk, ignored build output, drafts, other checkouts, SFS mounts, sync data, Git compression, metadata and SQLite overhead are outside this scope. An empty repo can report genuine zeros. Require `status: ready` before displaying figures. Missing objects, stale edits, incomplete data or a safety limit give `unavailable`, a reason and null sizes. The view count is null when unknown. Refresh after external Git changes or after restoring objects. Export stale edits before discarding them.
+
+Grove reuses one small report keyed by branch names, tips and the selected detached commit. Saving or discarding an edit invalidates it in the same transaction. Navigation and ordinary polling do not traverse unchanged trees. Cold measurement requests sizes once per distinct commit with lazy network fetches disabled. It caps work at 1,000 branch names, 24 distinct commits, 12 MiB of tree output, 150,000 listed paths, 4,096 edits and 32 MiB of replacement bodies. Tree reads share a 1.5 second budget. These are measurement limits. Exceeding them does not prevent editing.
+
+## Copies, privacy and teams
+
+The CitC design pins a shared source snapshot, fetches unchanged content lazily, and keeps each copy's writes private. A fork starts with its parent's visible state and diverges independently. Export transfers only the additions, modifications and deletions relative to the base. [SFS copies](https://github.com/smithersai/sfs/blob/55b59bdf0ffb0b5b58976ad12093e9e00666dfa9/docs/copies.md) are a separate implementation. Desktop Grove today reads local Git and saves replacements to existing text files in SQLite. Its branch selector is not a mounted filesystem, a sandbox or an SFS fork. Its export contains these replacements. A browser fork lives in the tab and its meter compares that project's tab branches.
+
+Collaborate through the shared repository and explicitly approved clients. Optional sync transfers commits and branch updates. It does not replicate private overlays, drafts, issues, chat, approvals, meter reports, run logs or other local app state across devices. Private means local to this workspace. An approved client of that workspace can see its state. A local owner can explicitly export work or send it elsewhere. Keep separate teams in separately authorized repositories and private homes with distinct credentials. Pair each client deliberately. Never sum across teams, expose content IDs for comparison or infer permissions from matching bytes. This local app does not provide a cross-team cloud access policy.
 
 ## Connect an agent
 
@@ -115,6 +161,7 @@ Lean checks models over histories of arbitrary length. The finite comparisons ex
 
 | Model | Safety property | Production comparison |
 | --- | --- | --- |
+| [Logical storage](../formal/HubFormal/GroveStorage.lean) | For an arbitrary list of visible payloads, unique plus repeated bytes equals full copies. Reordering preserves used bytes. Forking any subset adds its full size to saved and zero to used. Replacing a shared body with a fresh one or converging on an existing body has the exact predicted cost. | [Native tests](../zig/grove_storage.zig) and [client checks](../zig/check_grove_storage.py) independently enumerate concrete copies. The proofs assume a correct payload identity and a complete scope. They do not verify the parser, a hash function or actual disk allocation. |
 | [Branch sync](../formal/HubFormal/GroveSync.lean) | Given transitive, antisymmetric ancestry, a permitted move preserves the prior head and last agreement. Only one result per generation can publish. Disabling sync retires pending results even across re-enabling. | Zig checks all 16 ancestry inputs and compares SQLite after every step of 625 four-event schedules. These cover two delayed completions, a fresh check and changes of consent. The generation guard protects recorded state. It cannot cancel a Git command already in flight. |
 | [Private edits](../formal/HubFormal/GroveOverlay.lean) | Each branch retains one base and obeys file and byte limits. A stale edit cannot overwrite another. An uninterrupted edit retains its first original. Other branches cannot change this branch's answers or rows. | [SQLite replay](../zig/grove_overlay_contract.zig) checks 21 actions in all 375 reachable states of the chosen finite inputs, starting empty, one file short of capacity or three bytes short of capacity. It checks results, private rows, bytes, reads and staleness. |
 | [Push publication](../formal/HubFormal/GrovePublication.lean) | With immutable staged packs and atomic index replacement using non-reused versions, committed history remains a prefix, IDs stay unique, and retries and stale deliveries cannot republish a push. | [Adapter tests](cloud/check_log.ts) compare the durable index and rehydrated refs after each of 384 events across 96 two-writer schedules with dropped requests, lost replies and retries. |
@@ -129,7 +176,7 @@ For the cloud adapter, a warm read requires one index request. Catch-up requires
 
 ### Comparing performance
 
-The [desktop bridge test](../zig/check_grove_abi.py) counts Git invocations on every run. Listing 256 entries must take no more calls than listing one, with a ceiling of nine. An unchanged poll, a disabled sync check and a stale write together must invoke Git zero times. This catches unnecessary work even on a busy CI host.
+The [desktop bridge test](../zig/check_grove_abi.py) counts Git invocations on every run. Listing 256 entries must take no more calls than listing one, with a ceiling of nine. An unchanged poll, a disabled sync check and a stale write together must invoke Git zero times. A new branch at the same tip must cost just one tree listing on a cold measurement. Repeated reads from new clients must reuse it. The [storage checks](../zig/check_grove_storage.py) compare raw Git fixtures with independent copies. The seeded client fuzzer also computes the expected totals after edits, head changes and restarts.
 
 For a direct comparison, save the trusted reference executable before building the candidate with the same toolchain and optimization level. The two processes read the same repository, keep separate private state and take turns running first. The report records both binary hashes and both sets of samples.
 
