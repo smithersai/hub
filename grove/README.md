@@ -129,7 +129,7 @@ Grove follows [Guillotine’s testing approach](https://github.com/evmts/guillot
 | Run from the Hub root | What it checks |
 | --- | --- |
 | `pnpm run test:grove:unit` | Isolated Zig tests using memory and in-memory SQLite. Covers draft ownership, navigation, versions, exact UTF-8 limits, Git tree parsing, cache identity and expiry, branch isolation, rollback, capacity and retention. Needs no repo, network or running service. |
-| `pnpm run test:grove:mutations` | Runs a clean control, then compiles ten [individual faults](../verify/grove_mutants.py) in a disposable copy. Each must fail the named unit test. An unrelated failure or a broken build fails the check. |
+| `pnpm run test:grove:mutations` | Runs a clean control, then compiles twelve [individual faults](../verify/grove_mutants.py) in a disposable copy. These include undercounting independent copies of one commit and confusing repeated paths with cross-view sharing. Each must fail the named unit test. An unrelated failure or a broken build fails the check. |
 | `pnpm run test:grove:e2e` | Builds Grove, drives CLI, HTTP and MCP clients and links a separate C caller. Checks simultaneous edits, abrupt restart, revocation, patch application and eight [device scenarios](../zig/check_grove_devices.py) with real Git clones. |
 | `pnpm run test:grove:fuzz` | Two coverage-guided Zig targets, a CLI and HTTP state machine, and a differential patch test using Git. See replay instructions below. |
 | `pnpm run test:grove:formal` | Checks the theorem inventory, builds Lean, tests source drift detection and regenerates each fixture byte for byte. Requires the toolchain in `formal/lean-toolchain`. |

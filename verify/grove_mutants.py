@@ -23,6 +23,12 @@ CASES = (
      "DELETE FROM grove_edits WHERE branch=? AND path LIKE ?", "literal keys"),
     ("overlay", "body=excluded.body", "body=excluded.body,original=excluded.body", "edits stay private"),
     ("", "now - cached.time < 15", "now - cached.time <= 15", "only recent desktop"),
+    # A repeated path in one branch can save bytes without crossing a view
+    # boundary. Copies of a commit, by contrast, each contribute to baseline.
+    ("storage", "copies > 1 or slot.value_ptr.view != view", "copies > 0 or slot.value_ptr.view != view",
+     "storage counts equal payloads"),
+    ("storage", "std.math.mul(u64, size, copies)", "std.math.mul(u64, size, @min(1, copies))",
+     "storage applies saved edits"),
 )
 
 
