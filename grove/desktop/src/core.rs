@@ -277,3 +277,176 @@ pub fn connect(repo: String) -> (Sender<Request>, async_channel::Receiver<Update
     });
     (tx, updates)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{
+        env, fs,
+        os::unix::fs::DirBuilderExt,
+        path::PathBuf,
+        process::Command,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    const CHILD: &str = "GROVE_WORKER_TEST_REPO";
+    const FILE: &str = "雪.txt";
+    const ORIGINAL: &str = "abc\r\n🦀\r\n\r\né";
+    const PRIVATE: &str = "私の案\r\nok\r\n";
+    const DIRTY: &str = "owner's uncommitted work\n";
+
+    fn run_isolated() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir()
+            .canonicalize()
+            .unwrap()
+            .join(format!("grove-worker-{}-{nonce}", std::process::id()));
+        let home = root.join("private");
+        let repo = root.join("local project");
+        let mut dirs = fs::DirBuilder::new();
+        dirs.mode(0o700).create(&root).unwrap();
+        dirs.create(&home).unwrap();
+
+        let name = concat!(module_path!(), "::worker_recovers_after_stale_edit");
+        let mut child = Command::new(env::current_exe().unwrap());
+        for (key, _) in env::vars_os() {
+            let name = key.to_string_lossy();
+            if name.starts_with("GIT_") || name.starts_with("GROVE_") {
+                child.env_remove(key);
+            }
+        }
+        let result = child
+            .args(["--exact", name.split_once("::").unwrap().1, "--nocapture"])
+            .env(CHILD, &repo)
+            .env("HOME", &root)
+            .env("GROVE_HOME", &home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_ALLOW_PROTOCOL", "")
+            .output();
+        let disk = fs::read(repo.join(FILE));
+        fs::remove_dir_all(&root).unwrap();
+        let output = result.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            disk.expect("inner test did not create its fixture"),
+            DIRTY.as_bytes()
+        );
+    }
+
+    #[test]
+    fn worker_recovers_after_stale_edit() {
+        let Some(repo) = env::var_os(CHILD) else {
+            return run_isolated();
+        };
+        let repo = PathBuf::from(repo);
+        fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .current_dir(&repo)
+                .args([
+                    "-c",
+                    "user.name=Tester",
+                    "-c",
+                    "user.email=test@example.invalid",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed with {output:?}"
+            );
+            String::from_utf8(output.stdout)
+                .unwrap()
+                .trim_end()
+                .to_owned()
+        };
+        git(&["init", "-q", "-b", "main", "--template="]);
+        fs::write(repo.join(FILE), ORIGINAL).unwrap();
+        git(&["add", "--", FILE]);
+        git(&["commit", "-qm", "Unicode fixture"]);
+        let head = git(&["rev-parse", "HEAD"]);
+        fs::write(repo.join(FILE), DIRTY).unwrap();
+        let status = git(&["status", "--porcelain", "-z"]);
+
+        let (tx, updates) = connect(repo.to_str().unwrap().to_owned());
+        let (forward, inbox) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            while let Ok(update) = updates.recv_blocking() {
+                if forward.send(update).is_err() {
+                    break;
+                }
+            }
+        });
+        let next = |action: &str| {
+            let update = inbox
+                .recv_timeout(Duration::from_secs(20))
+                .unwrap_or_else(|e| panic!("waiting for {action} failed with {e}"));
+            assert_eq!(update.action, action);
+            update
+        };
+        let request = |data: Value| {
+            let action = data["action"].as_str().unwrap().to_owned();
+            let started = Instant::now();
+            tx.send(Request { data, started }).unwrap();
+            let update = next(&action);
+            assert_eq!(update.started, started);
+            update.result
+        };
+
+        let initial = next("state").result.unwrap();
+        assert_eq!(initial.branch, "main");
+        assert_eq!(initial.head, head);
+        assert_eq!(initial.sync, "off");
+
+        let opened = request(json!({"action":"open", "path":FILE})).unwrap();
+        assert_eq!(opened.path, FILE);
+        assert_eq!(opened.content.as_deref(), Some(ORIGINAL));
+        assert!(!opened.edited);
+        assert_eq!(opened.lines, [0..3, 5..9, 11..11, 13..15]);
+        assert_eq!(opened.widest_line, Some(1));
+
+        let edit = |body: &str| {
+            json!({
+                "action":"edit", "path":FILE, "head":opened.head,
+                "body":body, "expected_version":opened.version
+            })
+        };
+        let saved = request(edit(PRIVATE)).unwrap();
+        assert!(saved.edited);
+        assert_eq!(saved.content.as_deref(), Some(PRIVATE));
+        assert_eq!(saved.version, opened.version + 1);
+        assert_eq!(saved.lines, [0..9, 11..13]);
+        assert_eq!(saved.widest_line, Some(0));
+
+        let rejected = request(edit("stale overwrite\n"));
+        assert_eq!(rejected.err().as_deref(), Some("stale_version"));
+
+        // The worker must deliver recovery without another request.
+        let restored = next("state").result.unwrap();
+        assert_eq!(restored.version, saved.version);
+        assert_eq!(restored.path, FILE);
+        assert!(restored.edited);
+        assert_eq!(restored.content.as_deref(), Some(PRIVATE));
+        assert_eq!(restored.lines, saved.lines);
+
+        let changes = request(json!({
+            "action":"tab", "tab":"changes", "expected_version":restored.version
+        }))
+        .unwrap();
+        assert_eq!(changes.diff_source, "private");
+        assert!(
+            changes
+                .lines
+                .iter()
+                .any(|r| &changes.diff[r.clone()] == "+私の案")
+        );
+        assert_eq!(fs::read(repo.join(FILE)).unwrap(), DIRTY.as_bytes());
+        assert_eq!(git(&["rev-parse", "HEAD"]), head);
+        assert_eq!(git(&["status", "--porcelain", "-z"]), status);
+    }
+}

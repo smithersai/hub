@@ -43,6 +43,9 @@ fn addGrove(b: *std.Build, target: std.Build.ResolvedTarget, optimize: std.built
         mod.linkSystemLibrary("sqlite3", .{});
         mod.linkSystemLibrary("z", .{});
         const artifact = if (lib) b.addLibrary(.{ .name = "grove", .linkage = .static, .root_module = mod }) else b.addExecutable(.{ .name = "grove", .root_module = mod });
+        // A C caller need not bring a language runtime that supplies Zig's
+        // wide-integer and floating point helpers.
+        if (lib) artifact.bundle_compiler_rt = true;
         step.dependOn(&b.addInstallArtifact(artifact, .{}).step);
         if (!lib) check.dependOn(&b.addRunArtifact(b.addTest(.{ .root_module = mod })).step);
     }

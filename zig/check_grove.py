@@ -1,5 +1,6 @@
 """Exercise the built CLI, loopback API and an approved MCP agent on disposable Git repos."""
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import io
 import json
 import os
@@ -8,6 +9,7 @@ import secrets
 import subprocess
 import tarfile
 import tempfile
+from threading import Barrier
 import urllib.error
 import urllib.request
 
@@ -74,7 +76,7 @@ def exercise(root):
     try:
         port = json.loads(server.stdout.readline())["port"]
 
-        def post(action, status=200, bearer=agent, **fields):
+        def request(action, bearer, **fields):
             req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/action",
                                          json.dumps(dict(action=action, **fields)).encode(),
                                          {"Authorization": "Bearer " + bearer, "Content-Type": "application/json"})
@@ -84,8 +86,12 @@ def exercise(root):
                 response = err
             with response:
                 obj = json.load(response)
-                assert response.status == status, (response.status, obj.get("error"))
-                return obj.get("data")
+                return response.status, obj
+
+        def post(action, status=200, bearer=agent, **fields):
+            actual, obj = request(action, bearer, **fields)
+            assert actual == status, (actual, obj.get("error"))
+            return obj.get("data")
 
         post("state", 401, bearer="wrong")
         post("state", 403, repo="/")
@@ -134,6 +140,29 @@ def exercise(root):
             replies = [json.loads(line)["result"] for line in output.splitlines()]
             assert len(replies) == 3 and not replies[-1]["isError"]
         assert post("state", bearer=owner)["chat"][0]["body"] == "hello"
+        # All four requests are based on the same version. Even an owner
+        # racing an agent must refresh before overwriting a newer draft.
+        draft = post("draft", title="before", body="keep me")
+        barrier = Barrier(4, timeout=10)
+
+        def write(index):
+            barrier.wait()
+            return request("draft", owner if index % 2 else agent, title="race",
+                           body=f"writer {index}", expected_version=draft["version"])
+
+        with ThreadPoolExecutor(max_workers=4) as workers:
+            results = list(workers.map(write, range(4)))
+        codes = [status for status, _ in results]
+        assert sorted(codes) == [200, 409, 409, 409], codes
+        assert all(obj["error"] == "stale_version" for status, obj in results if status == 409)
+        winning_body = f"writer {codes.index(200)}"
+        current = cli("state")
+        assert current["body"] == winning_body and current["version"] == draft["version"] + 1
+        # Failure comes after navigation changed the draft inside the transaction.
+        assert cli("open", "--path", "missing.txt", fail=True) == "object_not_found"
+        after = cli("state")
+        assert after["body"] == winning_body and after["version"] == current["version"]
+        print("PASS simultaneous writers, stale responses and rollback of failed navigation")
         cli("revoke", "--id", ident)
         post("state", 401)
         print("PASS real CLI, MCP and HTTP clients share issues and chat. Revocation enforced")
@@ -149,6 +178,16 @@ def exercise(root):
             runs = cli("state")["runs"]
             assert len(runs) == 2 and runs[0]["status"] == "failed" and runs[0]["exit_code"] == 9
             print("PASS explicit CLI and API sandbox runs, logs, failures and archive")
+        # Lose the HTTP process after acknowledgement. The CLI opens a fresh DB connection.
+        acknowledged = post("comment", bearer=owner, selected=1, body="durable")
+        server.kill()
+        server.wait(timeout=10)
+        restored = cli("state")
+        assert restored["version"] == acknowledged["version"]
+        assert restored["issues"][0]["comments"] == acknowledged["issues"][0]["comments"]
+        assert [m["body"] for m in restored["issues"][0]["comments"]].count("durable") == 1
+        assert cli("state", token=agent, fail=True) == "unauthenticated"
+        print("PASS acknowledged comment and revocation survive abrupt listener exit")
     finally:
         server.terminate()
         server.wait(timeout=10)
