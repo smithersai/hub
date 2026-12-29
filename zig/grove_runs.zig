@@ -127,7 +127,9 @@ fn finish(db: h.Db, id: i64, outcome: Outcome) !void {
     try db.exec("BEGIN IMMEDIATE");
     errdefer rollback(db);
     try db.run("UPDATE grove_runs SET status=?,exit_code=?,log=?,archive=?,finished=unixepoch()*1000 WHERE id=?", .{ outcome.status, outcome.code, outcome.log, tree, id });
-    try db.run("UPDATE grove_runs SET archive=NULL WHERE id<=? AND archive IS NOT NULL", .{id - kept_archives});
+    // Run IDs follow submission order. A delayed completion can itself be
+    // outside the window, even though its result and log must be retained.
+    try db.run("UPDATE grove_runs SET archive=NULL WHERE id<=(SELECT max(id) FROM grove_runs)-? AND archive IS NOT NULL", .{kept_archives});
     try state.bump(db);
     try db.exec("COMMIT");
 }
@@ -376,7 +378,7 @@ fn sandboxUri(url: Str) !std.Uri {
     return uri;
 }
 
-test "requests pin a commit and bound their text" {
+test "unit: requests pin a commit and bound their text" {
     try std.testing.expect(validHead("4eaceef44eaceef44eaceef44eaceef44eaceef4"));
     try std.testing.expect(!validHead("--output=/tmp/x"));
     try std.testing.expect(!validHead("main"));
@@ -385,7 +387,7 @@ test "requests pin a commit and bound their text" {
     try std.testing.expect(!validText("123456789", 8));
 }
 
-test "list omits archives and reports lost runs" {
+test "unit: list omits archives and reports lost runs" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const db = try h.Db.open(arena.allocator(), ":memory:");
@@ -407,7 +409,7 @@ test "list omits archives and reports lost runs" {
     try std.testing.expectError(error.object_not_found, changes(db, 99));
 }
 
-test "sandbox results are checked before use" {
+test "unit: sandbox results are checked before use" {
     var arena = std.heap.ArenaAllocator.init(std.testing.allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -429,7 +431,7 @@ test "sandbox results are checked before use" {
     try std.testing.expect(std.unicode.utf8ValidateSlice(try clean(a, "bad \xff byte", &.{})));
 }
 
-test "the sandbox token goes only to an HTTPS origin" {
+test "unit: the sandbox token goes only to an HTTPS origin" {
     _ = try sandboxUri("https://sandbox.example.org/run");
     for ([_]Str{ "http://sandbox.example.org", "https://user:pw@example.org", "https://example.org?x=1", "https://example.org#x" }) |url| {
         try std.testing.expectError(error.invalid_request, sandboxUri(url));
@@ -465,4 +467,95 @@ test "Docker returns the exit code, log and changed files without a network" {
     try std.testing.expectEqualStrings("hello\n0\n", result.log);
     try std.testing.expect(std.mem.find(u8, result.tree.?, "./b.txt") != null);
     try std.testing.expect(std.mem.find(u8, result.tree.?, ".git") == null);
+}
+
+test "unit: a late sandbox result cannot resurrect an archive outside the retention window" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const db = try h.Db.open(arena.allocator(), ":memory:");
+    defer db.deinit();
+    try state.init(db);
+    try init(db);
+    const first = try reserve(db, "main", "head", "first", "local");
+    const passed: Outcome = .{ .status = "passed", .code = 0, .log = "done", .tree = "abc" };
+    var last = first;
+    for (0..kept_archives) |_| {
+        last = try reserve(db, "main", "head", "later", "local");
+        try finish(db, last, passed);
+    }
+    try finish(db, first, passed);
+    try t.expectError(error.object_not_found, changes(db, first));
+    for (0..kept_archives) |i| try t.expectEqualStrings("YWJj", try changes(db, last - @as(i64, @intCast(i))));
+    const runs = try list(db);
+    try t.expectEqualStrings("done", runs[kept_archives].log);
+    try t.expect(!runs[kept_archives].has_changes);
+}
+
+test "unit: refusing a fifth run is atomic and an expired slot can be reused" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const db = try h.Db.open(arena.allocator(), ":memory:");
+    defer db.deinit();
+    try state.init(db);
+    try init(db);
+    for (0..4) |_| _ = try reserve(db, "main", "h", "work", "local");
+    const before = try state.version(db);
+    try t.expectError(error.busy, reserve(db, "main", "h", "blocked", "local"));
+    try t.expectEqual(before, try state.version(db));
+    try t.expectEqual(4, (try list(db)).len);
+    try db.exec("UPDATE grove_runs SET created=0 WHERE id=1");
+    const next = try reserve(db, "main", "h", "ok", "local");
+    try t.expectEqual(5, next);
+    try t.expectEqual(before + 1, try state.version(db));
+    try t.expectError(error.busy, reserve(db, "main", "h", "blocked", "local"));
+}
+
+test "unit: a failed publication rolls back run status, log, archive and version together" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const db = try h.Db.open(arena.allocator(), ":memory:");
+    defer db.deinit();
+    try state.init(db);
+    try init(db);
+    const id = try reserve(db, "main", "h", "work", "local");
+    const before = try state.version(db);
+    const failed: Outcome = .{ .status = "failed", .code = 9, .log = "failure", .tree = "tar" };
+    try db.exec("CREATE TEMP TRIGGER stop BEFORE UPDATE OF version ON grove_ui BEGIN SELECT RAISE(ABORT,'stop'); END;");
+    try t.expectError(error.storage_unavailable, finish(db, id, failed));
+    const run = (try list(db))[0];
+    try t.expectEqualStrings("running", run.status);
+    try t.expectEqualStrings("", run.log);
+    try t.expect(run.finished == null and run.exit_code == null and !run.has_changes);
+    try t.expectEqual(before, try state.version(db));
+    try db.exec("DROP TRIGGER stop");
+    try finish(db, id, failed);
+    try t.expectEqual(before + 1, try state.version(db));
+    const done = (try list(db))[0];
+    try t.expectEqual(9, done.exit_code.?);
+    try t.expectEqualStrings("failure", done.log);
+    try t.expectEqualStrings("dGFy", try changes(db, id));
+}
+
+test "unit: identical sandbox exit codes and logs survive both result formats" {
+    const t = std.testing;
+    var arena = std.heap.ArenaAllocator.init(t.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const tar: [1024]u8 = @splat(0);
+    const archive = try encode(a, &tar);
+    const msg = "葉\n";
+    for (0..256) |code| {
+        const frame = try std.fmt.allocPrint(a, "{d:0>3} {d:0>8}\n", .{ code, msg.len });
+        const local = try parseHeader(frame);
+        const cloud = try parseCloud(a, try std.json.Stringify.valueAlloc(a, .{ .exit_code = code, .log = msg, .archive = archive }, .{}));
+        try t.expectEqual(local.code, cloud.code);
+        try t.expectEqual(local.log, cloud.log.len);
+        try t.expectEqualStrings(msg, cloud.log);
+        try t.expectEqualSlices(u8, &tar, cloud.tree.?);
+    }
+    try t.expectEqual(max_log, (try parseHeader("255 00065536\n")).log);
+    try t.expectError(error.invalid_request, parseHeader("255 00065537\n"));
 }

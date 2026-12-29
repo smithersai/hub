@@ -162,7 +162,7 @@ pub fn load(db: Db, now: i64) !State {
         .title = try rows.copy(8),
         .body = try rows.copy(9),
         .issues = try loadIssues(db),
-        .chat = try loadMessages(db, null),
+        .chat = try loadChat(db),
         .agents = try loadAgents(db, now),
         .pairing = try loadPairing(db, now),
     };
@@ -171,21 +171,34 @@ pub fn load(db: Db, now: i64) !State {
 fn loadIssues(db: Db) ![]const Issue {
     const rows = try db.query("SELECT id,title,body,author,created,open FROM grove_issues ORDER BY id DESC", .{});
     defer rows.deinit();
+    // Walk the (issue,id) index backwards alongside the issues. Each issue
+    // body is read once, even when a thread has thousands of comments.
+    const replies = try db.query("SELECT issue,author,body,created FROM grove_messages WHERE issue IS NOT NULL ORDER BY issue DESC,id DESC", .{});
+    defer replies.deinit();
+    var more = try replies.next();
     var list: std.ArrayList(Issue) = .empty;
-    while (try rows.next()) try list.append(db.a, .{
-        .id = rows.int(0),
-        .title = try rows.copy(1),
-        .body = try rows.copy(2),
-        .author = try rows.copy(3),
-        .created = rows.int(4),
-        .open = rows.int(5) != 0,
-        .comments = try loadMessages(db, rows.int(0)),
-    });
+    while (try rows.next()) {
+        var comments: std.ArrayList(Message) = .empty;
+        while (more and replies.int(0) == rows.int(0)) : (more = try replies.next()) {
+            try comments.append(db.a, .{ .author = try replies.copy(1), .body = try replies.copy(2), .created = replies.int(3) });
+        }
+        std.mem.reverse(Message, comments.items);
+        try list.append(db.a, .{
+            .id = rows.int(0),
+            .title = try rows.copy(1),
+            .body = try rows.copy(2),
+            .author = try rows.copy(3),
+            .created = rows.int(4),
+            .open = rows.int(5) != 0,
+            .comments = comments.items,
+        });
+    }
+    if (more) return error.corrupt_object;
     return list.items;
 }
 
-fn loadMessages(db: Db, issue: ?i64) ![]const Message {
-    const rows = try db.query("SELECT author,body,created FROM grove_messages WHERE issue IS ? ORDER BY id", .{issue});
+fn loadChat(db: Db) ![]const Message {
+    const rows = try db.query("SELECT author,body,created FROM grove_messages WHERE issue IS NULL ORDER BY id", .{});
     defer rows.deinit();
     var list: std.ArrayList(Message) = .empty;
     while (try rows.next()) try list.append(db.a, .{
@@ -490,7 +503,7 @@ const Fixture = struct {
     }
 };
 
-test "navigation resets the page and closes drafts" {
+test "unit: navigation resets the page and closes drafts" {
     var f: Fixture = .{ .arena = .init(t.allocator) };
     try f.setup();
     defer f.deinit();
@@ -512,7 +525,7 @@ test "navigation resets the page and closes drafts" {
     for ([_]Str{ state.path, state.query, state.dialog, state.body }) |empty| try t.expectEqualStrings("", empty);
 }
 
-test "issues, comments and chat stay separate" {
+test "unit: issues, comments and chat stay separate" {
     var f: Fixture = .{ .arena = .init(t.allocator) };
     try f.setup();
     defer f.deinit();
@@ -535,7 +548,7 @@ test "issues, comments and chat stay separate" {
     try t.expectEqualStrings("", state.dialog);
 }
 
-test "invalid fields change nothing" {
+test "unit: invalid fields change nothing" {
     var f: Fixture = .{ .arena = .init(t.allocator) };
     try f.setup();
     defer f.deinit();
@@ -556,7 +569,7 @@ test "invalid fields change nothing" {
     try t.expectEqual(before, try version(f.db));
 }
 
-test "an agent works only between approval and revocation" {
+test "unit: an agent works only between approval and revocation" {
     var f: Fixture = .{ .arena = .init(t.allocator) };
     try f.setup();
     defer f.deinit();
@@ -586,7 +599,7 @@ test "an agent works only between approval and revocation" {
     try t.expectError(error.unauthenticated, authorize(f.db, token, 115));
 }
 
-test "codes expire, cancellation drops the claim and names stay unique" {
+test "unit: codes expire, cancellation drops the claim and names stay unique" {
     var f: Fixture = .{ .arena = .init(t.allocator) };
     try f.setup();
     defer f.deinit();
@@ -608,4 +621,119 @@ test "codes expire, cancellation drops the claim and names stay unique" {
     _ = try f.send(.{ .action = "pair" }, "You", 5);
     const second = (try load(f.db, 5)).pairing.?.code;
     try t.expectError(error.conflict, f.send(.{ .action = "connect", .code = second, .name = "Builder" }, "You", 5));
+}
+
+test "unit: empty threads, interleaved comments and repository chat preserve exact attribution and order" {
+    var f: Fixture = .{ .arena = .init(t.allocator) };
+    try f.setup();
+    defer f.deinit();
+    for (0..7) |i| {
+        _ = try f.send(.{ .action = "issue", .title = "duplicate", .body = "body" }, "You", i64FromIndex(i));
+    }
+    const ids = [_]i64{ 4, 6, 4, 2, 6, 2, 4 };
+    for (ids, 0..) |id, i| {
+        const author = if (i % 2 == 0) @as(Str, "You") else "Agent: Ash";
+        _ = try f.send(.{ .action = "comment", .selected = id, .body = try std.fmt.allocPrint(f.db.a, "m{d}", .{i}) }, author, 200);
+        _ = try f.send(.{ .action = "chat", .body = "only in chat" }, author, 200);
+    }
+    _ = try f.send(.{ .action = "toggle", .selected = 4 }, "You", 200);
+    const s = try load(f.db, 200);
+    try t.expectEqual(ids.len, s.chat.len);
+    try t.expectEqual(7, s.issues.len);
+    for (s.issues, 0..) |issue, index| {
+        try t.expectEqual(7 - i64FromIndex(index), issue.id);
+        try t.expectEqual(issue.id != 4, issue.open);
+        var count: usize = 0;
+        for (ids, 0..) |id, i| {
+            if (id != issue.id) continue;
+            try t.expect(count < issue.comments.len);
+            const m = issue.comments[count];
+            try t.expectEqualStrings(try std.fmt.allocPrint(f.db.a, "m{d}", .{i}), m.body);
+            try t.expectEqualStrings(if (i % 2 == 0) "You" else "Agent: Ash", m.author);
+            try t.expectEqualStrings("only in chat", s.chat[i].body);
+            try t.expectEqual(200, m.created);
+            count += 1;
+        }
+        try t.expectEqual(count, issue.comments.len);
+    }
+}
+
+fn i64FromIndex(i: usize) i64 {
+    return @intCast(i);
+}
+
+test "unit: agent submission only clears an exact draft and never changes the owner's selection" {
+    var f: Fixture = .{ .arena = .init(t.allocator) };
+    try f.setup();
+    defer f.deinit();
+    _ = try f.send(.{ .action = "issue", .title = "first", .body = "" }, "You", 1);
+    for ([_]bool{ false, true }) |human| {
+        for ([_]bool{ false, true }) |same_title| {
+            for ([_]bool{ false, true }) |same_body| {
+                _ = try f.send(.{ .action = "select", .selected = 1 }, "You", 2);
+                _ = try f.send(.{ .action = "dialog", .dialog = "issue" }, "You", 2);
+                _ = try f.send(.{ .action = "draft", .title = "Oak", .body = "葉" }, "You", 2);
+                const before = try version(f.db);
+                const actor: Str = if (human) "You" else "Agent: Elm";
+                _ = try f.send(.{ .action = "issue", .title = if (same_title) @as(Str, "Oak") else "oak", .body = if (same_body) @as(Str, "葉") else "葉 " }, actor, 3);
+                const s = try load(f.db, 3);
+                const cleared = human or (same_title and same_body);
+                try t.expectEqual(before + 1, s.version);
+                try t.expectEqualStrings(if (cleared) "" else "Oak", s.title);
+                try t.expectEqualStrings(if (cleared) "" else "葉", s.body);
+                try t.expectEqualStrings(if (cleared) "" else "issue", s.dialog);
+                try t.expectEqual(if (human) s.issues[0].id else 1, s.selected);
+                try t.expectEqualStrings(actor, s.issues[0].author);
+            }
+        }
+    }
+}
+
+test "unit: text and numeric boundaries count UTF-8 bytes, reject overflow and preserve the entire snapshot" {
+    var f: Fixture = .{ .arena = .init(t.allocator) };
+    try f.setup();
+    defer f.deinit();
+    const title: [256]u8 = @splat('a');
+    const body: [65536]u8 = @splat('b');
+    _ = try f.send(.{ .action = "issue", .title = title[0..], .body = body[0..] }, "You", 4);
+    _ = try f.send(.{ .action = "scroll", .scroll = 2147483647 }, "You", 4);
+    const s = try load(f.db, 4);
+    try t.expectEqual(2147483647, s.scroll);
+    try t.expectEqualStrings(&body, s.issues[0].body);
+    const before = try std.json.Stringify.valueAlloc(f.db.a, s, .{});
+    const long = try std.mem.concat(f.db.a, u8, &.{ title[0..254], "葉" });
+    try t.expectError(error.invalid_request, f.send(.{ .action = "issue", .title = long, .body = "" }, "You", 4));
+    try t.expectError(error.invalid_request, f.send(.{ .action = "scroll", .scroll = 2147483648 }, "You", 4));
+    for ([_]Str{ "", " \r\t\n", "a\x00b", try std.mem.concat(f.db.a, u8, &.{ &body, "x" }) }) |invalid| {
+        try t.expectError(error.invalid_request, f.send(.{ .action = "comment", .selected = 1, .body = invalid }, "You", 4));
+        try t.expectError(error.invalid_request, f.send(.{ .action = "chat", .body = invalid }, "You", 4));
+    }
+    try t.expectEqualStrings(before, try std.json.Stringify.valueAlloc(f.db.a, try load(f.db, 4), .{}));
+}
+
+test "unit: each navigation action resets only its own fields and consumes one revision" {
+    for ([_]Str{ "tab", "open", "branch", "select", "search", "refresh" }) |action| {
+        var f: Fixture = .{ .arena = .init(t.allocator) };
+        try f.setup();
+        defer f.deinit();
+        _ = try f.send(.{ .action = "issue", .title = "A", .body = "" }, "You", 1);
+        _ = try f.send(.{ .action = "branch", .branch = "main" }, "You", 1);
+        _ = try f.send(.{ .action = "open", .path = "a" }, "You", 1);
+        _ = try f.send(.{ .action = "search", .query = "old" }, "You", 1);
+        _ = try f.send(.{ .action = "scroll", .scroll = 41 }, "You", 1);
+        _ = try f.send(.{ .action = "dialog", .dialog = "edit" }, "You", 1);
+        const revision = try version(f.db);
+        _ = try f.send(.{ .action = action, .tab = "issues", .branch = "develop", .path = "b", .selected = 0, .query = "new" }, "You", 2);
+        const s = try load(f.db, 2);
+        const keep = h.eq(action, "search") or h.eq(action, "refresh");
+        try t.expectEqual(revision + 1, s.version);
+        try t.expectEqualStrings(if (keep) "file text" else "", s.body);
+        try t.expectEqualStrings(if (keep) "edit" else "", s.dialog);
+        try t.expectEqualStrings(if (h.eq(action, "branch")) "develop" else "main", s.branch);
+        try t.expectEqualStrings(if (h.eq(action, "branch")) "" else if (h.eq(action, "open")) "b" else "a", s.path);
+        try t.expectEqualStrings(if (h.eq(action, "tab")) "issues" else "code", s.tab);
+        try t.expectEqualStrings(if (h.eq(action, "search")) "new" else if (keep or h.eq(action, "select")) "old" else "", s.query);
+        try t.expectEqual(@as(i64, if (h.eq(action, "refresh")) 41 else 0), s.scroll);
+        try t.expectEqual(@as(i64, if (h.eq(action, "select")) 0 else 1), s.selected);
+    }
 }
