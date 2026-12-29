@@ -6,6 +6,8 @@ The app links the Zig core and includes a local CLI. There is no server to start
 
 ## Product reference
 
+Browse the [interactive component library](COMPONENTS.md) with `open -n target/Grove.app --args --components`. All seven sections work offline with in-memory examples. The preview leaves the current project and normal launch unchanged.
+
 Use the shipping [web workspace](https://grovefs.org/app/) as the official UX reference. Design and validate there first, then compare the native app at matching sizes with screenshots and interaction checks. The browser product is moving toward TypeScript and currently ships JavaScript modules. Grove for Mac uses its own optimized Rust/GPUI views over Zig. Keep controls, copy, layout, states and behavior aligned except where capabilities differ. See the [Grove agent guide](../AGENTS.md).
 
 On Mac, open a Git repository with the system picker. The app keeps saved private changes on this Mac. The browser works with tab data and offers a public repository option. A local Mac session has no sign-in or hosted dependency. Local agent pairing is optional. An agent's own model service may need a network and receive project context. Optional HTTPS Git sync sends committed changes to the selected origin. Private edits and local discussions stay in the workspace. Review the [feature matrix](../README.md#local-first-acceptance-criteria) before enabling remote features.
@@ -40,7 +42,7 @@ Trace events measure dispatch to UI response and the next frame callback. The sm
 
 ## Workspace controls
 
-Launch without arguments for **Your workspace**. Choose a local Git root with the primary action or ⌘O. Unlike the browser's **Advanced** public GitHub import, this picker accepts only an existing local checkout. The app has no second import method. An explicit `--repo /absolute/path` skips the welcome screen. Native pairing becomes available after choosing a project because access is scoped to that project.
+Launch without arguments for **Your workspace**. Choose a local Git root with the primary action or ⌘O. The browser also offers a public GitHub import inside **Advanced**. The Mac picker accepts only an existing local checkout, so it has no disclosure for other import methods. An explicit `--repo /absolute/path` skips the welcome screen. Native pairing becomes available after choosing a project because access is scoped to that project.
 
 Choose the local file totals or press ⇧⌘U outside a text field for the storage breakdown. An empty project and an unknown size look different. When sizes are unavailable the project can still work. The **Refresh** control checks Git again after changes outside Grove.
 
@@ -60,3 +62,7 @@ To update this development build, quit Grove and replace the app bundle with a b
 
 The forest painting, sprout and app icon come from the [Grove site](https://github.com/smithersai/smithers/tree/f2509271a23c64c680032d37858da6509179dc61/packages/fs/site). They are bundled and available offline.
 The primary action uses the site's [illustrated button](https://github.com/smithersai/smithers/tree/06e33a1861919b1a626264226e09eb6f228d87d8/packages/fs/site) with bundled leaf and twig SVGs. The hit area stays fixed while the artwork responds to hover. There is no animation loop.
+
+Newsreader regular and italic come from the [same web fonts](https://github.com/smithersai/smithers/tree/edd926102938868080350ca267495a32b052d86c/apps/factory-site/fonts). To regenerate the embedded TrueType files, decompress the two Latin standard WOFF2 files with FontTools, preserving timestamps and variation axes. Keep [the license](assets/Newsreader-OFL.txt) in the bundle. The app registers the fonts in process, with Georgia as a fallback. Native controls use the macOS system font and code uses Menlo. The web uses Geist and Geist Mono.
+
+The hidden smoke test also drives the gallery with no repository, verifies that no Grove data directory is created, then checks a rejected subfolder followed by a successful root selection in a separate process. It substitutes the picker result only in capture builds. A separate Rust worker test holds the private directory away for a poll and restores access, checking the saved work without replaying the write.

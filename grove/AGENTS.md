@@ -22,6 +22,8 @@ Preserve the [scope and sharing boundaries](README.md#copies-privacy-and-teams).
 
 ## Acceptance evidence
 
+Use the [native component library](desktop/COMPONENTS.md). Open the gallery with `--components` and check the same control in its real workflow. Keep preview examples offline and separate from live workspace data. Include states, keyboard and pointer checks in the same change as the component.
+
 Explain errors in the user's terms. Distinguish known causes from unknown ones. Say what operation failed, whether work is retained when known and what the user can safely do next. Keep paths, credentials, raw provider errors and private content out of messages. Test recovery, including stale responses, transient read errors and rejected saves. Preserve unsaved text and never automatically retry mutations. Do not equate unavailable logical sizes with a failed database write.
 
 Run the [independent test suites](README.md#verification) for the affected paths. Include a new invariant, failing counterexample or measured work budget when applicable. For UI work keep a real-repository smoke test, before/after evidence, matching browser reference and a reviewable build. State what was simulated, unavailable or intentionally different, including any hosted service that was not tested. No new game work belongs in this scope.

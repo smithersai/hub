@@ -21,10 +21,10 @@ fn message(author: &str, body: &str, created: i64) -> Div {
 fn status(value: &str) -> Div {
     badge(value)
         .when(matches!(value, "failed" | "error"), |e| {
-            e.bg(rgb(0xffeee6)).text_color(rgb(DANGER))
+            e.bg(rgb(0x4b3029)).text_color(rgb(DANGER))
         })
         .when(matches!(value, "running" | "waiting"), |e| {
-            e.bg(rgb(0xffefc6)).text_color(rgb(0x755316))
+            e.bg(rgb(0x463c24)).text_color(rgb(GOLD))
         })
 }
 
@@ -341,11 +341,11 @@ impl Grove {
                         let shade = if !diff {
                             WHITE
                         } else if line.starts_with("@@") {
-                            0xe5f0f5
+                            0x163f46
                         } else if line.starts_with('+') {
-                            0xe1f4df
+                            0x194b32
                         } else if line.starts_with('-') {
-                            0xffebe5
+                            0x4b3029
                         } else {
                             WHITE
                         };

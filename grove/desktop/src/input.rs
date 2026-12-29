@@ -292,7 +292,7 @@ impl Field {
                         point(x(selected.start), origin.y),
                         point(x(selected.end) + px(1.), origin.y + line_height),
                     ),
-                    rgb(0xc5e8da),
+                    rgb(0x39694e),
                 ));
             }
             if let Some(mark) = &self.mark
@@ -313,7 +313,7 @@ impl Field {
             {
                 w.paint_quad(fill(
                     Bounds::new(point(x(self.cursor), origin.y), size(px(1.5), line_height)),
-                    rgb(ACCENT),
+                    rgb(GOLD),
                 ));
             }
             let _ = line.paint(*origin, line_height, TextAlign::Left, None, w, cx);

@@ -2,6 +2,9 @@ use super::*;
 use crate::theme::*;
 use gpui::{Div, FontWeight, ObjectFit, Role, StyledImage, WindowControlArea, div, img, rgb, rgba};
 
+#[path = "workspace_kit.rs"]
+mod workspace_kit;
+
 pub(crate) fn forest(height: f32) -> Div {
     div()
         .w_full()
@@ -18,7 +21,7 @@ pub(crate) fn forest(height: f32) -> Div {
         )
 }
 
-fn logo() -> Div {
+pub(crate) fn logo() -> Div {
     row()
         .flex_none()
         .gap(px(5.))
@@ -76,9 +79,10 @@ fn storage_values(state: &Workspace) -> Option<[u64; 7]> {
     (used.checked_add(saved)? == baseline && shared.checked_add(private)? == used).then_some(values)
 }
 
-fn storage_control(
+pub(crate) fn storage_control(
     state: &Workspace,
     narrow: bool,
+    action: Value,
     cx: &mut Context<Grove>,
 ) -> gpui::Stateful<Div> {
     let (scope, amounts, label, fraction) = match storage_values(state) {
@@ -107,53 +111,52 @@ fn storage_control(
         ),
     };
     let body = if narrow { col() } else { row().gap(px(15.)) };
-    control("storage", label, dialog("storage"), cx)
+    control("storage", label, action, cx)
         .flex_none()
         .h(px(49.))
         .px(px(7.))
         .gap(px(6.))
         .rounded(px(7.))
-        .hover(|s| s.bg(rgb(0x285449)))
-        .text_color(rgb(0xd9efbc))
+        .hover(|s| s.bg(rgb(HOVER)))
+        .text_color(rgb(CREAM))
         .text_size(px(12.))
         .line_height(px(17.))
         .child(
-            body.child(div().text_color(rgb(0xbcd5b3)).child(scope))
-                .child(
-                    div()
-                        .relative()
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child(amounts)
-                        .when_some(fraction, |e, f| {
-                            e.child(
-                                div()
-                                    .absolute()
-                                    .left_0()
-                                    .right_0()
-                                    .bottom(px(-4.))
-                                    .h(px(3.))
-                                    .rounded_full()
-                                    .overflow_hidden()
-                                    .bg(rgb(0xc1e76b))
-                                    .child(div().h_full().w(gpui::relative(f)).bg(rgb(0xe0ab50))),
-                            )
-                        }),
-                ),
+            body.child(div().text_color(rgb(MUTED)).child(scope)).child(
+                div()
+                    .relative()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(amounts)
+                    .when_some(fraction, |e, f| {
+                        e.child(
+                            div()
+                                .absolute()
+                                .left_0()
+                                .right_0()
+                                .bottom(px(-4.))
+                                .h(px(3.))
+                                .rounded_full()
+                                .overflow_hidden()
+                                .bg(rgb(0x74b77c))
+                                .child(div().h_full().w(gpui::relative(f)).bg(rgb(GOLD))),
+                        )
+                    }),
+            ),
         )
         .child("⌄")
 }
 
-fn storage_details(state: &Workspace) -> Div {
+pub(crate) fn storage_details(state: &Workspace) -> Div {
     let mut sheet = col().gap(px(7.)).text_size(px(14.));
     if let Some([views, used, saved, baseline, shared, private, edits]) = storage_values(state) {
         sheet = sheet.child(strong(format!("{views} local view{}", if views == 1 { "" } else { "s" })).text_color(rgb(ACCENT))).child(note("Includes each local branch and the selected detached checkout, if any. Matching content counts once."));
         let mut table = col();
         for (name, n, indent, color) in [
             ("Independent full copies", baseline, false, None),
-            ("Content used", used, false, Some(0xd39a36)),
+            ("Content used", used, false, Some(GOLD)),
             ("Shared across views", shared, true, None),
             ("Private to one view", private, true, None),
-            ("Saved by sharing", saved, false, Some(0x86b535)),
+            ("Saved by sharing", saved, false, Some(0x74b77c)),
             ("Edit text (included above)", edits, false, None),
         ] {
             table = table.child(
@@ -302,6 +305,9 @@ impl WelcomeArt {
 
 fn problem(message: &str) -> String {
     match message {
+        "folder_picker_failed" => "Grove couldn’t open the folder picker. Try choosing a folder again.",
+        "folder_path_invalid" => "Choose a repository with a UTF-8 path.",
+        "preview_failed" => "The file preview could not be loaded. Try again.",
         "storage_unavailable" => "Grove encountered a local database error. Try again in a moment.",
         "storage_full" => "The disk or local database is full. Check free space and database limits.",
         "storage_read_only" => "The local database is read-only. Check write access to the Grove data folder.",
@@ -438,7 +444,9 @@ impl Grove {
                 )
             })
             .child(space())
-            .when(loaded, |e| e.child(storage_control(state, narrow, cx)))
+            .when(loaded, |e| {
+                e.child(storage_control(state, narrow, dialog("storage"), cx))
+            })
             .when(self.pending && !self.writing_input && loaded, |e| {
                 e.child(
                     div()
@@ -500,7 +508,7 @@ impl Grove {
                         .h_full()
                         .px(px(12.))
                         .hover(|s| s.bg(rgb(WASH)))
-                        .text_color(rgb(if current { FOREST } else { MUTED }))
+                        .text_color(rgb(if current { ACCENT } else { MUTED }))
                         .font_weight(if current {
                             FontWeight::SEMIBOLD
                         } else {
@@ -681,10 +689,19 @@ impl Grove {
     }
 
     fn alert(&self, error: &str, cx: &mut Context<Self>) -> Div {
+        self.alert_with_action(error, json!({"action":"dismiss"}), cx)
+    }
+
+    pub(crate) fn alert_with_action(
+        &self,
+        error: &str,
+        dismiss: Value,
+        cx: &mut Context<Self>,
+    ) -> Div {
         row()
             .px(px(16.))
             .py(px(9.))
-            .bg(rgb(0xffeee6))
+            .bg(rgb(0x4b3029))
             .text_color(rgb(DANGER))
             .child({
                 let mut message = problem(error);
@@ -697,7 +714,7 @@ impl Grove {
                 control(
                     "dismiss",
                     "Dismiss message",
-                    json!({"action":"dismiss"}),
+                    dismiss,
                     cx,
                 )
                 .size(px(24.))
@@ -806,14 +823,14 @@ impl Grove {
         };
         let modal = panel()
             .when(name == "storage", |e| {
-                e.bg(rgb(CREAM)).rounded(px(14.)).overflow_hidden()
+                e.bg(rgb(WHITE)).rounded(px(14.)).overflow_hidden()
             })
             .w(px(width))
             .max_h(w.bounds().size.height - px(85.))
             .shadow_xl()
             .child(
                 bar()
-                    .when(name == "storage", |e| e.bg(rgb(CREAM)))
+                    .when(name == "storage", |e| e.bg(rgb(WASH)))
                     .px(px(20.))
                     .py(px(13.))
                     .child(if name == "storage" {
@@ -824,7 +841,7 @@ impl Grove {
                             .italic()
                             .text_size(px(25.))
                             .line_height(px(30.))
-                            .text_color(rgb(FOREST))
+                            .text_color(rgb(CREAM))
                             .child("File content on this Mac")
                     } else {
                         heading(label)
@@ -848,15 +865,7 @@ impl Grove {
                     .p(px(20.))
                     .child(contents),
             );
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .bg(rgba(0x09282166))
-            .occlude()
-            .child(modal)
+        crate::choices::dialog_scrim().child(modal)
     }
 }
 
@@ -896,11 +905,23 @@ impl Render for Grove {
             .text_size(px(14.))
             .line_height(px(20.))
             .on_key_down(cx.listener(Self::keys));
+        if self.gallery.is_some() {
+            return root.child(self.gallery_page(w, cx));
+        }
         if self.state.repo.is_empty() {
             return root.bg(rgb(0x041d21)).child(self.welcome(w, cx));
         }
         self.welcome_art.take();
-        root = root.child(self.header(w, cx));
+        root = root
+            .child(
+                gpui::img("forest.webp")
+                    .absolute()
+                    .inset_0()
+                    .size_full()
+                    .object_fit(gpui::ObjectFit::Cover),
+            )
+            .child(div().absolute().inset_0().bg(rgba(0x042522dd)))
+            .child(self.header(w, cx));
         if !modal && let Some(err) = self.error.as_deref() {
             root = root.child(self.alert(err, cx));
         }

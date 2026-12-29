@@ -14,12 +14,15 @@ mkdir -p target
 export GROVE_HOME="$(mktemp -d "$PWD/target/grove-ui-test.XXXXXXXX")"
 trap 'rm -rf "$GROVE_HOME"' EXIT
 before="$(shasum -a 256 "$repo/README.md")"
-unset GROVE_SMOKE GROVE_PICK GROVE_METER GROVE_COMPACT GROVE_MOUSE_PICK
+unset GROVE_SMOKE GROVE_PICK GROVE_METER GROVE_COMPACT GROVE_MOUSE_PICK GROVE_GALLERY_SMOKE GROVE_PAGE GROVE_RECOVERY
+GROVE_CAPTURE="$GROVE_HOME/gallery.png" GROVE_HOME="$GROVE_HOME/unused" GROVE_GALLERY_SMOKE=1 "$app" --components
+test -s "$GROVE_HOME/gallery.png"
+test ! -e "$GROVE_HOME/unused"
 "$cli" branch --repo "$repo" --branch main >/dev/null
 GROVE_CAPTURE="$GROVE_HOME/start.png" "$app"
 GROVE_CAPTURE="$GROVE_HOME/compact.png" GROVE_COMPACT=1 "$app"
 GROVE_CAPTURE="$GROVE_HOME/mouse.png" GROVE_MOUSE_PICK=1 GROVE_PICK="$repo" "$app"
-GROVE_CAPTURE="$GROVE_HOME/summary.png" GROVE_COMPACT=1 GROVE_PICK="$repo" GROVE_METER=1 "$app"
+GROVE_CAPTURE="$GROVE_HOME/summary.png" GROVE_COMPACT=1 GROVE_PICK="$repo" GROVE_RECOVERY=1 GROVE_METER=1 "$app"
 for shot in start compact mouse summary; do test -s "$GROVE_HOME/$shot.png"; done
 "$cli" state --repo "$repo" | python3 -c '
 import json, sys

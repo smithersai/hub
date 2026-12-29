@@ -61,7 +61,11 @@ fn click(cx: &mut AsyncWindowContext, x: f32, y: f32) {
 fn type_keys(cx: &mut AsyncWindowContext, keys: &'static str) {
     for key in keys.split(' ') {
         cx.update(|w, cx| {
-            w.dispatch_keystroke(Keystroke::parse(key).unwrap(), cx);
+            let keystroke = Keystroke::parse(key).unwrap();
+            w.dispatch_keystroke(keystroke.clone(), cx);
+            if matches!(key, "enter" | "space") {
+                w.dispatch_event(PlatformInput::KeyUp(gpui::KeyUpEvent { keystroke }), cx);
+            }
             w.draw(cx).clear(cx);
         })
         .unwrap();
@@ -127,45 +131,204 @@ pub fn pick() -> Option<std::path::PathBuf> {
 }
 
 pub fn start(w: &Window, cx: &mut Context<Grove>) {
-    if let Some(filename) = std::env::var_os("GROVE_CAPTURE") {
+    let gallery = std::env::var("GROVE_GALLERY_SMOKE").as_deref() == Ok("1");
+    let filename = std::env::var_os("GROVE_CAPTURE");
+    if filename.is_some() {
         cx.spawn_in(w, async move |view, cx| {
             settle(&view, cx).await;
-            if std::env::var_os("GROVE_COMPACT").is_some() {
-                cx.update(|w, _| assert_eq!(w.viewport_size(), size(px(760.), px(530.))))
-                    .unwrap();
-            }
-            if let Some(path) = pick() {
-                assert_eq!(std::env::args_os().count(), 1);
-                view.read_with(cx, |v, _| assert!(v.connection.is_none()))
-                    .unwrap();
-                if std::env::var_os("GROVE_MOUSE_PICK").is_some() {
-                    let bounds = cx.update(|w, _| w.bounds().size).unwrap();
-                    let width = f32::from(bounds.width);
-                    let height = f32::from(bounds.height);
-                    let title = (width * 0.062).clamp(45., 82.) * 1.08;
-                    // The header and bottom padding cancel. Center the action between the text blocks.
-                    let above = title + 18. + 24. + 26.;
-                    let below = 14. + 20.;
-                    click(cx, width * 0.5, (height + above - below) * 0.5);
-                } else {
-                    type_keys(cx, "cmd-o");
-                }
-                settle(&view, cx).await;
+            if gallery {
                 view.read_with(cx, |v, _| {
-                    assert_eq!(Path::new(&v.repo), path.as_path());
-                    assert!(v.connection.is_some() && !v.state.tab.is_empty());
+                    assert!(v.gallery.is_some() && v.connection.is_none())
                 })
                 .unwrap();
-            }
-            if std::env::var_os("GROVE_METER").is_some() {
-                type_keys(cx, "cmd-shift-u");
-                settle(&view, cx).await;
-                view.read_with(cx, |v, _| assert_eq!(v.state.dialog, "storage"))
+                for page in 0..7 {
+                    const PAGE_KEYS: [&str; 9] = [
+                        "cmd-1", "cmd-2", "cmd-3", "cmd-4", "cmd-5", "cmd-6", "cmd-7", "cmd-8",
+                        "cmd-9",
+                    ];
+                    type_keys(cx, PAGE_KEYS[page as usize]);
+                    view.update_in(cx, |v, w, cx| {
+                        assert_eq!(v.gallery.as_ref().unwrap().page, page);
+                        v.invoke(demo("dialog"), w, cx);
+                        assert!(v.gallery.as_ref().unwrap().on("dialog"));
+                    })
                     .unwrap();
+                    settle(&view, cx).await;
+                    type_keys(cx, "escape");
+                    settle(&view, cx).await;
+                    view.read_with(cx, |v, _| {
+                        let g = v.gallery.as_ref().unwrap();
+                        assert_eq!(g.last, "dismiss");
+                        assert!(!g.on("dialog") && !v.pending && v.connection.is_none());
+                    })
+                    .unwrap();
+                }
+                let width = cx
+                    .update(|w, _| f32::from(w.viewport_size().width))
+                    .unwrap();
+                if width < 950. {
+                    click(cx, 8. + (width - 16.) * 2.5 / 7., 86.);
+                } else {
+                    click(cx, 92., 200.);
+                }
+                settle(&view, cx).await;
+                view.update_in(cx, |v, w, cx| {
+                    assert_eq!(v.gallery.as_ref().unwrap().page, 2);
+                    w.focus(&v.search.focus_handle(cx), cx);
+                })
+                .unwrap();
+                type_keys(cx, "s e a r c h");
+                settle(&view, cx).await;
+                view.read_with(cx, |v, cx| {
+                    assert_eq!(v.search.read(cx).text.trim(), "search");
+                    assert!(!v.search_dirty && !v.pending);
+                })
+                .unwrap();
+                type_keys(cx, "escape");
+                // Find an activatable choice without assuming its tab index.
+                assert!(
+                    (1..=24).any(|steps| {
+                        type_keys(cx, "cmd-4");
+                        for _ in 0..steps {
+                            type_keys(cx, "shift-tab");
+                        }
+                        type_keys(cx, "enter");
+                        view.read_with(cx, |v, _| {
+                            let g = v.gallery.as_ref().unwrap();
+                            g.page == 3
+                                && matches!(
+                                    &*g.last,
+                                    "folders"
+                                        | "extensions"
+                                        | "dates"
+                                        | "radio:compact"
+                                        | "radio:regular"
+                                        | "radio:roomy"
+                                        | "menu:name"
+                                        | "menu:date"
+                                        | "menu:kind"
+                                )
+                                && g.on(&g.last)
+                        })
+                        .unwrap()
+                    }),
+                    "No choice activated by keyboard"
+                );
+                type_keys(cx, "cmd-4");
+                view.update_in(cx, |v, w, cx| {
+                    let before = v.gallery.as_ref().unwrap().on("extensions");
+                    for (key, active) in [
+                        ("extensions", !before),
+                        ("extensions", before),
+                        ("radio:compact", true),
+                        ("radio:roomy", true),
+                        ("menu", true),
+                        ("menu:name", true),
+                        ("menu:date", true),
+                    ] {
+                        v.invoke(demo(key), w, cx);
+                        let g = v.gallery.as_ref().unwrap();
+                        assert_eq!(g.last, key);
+                        assert_eq!(g.on(key), active);
+                    }
+                    let g = v.gallery.as_ref().unwrap();
+                    assert!(!g.on("radio:compact") && g.on("radio:roomy"));
+                    assert!(!g.on("menu:name") && g.on("menu:date"));
+                })
+                .unwrap();
+                type_keys(cx, "escape cmd-7");
+                for key in ["retry", "complete", "meter"] {
+                    view.update_in(cx, |v, w, cx| v.invoke(demo(key), w, cx))
+                        .unwrap();
+                    settle(&view, cx).await;
+                    view.read_with(cx, |v, _| {
+                        let g = v.gallery.as_ref().unwrap();
+                        assert_eq!(g.page, 6);
+                        assert_eq!(g.last, key);
+                        assert!(g.on(key) && !v.pending && v.connection.is_none());
+                    })
+                    .unwrap();
+                }
+            } else {
+                if std::env::var_os("GROVE_COMPACT").is_some() {
+                    cx.update(|w, _| assert_eq!(w.viewport_size(), size(px(760.), px(530.))))
+                        .unwrap();
+                }
+                if let Some(path) = pick() {
+                    assert_eq!(std::env::args_os().count(), 1);
+                    view.read_with(cx, |v, _| assert!(v.connection.is_none()))
+                        .unwrap();
+                    if std::env::var_os("GROVE_MOUSE_PICK").is_some() {
+                        let bounds = cx.update(|w, _| w.bounds().size).unwrap();
+                        let width = f32::from(bounds.width);
+                        let height = f32::from(bounds.height);
+                        let title = (width * 0.062).clamp(45., 82.) * 1.08;
+                        // The header and bottom padding cancel. Center the action between the text blocks.
+                        let above = title + 18. + 24. + 26.;
+                        let below = 14. + 20.;
+                        click(cx, width * 0.5, (height + above - below) * 0.5);
+                    } else {
+                        if std::env::var_os("GROVE_CAPTURE").is_some()
+                            && std::env::var("GROVE_RECOVERY").as_deref() == Ok("1")
+                        {
+                            let bad = path.join("grove");
+                            assert!(bad.is_dir(), "Missing recovery fixture");
+                            cx.update(|w, cx| {
+                                view.upgrade().unwrap().update(cx, |v, cx| {
+                                    v.open(bad.to_string_lossy().into_owned(), w, cx);
+                                });
+                            })
+                            .unwrap();
+                            for _ in 0..200 {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(30))
+                                    .await;
+                                if view
+                                    .read_with(cx, |v, _| !v.pending && v.error.is_some())
+                                    .unwrap()
+                                {
+                                    break;
+                                }
+                            }
+                            cx.update(|w, cx| w.draw(cx).clear(cx)).unwrap();
+                            view.read_with(cx, |v, _| {
+                                assert!(
+                                    !v.pending && v.error.as_deref() == Some("project_not_found"),
+                                    "Expected project_not_found"
+                                );
+                                assert!(
+                                    v.connection.is_some()
+                                        && v.state.repo.is_empty()
+                                        && v.state.tab.is_empty()
+                                        && v.state.pairing.is_none(),
+                                    "Unexpected workspace after failed open"
+                                );
+                            })
+                            .unwrap();
+                        }
+                        type_keys(cx, "cmd-o");
+                    }
+                    settle(&view, cx).await;
+                    view.read_with(cx, |v, _| {
+                        assert_eq!(Path::new(&v.repo), path.as_path());
+                        assert!(v.connection.is_some() && !v.state.tab.is_empty());
+                    })
+                    .unwrap();
+                }
+                if std::env::var_os("GROVE_METER").is_some() {
+                    type_keys(cx, "cmd-shift-u");
+                    settle(&view, cx).await;
+                    view.read_with(cx, |v, _| assert_eq!(v.state.dialog, "storage"))
+                        .unwrap();
+                }
+                if std::env::var_os("GROVE_SMOKE").is_some() {
+                    exercise(&view, cx).await;
+                }
             }
-            if std::env::var_os("GROVE_SMOKE").is_some() {
-                exercise(&view, cx).await;
-            }
+            let Some(filename) = filename else {
+                cx.update(|_, cx| cx.quit()).unwrap();
+                return;
+            };
             // The bundled forest decodes asynchronously on a cold launch.
             cx.background_executor()
                 .timer(Duration::from_millis(2350))

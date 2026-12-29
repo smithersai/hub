@@ -288,16 +288,25 @@ impl Grove {
     fn entry(&self, index: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let item = &self.state.entries[self.files[index]];
         let destination = join(&self.state.path, &item.name);
+        Self::file_row(index, item, path(&destination), cx)
+    }
+
+    pub(crate) fn file_row(
+        index: usize,
+        item: &crate::core::Entry,
+        action: serde_json::Value,
+        cx: &mut Context<Self>,
+    ) -> gpui::Stateful<gpui::Div> {
         let folder = item.kind == "dir";
-        control(("entry", index), &item.name, path(&destination), cx)
+        control(("entry", index), &item.name, action, cx)
             .h(px(37.))
             .w_full()
             .px(px(15.))
             .gap(px(11.))
-            .when(index != 0, |e| e.border_t_1().border_color(rgb(0xe7ebe3)))
+            .when(index != 0, |e| e.border_t_1().border_color(rgb(WASH)))
             .hover(|s| s.bg(rgb(WASH)).text_color(rgb(ACCENT)))
             .child(if folder {
-                icon("folder", 17., 0x498368)
+                icon("folder", 17., ACCENT)
             } else {
                 icon("file", 17., MUTED)
             })
@@ -544,8 +553,8 @@ impl Grove {
                 .h(px(36.))
                 .rounded(px(6.))
                 .hover(|s| s.bg(rgb(HOVER)))
-                .when(current, |e| e.bg(rgb(WASH)))
-                .child(icon("branch", 15., MUTED))
+                .when(current, |e| e.bg(rgb(PINE)).text_color(rgb(ACCENT)))
+                .child(icon("branch", 15., if current { ACCENT } else { MUTED }))
                 .child(strong(branch))
                 .child(space())
                 .when(current, |e| e.child(icon("check", 17., ACCENT))),

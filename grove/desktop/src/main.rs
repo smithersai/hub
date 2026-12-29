@@ -1,4 +1,8 @@
 mod assets;
+mod basics;
+mod choices;
+mod gallery;
+pub(crate) use gallery::demo;
 #[cfg(feature = "capture")]
 mod capture;
 mod core;
@@ -25,6 +29,7 @@ use std::{
 };
 
 struct Grove {
+    gallery: Option<gallery::Gallery>,
     welcome_art: std::cell::OnceCell<Option<views::WelcomeArt>>,
     repo: String,
     cli: String,
@@ -53,14 +58,45 @@ struct Grove {
 }
 
 impl Grove {
-    fn new(repo: Option<String>, w: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(repo: Option<String>, components: bool, w: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus = cx.focus_handle();
         w.focus(&focus, cx);
-        let search = cx.new(|cx| Field::new("Search this directory", false, cx));
-        let title = cx.new(|cx| Field::new("Issue title", false, cx));
-        let body = cx.new(|cx| Field::new("Write a comment…", true, cx));
+        let search = cx.new(|cx| {
+            Field::new(
+                if components {
+                    "Find an icon"
+                } else {
+                    "Search this directory"
+                },
+                false,
+                cx,
+            )
+        });
+        let title = cx.new(|cx| {
+            Field::new(
+                if components {
+                    "Try a short title"
+                } else {
+                    "Issue title"
+                },
+                false,
+                cx,
+            )
+        });
+        let body = cx.new(|cx| {
+            Field::new(
+                if components {
+                    "Write a sample note…"
+                } else {
+                    "Write a comment…"
+                },
+                true,
+                cx,
+            )
+        });
         for input in [&search, &title, &body] {
             cx.subscribe_in(input, w, |s, field, e: &InputEvent, w, cx| match e {
+                _ if s.gallery.is_some() => cx.notify(),
                 InputEvent::Edit => {
                     if *field == s.search {
                         s.search_dirty = true;
@@ -78,9 +114,14 @@ impl Grove {
             .detach();
         }
         let mut view = Self {
+            gallery: components.then(gallery::Gallery::default),
             welcome_art: std::cell::OnceCell::new(),
             repo: String::new(),
-            cli: views::cli_command(),
+            cli: if components {
+                String::new()
+            } else {
+                views::cli_command()
+            },
             state: Workspace::default(),
             connection: None,
             generation: 0,
@@ -104,7 +145,16 @@ impl Grove {
             files: Vec::new(),
             trace: std::env::var_os("GROVE_TRACE").is_some(),
         };
-        if let Some(path) = repo {
+        if components {
+            #[cfg(feature = "capture")]
+            if let Some(page) = std::env::var("GROVE_PAGE")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .filter(|p| *p < 7)
+            {
+                view.gallery.as_mut().unwrap().page = page;
+            }
+        } else if let Some(path) = repo {
             view.open(path, w, cx);
         } else {
             view.welcome_art.get_or_init(views::WelcomeArt::load);
@@ -154,7 +204,17 @@ impl Grove {
         cx.notify();
     }
 
-    fn choose(&self, w: &mut Window, cx: &mut Context<Self>) {
+    fn block_draft(&mut self, cx: &mut Context<Self>) -> bool {
+        if !self.rejected_draft {
+            return false;
+        }
+        self.fail("draft_blocked", cx);
+        true
+    }
+    fn choose(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.block_draft(cx) {
+            return;
+        }
         #[cfg(feature = "capture")]
         let stub = capture::pick();
         #[cfg(not(feature = "capture"))]
@@ -173,11 +233,13 @@ impl Grove {
                 None => Ok(Ok(Some(vec![stub.unwrap()]))),
             };
             let _ = view.update_in(cx, |view, w, cx| match result {
-                Ok(Ok(Some(paths))) if !paths.is_empty() => match paths[0].to_str() {
-                    Some(path) => view.open(path.to_string(), w, cx),
-                    None => view.fail("Choose a repository with a UTF-8 path.", cx),
-                },
-                Ok(Err(e)) => view.fail(e.to_string(), cx),
+                Ok(Ok(Some(paths))) if !paths.is_empty() && !view.block_draft(cx) => {
+                    match paths[0].to_str() {
+                        Some(path) => view.open(path.to_string(), w, cx),
+                        None => view.fail("folder_path_invalid", cx),
+                    }
+                }
+                Ok(Err(_)) | Err(_) => view.fail("folder_picker_failed", cx),
                 _ => {}
             });
         })
@@ -396,6 +458,19 @@ impl Grove {
     }
 
     fn invoke(&mut self, data: Value, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(g) = self.gallery.as_mut() {
+            match data["action"].as_str() {
+                Some("example") => {
+                    if let Some(key) = data["key"].as_str() {
+                        g.act(key);
+                    }
+                }
+                Some("dismiss") => g.act("dismiss"),
+                _ => return,
+            }
+            cx.notify();
+            return;
+        }
         match data["action"].as_str().unwrap_or_default() {
             "choose" => self.choose(w, cx),
             "dismiss" => {
@@ -419,14 +494,13 @@ impl Grove {
             }
             "submit" => self.submit(w, cx),
             "retry" => {
-                if !self.pending && self.state.repo.is_empty() {
+                if !self.pending && self.state.repo.is_empty() && !self.block_draft(cx) {
                     self.send(json!({"action":"state"}), cx);
                 }
             }
             action
-                if self.rejected_draft
-                    && !matches!(action, "reload" | "edit" | "issue" | "chat" | "comment")
-                    && !(action == "dialog" && data["dialog"] == "") => {}
+                if !matches!(action, "reload" | "edit" | "issue" | "chat" | "comment")
+                    && self.block_draft(cx) => {}
             _ if self.pending => {
                 // Serialize follow-up gestures behind debounced input writes.
                 if self.writing_input && self.queued.is_none() {
@@ -458,6 +532,38 @@ impl Grove {
         let k = &event.keystroke;
         match (k.modifiers.platform, k.key.as_str()) {
             (true, "q" | "w") => w.remove_window(),
+            (cmd, key) if self.gallery.is_some() => match (cmd, key) {
+                (false, key)
+                    if k.modifiers == Default::default()
+                        && self
+                            .gallery
+                            .as_ref()
+                            .and_then(|g| g.menu_key(key))
+                            .is_some()
+                        && ![&self.search, &self.title, &self.body]
+                            .iter()
+                            .any(|field| field.focus_handle(cx).is_focused(w)) =>
+                {
+                    let action = self.gallery.as_ref().unwrap().menu_key(key).unwrap();
+                    cx.stop_propagation();
+                    w.prevent_default();
+                    self.invoke(demo(action), w, cx);
+                    if key == "escape" {
+                        w.focus(&self.focus, cx);
+                    }
+                }
+                (false, "escape") => {
+                    self.invoke(demo("dismiss"), w, cx);
+                    w.focus(&self.focus, cx);
+                }
+                (false, "tab") if k.modifiers.shift => w.focus_prev(cx),
+                (false, "tab") => w.focus_next(cx),
+                (true, "1" | "2" | "3" | "4" | "5" | "6" | "7") => {
+                    self.invoke(demo(&format!("page:{}", key.as_bytes()[0] - b'1')), w, cx);
+                    w.focus(&self.focus, cx);
+                }
+                _ => return,
+            },
             (true, "o") => self.choose(w, cx),
             (true, "u")
                 if k.modifiers.shift
@@ -502,6 +608,7 @@ impl Grove {
                 w.focus(&self.search.focus_handle(cx), cx)
             }
             (true, "s") if self.state.dialog == "edit" && !event.is_held => self.submit(w, cx),
+            (false, "escape") if self.block_draft(cx) => {}
             (false, "escape") if !self.state.dialog.is_empty() => self.invoke(dialog(""), w, cx),
             (false, "escape") => w.focus(&self.focus, cx),
             (false, "tab") if k.modifiers.shift => w.focus_prev(cx),
@@ -546,11 +653,12 @@ fn path(name: &str) -> Value {
 
 fn main() {
     let mut args = std::env::args().skip(1);
-    let repo = match (args.next().as_deref(), args.next(), args.next()) {
-        (None, None, None) => None,
-        (Some("--repo"), Some(p), None) if Path::new(&p).is_absolute() => Some(p),
+    let (repo, components) = match (args.next().as_deref(), args.next(), args.next()) {
+        (None, None, None) => (None, false),
+        (Some("--components"), None, None) => (None, true),
+        (Some("--repo"), Some(p), None) if Path::new(&p).is_absolute() => (Some(p), false),
         _ => {
-            eprintln!("Usage: grove-desktop [--repo /absolute/path]");
+            eprintln!("Usage: grove-desktop [--repo /absolute/path | --components]");
             std::process::exit(2)
         }
     };
@@ -558,6 +666,13 @@ fn main() {
         .with_assets(assets::Artwork)
         .with_quit_mode(QuitMode::LastWindowClosed)
         .run(move |cx: &mut App| {
+            let fonts: Vec<std::borrow::Cow<'static, [u8]>> = vec![
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/newsreader-normal.ttf")),
+                std::borrow::Cow::Borrowed(include_bytes!("../assets/newsreader-italic.ttf")),
+            ];
+            if cx.text_system().add_fonts(fonts).is_err() {
+                crate::theme::SERIF_FALLBACK.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             let dimensions = size(px(1220.), px(810.));
             #[cfg(feature = "capture")]
             let dimensions = if std::env::var_os("GROVE_CAPTURE").is_some()
@@ -580,8 +695,10 @@ fn main() {
                 }),
                 ..Default::default()
             };
-            cx.open_window(options, move |w, cx| cx.new(|cx| Grove::new(repo, w, cx)))
-                .detach_and_log_err(cx);
+            cx.open_window(options, move |w, cx| {
+                cx.new(|cx| Grove::new(repo, components, w, cx))
+            })
+            .detach_and_log_err(cx);
             if !cfg!(feature = "capture") || std::env::var_os("GROVE_CAPTURE").is_none() {
                 cx.activate(true);
             }

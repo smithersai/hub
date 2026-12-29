@@ -8,20 +8,38 @@ use serde_json::Value;
 use std::sync::{Arc, OnceLock};
 
 pub const CREAM: u32 = 0xfff9df;
-pub const FOREST: u32 = 0x103933;
-pub const PINE: u32 = 0x0d312a;
-pub const TEAL: u32 = 0x073e4b;
-pub const INK: u32 = 0x1a332e;
-pub const MUTED: u32 = 0x5a7069;
-pub const ACCENT: u32 = 0x17664d;
-pub const PAPER: u32 = 0xfafaf5;
-pub const WHITE: u32 = 0xfffffc;
-pub const BORDER: u32 = 0xd7ded4;
-pub const WASH: u32 = 0xf1f5ed;
-pub const HOVER: u32 = 0xe6efe4;
-pub const DANGER: u32 = 0x9b3729;
+pub const FOREST: u32 = 0x062c27;
+pub const PINE: u32 = 0x133f33;
+pub const TEAL: u32 = 0x0b493b;
+pub const INK: u32 = 0xfff9df;
+pub const MUTED: u32 = 0xc4d9bc;
+pub const ACCENT: u32 = 0xcbef99;
+pub const PAPER: u32 = 0x042522;
+pub const WHITE: u32 = 0x092f2a;
+pub const BORDER: u32 = 0x597957;
+pub const WASH: u32 = 0x103d32;
+pub const HOVER: u32 = 0x285540;
+pub const DANGER: u32 = 0xffb79d;
+pub const GOLD: u32 = 0xf3d68b;
+pub const BARK: u32 = 0x563a24;
 pub const MONO: &str = "Menlo";
-pub const SERIF: &str = "Georgia";
+pub static SERIF_FALLBACK: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+#[derive(Clone, Copy)]
+pub struct Serif(&'static str);
+
+pub const SERIF: Serif = Serif("Newsreader 16pt");
+
+impl From<Serif> for gpui::SharedString {
+    fn from(family: Serif) -> Self {
+        if SERIF_FALLBACK.load(std::sync::atomic::Ordering::Relaxed) {
+            "Georgia".into()
+        } else {
+            family.0.into()
+        }
+    }
+}
 
 pub fn row() -> Div {
     div().flex().flex_row().items_center().min_w_0().gap(px(8.))
@@ -72,11 +90,24 @@ pub fn heading(label: impl Into<String>) -> Div {
 pub fn panel() -> Div {
     col()
         .flex_none()
+        .relative()
         .bg(rgb(WHITE))
-        .rounded(px(10.))
+        .text_color(rgb(CREAM))
+        .rounded(px(11.))
+        .rounded_tl(px(19.))
+        .rounded_br(px(19.))
         .border_1()
         .border_color(rgb(BORDER))
         .overflow_hidden()
+        .child(
+            div()
+                .absolute()
+                .top(px(0.))
+                .left(px(16.))
+                .right(px(12.))
+                .h(px(1.))
+                .bg(rgb(HOVER)),
+        )
 }
 pub fn bar() -> Div {
     row()
@@ -113,8 +144,16 @@ pub fn control(
         .focusable()
         .tab_stop(true)
         .cursor_pointer()
-        .focus_visible(|s| s.border_2().border_color(rgb(0x53b39a)))
-        .active(|s| s.opacity(0.7))
+        .focus_visible(|s| {
+            s.shadow(vec![gpui::BoxShadow {
+                color: rgb(GOLD).into(),
+                offset: gpui::point(px(0.), px(0.)),
+                blur_radius: px(0.),
+                spread_radius: px(2.),
+                inset: false,
+            }])
+        })
+        .active(|s| s.opacity(0.82))
         .on_click(cx.listener(move |view, _, w, cx| view.invoke(action.clone(), w, cx)))
 }
 static LEAF: OnceLock<Option<Arc<RenderImage>>> = OnceLock::new();
@@ -126,12 +165,12 @@ pub fn leaf_face(button: Stateful<Div>, large: bool, cx: &mut Context<Grove>) ->
             .render_single_frame(include_bytes!("../assets/leaf.svg"), 2.)
             .ok()
     });
-    let (x, y, lift) = if large { (10., 11., 2.) } else { (2., 2., 1.) };
+    let (x, y) = if large { (10., 11.) } else { (2., 2.) };
     let button = button
         .relative()
         .group("grove-leaf")
         .rounded_full()
-        .text_color(rgb(0x14372b))
+        .text_color(rgb(FOREST))
         .focus_visible(|s| s.border(px(0.)).underline())
         .active(|s| s.opacity(0.92));
     let Some(leaf) = leaf else {
@@ -145,9 +184,7 @@ pub fn leaf_face(button: Stateful<Div>, large: bool, cx: &mut Context<Grove>) ->
                 .right(px(-x))
                 .top(px(-y))
                 .bottom(px(-y))
-                .group_hover("grove-leaf", move |s| {
-                    s.top(px(-y - lift)).bottom(px(-y + lift))
-                })
+                .group_hover("grove-leaf", |s| s.opacity(0.91))
                 .child(img(leaf.clone()).size_full().object_fit(ObjectFit::Fill)),
         )
         .when(large, |button| {
@@ -163,7 +200,7 @@ pub fn leaf_face(button: Stateful<Div>, large: bool, cx: &mut Context<Grove>) ->
                         .left(px(-21.))
                         .top(px(-10.))
                         .size(px(62.))
-                        .group_hover("grove-leaf", |s| s.left(px(-23.)).top(px(-13.)))
+                        .group_hover("grove-leaf", |s| s.opacity(0.91))
                         .child(img(twig).size_full().object_fit(ObjectFit::Fill)),
                 )
             })
@@ -198,7 +235,7 @@ pub fn leaf_action(
                     .flex_none()
                     .text_size(px(14.))
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(0x306439))
+                    .text_color(rgb(FOREST))
                     .child(key.to_owned()),
             )
         })
@@ -226,16 +263,19 @@ pub fn button(
             .font_weight(FontWeight::SEMIBOLD)
     } else {
         button
-            .rounded_full()
+            .rounded(px(9.))
+            .rounded_tl(px(16.))
+            .rounded_br(px(16.))
             .border_1()
-            .border_color(rgb(0xb7c8b3))
-            .bg(rgb(WHITE))
-            .text_color(rgb(INK))
-            .hover(|s| s.bg(rgb(HOVER)).border_color(rgb(0xb59a56)))
+            .border_color(rgb(BORDER))
+            .bg(rgb(PINE))
+            .text_color(rgb(CREAM))
+            .hover(|s| s.bg(rgb(HOVER)).border_color(rgb(ACCENT)))
+            .active(|s| s.bg(rgb(FOREST)))
     };
     button
         .when(!symbol.is_empty(), |e| {
-            e.child(icon(symbol, 16., if primary { 0x306439 } else { ACCENT }))
+            e.child(icon(symbol, 16., if primary { FOREST } else { ACCENT }))
         })
         .child(div().relative().child(label.to_owned()))
 }
@@ -244,17 +284,27 @@ pub fn field(input: &Entity<Field>, height: f32, w: &Window, cx: &Context<Grove>
     row()
         .w_full()
         .h(px(height))
-        .px(px(if focused { 9. } else { 10. }))
-        .py(px(if focused { 5. } else { 6. }))
-        .bg(rgb(WHITE))
-        .text_color(rgb(INK))
+        .relative()
+        .px(px(10.))
+        .py(px(6.))
+        .bg(rgb(PAPER))
+        .text_color(rgb(CREAM))
         .rounded(px(9.))
+        .rounded_tl(px(13.))
+        .rounded_br(px(13.))
         .border_1()
-        .border_color(rgb(0x98ada0))
-        .when(!focused, |e| e.hover(|s| s.border_color(rgb(0x648775))))
-        .when(focused, |e| {
-            e.border_2().border_color(rgb(ACCENT)).bg(rgb(0xfffdf0))
-        })
+        .border_color(rgb(BORDER))
+        .when(!focused, |e| e.hover(|s| s.border_color(rgb(ACCENT))))
+        .when(focused, |e| e.border_color(rgb(GOLD)))
+        .child(
+            div()
+                .absolute()
+                .bottom(px(0.))
+                .left(px(10.))
+                .right(px(12.))
+                .h(px(1.))
+                .bg(rgb(PINE)),
+        )
         .child(input.clone())
 }
 pub fn avatar(name: &str) -> Div {
@@ -269,7 +319,7 @@ pub fn avatar(name: &str) -> Div {
         .flex_none()
         .rounded_full()
         .justify_center()
-        .bg(rgb(0xd6e6cb))
+        .bg(rgb(ACCENT))
         .text_color(rgb(FOREST))
         .text_size(px(12.))
         .font_weight(FontWeight::SEMIBOLD)

@@ -363,7 +363,6 @@ mod tests {
         let repo = root.join("local project");
         let mut dirs = fs::DirBuilder::new();
         dirs.mode(0o700).create(&root).unwrap();
-        dirs.create(&home).unwrap();
 
         let name = concat!(module_path!(), "::worker_recovers_after_stale_edit");
         let mut child = Command::new(env::current_exe().unwrap());
@@ -398,6 +397,23 @@ mod tests {
             return run_isolated();
         };
         let repo = PathBuf::from(repo);
+        let root = repo.parent().unwrap();
+        assert_eq!(root, fs::canonicalize(root).unwrap());
+        assert_eq!(
+            root.parent().unwrap(),
+            env::temp_dir().canonicalize().unwrap()
+        );
+        assert!(
+            root.file_name()
+                .unwrap()
+                .to_string_lossy()
+                .starts_with("grove-worker-")
+        );
+        assert_eq!(root, PathBuf::from(env::var_os("HOME").unwrap()));
+        assert_eq!(repo, root.join("local project"));
+        let home = root.join("private");
+        assert_eq!(home, PathBuf::from(env::var_os("GROVE_HOME").unwrap()));
+        fs::DirBuilder::new().mode(0o700).create(&home).unwrap();
         fs::create_dir(&repo).unwrap();
         let git = |args: &[&str]| {
             let output = Command::new("git")
@@ -488,6 +504,23 @@ mod tests {
         assert!(restored.edited);
         assert_eq!(restored.content.as_deref(), Some(PRIVATE));
         assert_eq!(restored.lines, saved.lines);
+
+        let held = root.join("held-private");
+        assert!(!held.try_exists().unwrap());
+        fs::rename(&home, &held).unwrap();
+        drop(fs::File::create_new(&home).unwrap());
+        let poll = inbox.recv_timeout(Duration::from_secs(20));
+        fs::remove_file(&home).unwrap();
+        fs::rename(&held, &home).unwrap();
+        let poll = poll.unwrap();
+        assert_eq!(poll.action, "poll");
+        assert!(poll.result.is_err());
+        // Timed full reads also report poll.
+        let recovered = next("poll").result.unwrap();
+        assert_eq!(recovered.version, saved.version);
+        assert_eq!(recovered.path, FILE);
+        assert!(recovered.edited);
+        assert_eq!(recovered.content.as_deref(), Some(PRIVATE));
 
         let changes = request(json!({
             "action":"tab", "tab":"changes", "expected_version":restored.version

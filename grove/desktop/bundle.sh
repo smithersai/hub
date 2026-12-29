@@ -21,6 +21,7 @@ cp -c "$binary" "$app/Contents/MacOS/Grove"
 install -m 755 "${GROVE_CLI:-../../zig-out/bin/grove}" "$app/Contents/Helpers/grove"
 codesign --force --sign - "$app/Contents/Helpers/grove"
 install -m 644 Info.plist "$app/Contents/Info.plist"
+install -m 644 assets/Newsreader-OFL.txt "$app/Contents/Resources/Newsreader-OFL.txt"
 plutil -lint "$app/Contents/Info.plist"
 for size in 16 32 128 256 512; do
     sips -z "$size" "$size" assets/apple-touch-icon.png --out "$icons/icon_${size}x${size}.png" >/dev/null
