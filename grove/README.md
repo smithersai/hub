@@ -105,7 +105,16 @@ For sandbox execution, preload `alpine:3.20` and run `GROVE_TEST_DOCKER=1 pnpm r
 
 The [desktop bridge test](../zig/check_grove_abi.py) counts Git invocations on every run. Listing 256 entries must take no more calls than listing one, with a ceiling of nine. An unchanged poll, a disabled sync check and a stale write together must invoke Git zero times. This catches unnecessary work even on a busy CI host.
 
-On a quiet machine, build the reference revision and record a baseline. Repeat the build and comparison on the candidate revision using the same machine and toolchain.
+For a direct comparison, save the trusted reference executable before building the candidate with the same toolchain and optimization level. The two processes read the same repository, keep separate private state and take turns running first. The report records both binary hashes and both sets of samples.
+
+```sh
+zig build grove -Doptimize=ReleaseSafe
+cp zig-out/bin/grove zig-out/grove-reference
+# Build the candidate revision with the same command, then compare
+GROVE_BUILD=ReleaseSafe python3 -B bench/grove.py --against zig-out/grove-reference --output /tmp/grove-pair.json
+```
+
+For a historical comparison on a quiet machine, record a baseline and repeat on the candidate revision. Changes in machine load between runs can trigger a warning even with identical binaries. Confirm it with alternating runs before attributing a slowdown to code.
 
 ```sh
 export GROVE_BUILD=ReleaseSafe

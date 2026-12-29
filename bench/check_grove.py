@@ -1,10 +1,22 @@
 """Exercise the performance gate without measuring wall clock time."""
 
 import unittest
-from grove import OPERATIONS, POLLS, check_baseline, compare, summarize
+from grove import OPERATIONS, POLLS, check_baseline, compare, run_rounds, summarize
 
 
 class Gate(unittest.TestCase):
+    def test_alternating_order_balances_a_drifting_machine(self):
+        order = []
+        config = dict(warmup_rounds=1, rounds=4)
+        run_rounds(config, lambda n: order.append(("new", n)), lambda n: order.append(("old", n)))
+        self.assertEqual([n for _, n in order], [-1, -1, 0, 0, 1, 1, 2, 2, 3, 3])
+        self.assertEqual([name for name, _ in order[2:]], ["old", "new", "new", "old"] * 2)
+        for name in ("old", "new"):
+            self.assertEqual(sum(i for i, (side, n) in enumerate(order) if side == name and n >= 0), 22)
+        single = []
+        run_rounds(config, single.append)
+        self.assertEqual(single, [-1, 0, 1, 2, 3])
+
     def test_nearest_rank_and_outlier(self):
         summary = summarize([1000.0] + list(range(1, 20)))
         self.assertEqual(summary["median"], 10.5)

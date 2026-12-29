@@ -1,12 +1,14 @@
 """Measure the built Grove CLI and loopback API on a disposable Git repository.
 
 Run `python3 -B bench/grove.py --output result.json`. Add `--baseline old.json` to compare.
+Use `--against /path/to/old/grove` for alternating rounds on a shared machine.
 GROVE_BIN selects the binary. GROVE_REVISION and GROVE_BUILD label the result.
 Exit 1 means a regression. Exit 2 means a wrong answer, a failed run or an unusable baseline.
 cli_state_cold starts a process with no saved Grove state. The system file cache stays warm.
 CLI times include process start. HTTP times include the connection, which the server always closes.
 """
 import argparse
+from contextlib import ExitStack, contextmanager
 import hashlib
 import http.client
 import json
@@ -58,7 +60,10 @@ def build_fixture(repo, git):
                    "bytes": sum(map(len, files.values())), "opened_bytes": len(files[TARGET])}
 
 
-def measure(binary, repo, root, env, files, head, config):
+@contextmanager
+def workload(binary, repo, root, env, files, head):
+    root.mkdir(mode=0o700)
+    env = {**env, "HOME": str(root)}
     samples = {name: [] for name in OPERATIONS}
     owner, original = os.urandom(32).hex(), files[TARGET]
     shared = {**env, "GROVE_HOME": str(root / "shared"), "GROVE_API_TOKEN": owner}
@@ -94,16 +99,17 @@ def measure(binary, repo, root, env, files, head, config):
         with connection.getresponse() as response:
             return finish(start, response.read(), response.status == 200)
 
-    def record(name, result):
-        if number >= 0:  # Warmup rounds have negative numbers.
-            samples[name].append(round(result[0], 6))
-        return result[1]
-
     verify(cli(shared)[1])
     server = subprocess.Popen([binary, "serve", "--repo", repo, "--port", "0"], stdout=subprocess.PIPE, env=shared)
     try:
         port = json.loads(server.stdout.readline())["port"]
-        for number in range(-config["warmup_rounds"], config["rounds"]):
+
+        def run_round(number):
+            def record(name, result):
+                if number >= 0:  # Warmup rounds have negative numbers.
+                    samples[name].append(round(result[0], 6))
+                return result[1]
+
             # Each round starts at the repository root with no edits, so saved state stays the same size.
             version = verify(post("open", path="")[1])
             fresh = {**env, "GROVE_HOME": str(root / f"fresh{number}")}
@@ -118,10 +124,22 @@ def measure(binary, repo, root, env, files, head, config):
             saved = verify(record("http_edit", post("edit", path=TARGET, head=head, body=text)), TARGET, text, True)
             check(verify(cli(shared)[1], TARGET, text, True) == saved == opened + 1, "The edit was not saved")
             verify(record("http_discard", post("discard", path=TARGET)), TARGET, original)
+
+        yield run_round, samples
     finally:
         server.kill()
         server.wait()
-    return samples
+        server.stdout.close()
+
+
+def run_rounds(config, candidate, reference=None):
+    """Reverse the order on alternate pairs to balance the first-run advantage."""
+    for n in range(-config["warmup_rounds"], config["rounds"]):
+        if reference is not None and n % 2 == 0:
+            reference(n)
+        candidate(n)
+        if reference is not None and n % 2:
+            reference(n)
 
 
 def summarize(samples):
@@ -164,7 +182,8 @@ def machine():
 
 def run(args):
     binary = Path(os.environ.get("GROVE_BIN") or Path(__file__).parents[1] / "zig-out/bin/grove").resolve()
-    check(args.output is None or args.output != args.baseline, "The output would replace the baseline")
+    check(args.output is None or args.output not in (str(binary), args.baseline, args.against),
+          "The output would replace an input")
     baseline = json.loads(Path(args.baseline).read_text()) if args.baseline else None
     revision, build = (os.environ.get(name) or "unspecified" for name in ("GROVE_REVISION", "GROVE_BUILD"))
     check(re.fullmatch(r"[A-Za-z0-9_.+=:, -]{1,160}", revision + build), "GROVE_REVISION or GROVE_BUILD is unsafe")
@@ -189,7 +208,19 @@ def run(args):
         if args.baseline:
             check_baseline(baseline, result)
         refs = git("show-ref")
-        samples = measure(binary, repo, root, env, files, fixture["head"], config)
+        with ExitStack() as stack:
+            def start(exe, name):
+                return stack.enter_context(workload(exe, repo, root / name, env, files, fixture["head"]))
+
+            candidate, samples = start(binary, "candidate")
+            reference = None
+            if args.against:
+                config["order"] = "alternating"
+                control = Path(args.against)
+                reference, controls = start(control, "reference")
+                baseline = {"binary_sha256": hashlib.sha256(control.read_bytes()).hexdigest(), "samples": controls}
+                result["reference"] = baseline
+            run_rounds(config, candidate, reference)
         check(git("show-ref") == refs and not git("status", "--porcelain"), "Grove changed the repository")
     comparison = {name: compare(baseline["samples"][name], samples[name]) for name in OPERATIONS} if baseline else {}
     regressed = [name for name, row in comparison.items() if row["regressed"]]
@@ -206,7 +237,9 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Measure Grove on a disposable Git repository.")
     parser.add_argument("--smoke", action="store_true", help="take 5 rounds instead of 40")
     parser.add_argument("--output", type=os.path.realpath, help="write JSON here instead of standard output")
-    parser.add_argument("--baseline", type=os.path.realpath, help="compare with an earlier result from this machine")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--baseline", type=os.path.realpath, help="compare with an earlier result from this machine")
+    group.add_argument("--against", type=os.path.realpath, help="alternate rounds with a trusted local reference binary")
     try:
         sys.exit(run(parser.parse_args()))
     except Exception as problem:  # Every failure must differ from a regression.
