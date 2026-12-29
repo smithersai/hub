@@ -1,0 +1,160 @@
+"""Exercise the built CLI, loopback API and an approved MCP agent on disposable Git repos."""
+import base64
+import io
+import json
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import tarfile
+import tempfile
+import urllib.error
+import urllib.request
+
+BIN = Path(__file__).resolve().parents[1] / "zig-out/bin/grove"
+
+
+def exercise(root):
+    repo = root / "local project"
+    repo.mkdir()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("GIT_", "GROVE_"))}
+    owner = secrets.token_urlsafe(40)
+    env.update(GROVE_HOME=str(root / "private"), GROVE_API_TOKEN=owner, GIT_CONFIG_NOSYSTEM="1",
+               GIT_CONFIG_GLOBAL=os.devnull)
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "-c", "user.name=Tester", "-c", "user.email=test@example.invalid",
+             "-C", repo, *args], env=env).decode().strip()
+
+    def cli(*args, token=None, fail=False, stdin=""):
+        process = subprocess.run([BIN, *args, "--repo", repo], capture_output=True, text=True,
+                                 input=stdin, env=env if token is None else {**env, "GROVE_AGENT_TOKEN": token},
+                                 timeout=60)
+        if not process.stdout:
+            raise AssertionError(process.stderr)
+        result = json.loads(process.stdout)
+        assert result["ok"] == (not fail) and process.returncode == int(fail), result.get("error")
+        return result["error" if fail else "data"]
+
+    git("init", "-q", "-b", "main")
+    assert not cli("state")["head"]
+    (repo / "README.md").write_text("# Example\n")
+    src = repo / "src"
+    src.mkdir()
+    (src / "hello.txt").write_text("original\n")
+    (src / "sample.bin").write_bytes(b"\x00\x12")
+    (repo / "outside").symlink_to(root / "private")
+    git("add", ".")
+    git("commit", "-qm", "First")
+    git("branch", "experiment")
+    (repo / "README.md").write_text("# Example\nWelcome\n")
+    git("commit", "-qam", "Welcome")
+    before = git("show-ref")
+    (src / "hello.txt").write_text("owner's uncommitted work\n")
+    first = cli("state")
+    assert first["branch"] == "main" and first["sync"] == "off" and first["readme"].startswith("# Example")
+    entries = {x["name"]: x for x in first["entries"]}
+    assert entries["src"]["message"] == "First" and entries["README.md"]["message"] == "Welcome"
+    assert not first["runs"]
+    assert cli("open", "--path", "../private", fail=True)
+    assert cli("open", "--path", "outside")["kind"] == "link"
+    assert cli("open", "--path", "src/sample.bin")["content"] is None
+    cli("open", "--path", "")
+    print("PASS offline Git tree, history, binary and symlink handling")
+    invitation = cli("pair")["pairing"]
+    agent = cli("connect", "--name", "Moss", "--code", invitation["code"], "--location", "local")["token"]
+    assert cli("state", token=agent, fail=True) == "unauthenticated"
+    assert cli("approve", "--code", invitation["code"], token=agent, fail=True) == "forbidden"
+    assert cli("connect", "--name", "Other", "--code", invitation["code"], fail=True)
+    approved = cli("approve", "--code", invitation["code"])
+    ident = approved["agents"][0]["id"]
+    server = subprocess.Popen([BIN, "serve", "--repo", repo, "--port", "0"], stdout=subprocess.PIPE,
+                              text=True, env=env)
+    try:
+        port = json.loads(server.stdout.readline())["port"]
+
+        def post(action, status=200, bearer=agent, **fields):
+            req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/action",
+                                         json.dumps(dict(action=action, **fields)).encode(),
+                                         {"Authorization": "Bearer " + bearer, "Content-Type": "application/json"})
+            try:
+                response = urllib.request.urlopen(req, timeout=60)
+            except urllib.error.HTTPError as err:
+                response = err
+            with response:
+                obj = json.load(response)
+                assert response.status == status, (response.status, obj.get("error"))
+                return obj.get("data")
+
+        post("state", 401, bearer="wrong")
+        post("state", 403, repo="/")
+        post("pair", 403)
+        post("run", 403, command="false")
+        assert post("poll", version=approved["version"]) is None
+        assert post("branch", branch="experiment")["branch"] == "experiment"
+        post("tab", 409, tab="issues", expected_version=approved["version"])
+        assert post("open", path="src")["entries"][0]["message"] == "First"
+        selected = post("open", path="src/hello.txt")
+        assert selected["content"] == "original\n"
+        assert post("dialog", dialog="edit")["body"] == selected["content"]
+        post("draft", title="", body="proposed\n")
+        assert post("edit", head=selected["head"], path=selected["path"], body="proposed\n")["edited"]
+        assert cli("state")["content"] == "proposed\n"
+        assert "+proposed" in post("tab", tab="changes")["diff"]
+        assert cli("export")["changes"][0]["original"] == "original\n"
+        assert post("branch", branch="main")["branch"] == "main"
+        assert not cli("export")["changes"]
+        post("branch", branch="experiment")
+        post("open", path="src/hello.txt")
+        assert post("discard", path="src/hello.txt")["content"] == "original\n"
+        assert (src / "hello.txt").read_text() == "owner's uncommitted work\n"
+        assert git("show-ref") == before and git("branch", "--show-current") == "main"
+        print("PASS approval, pinned scope, stale writes, private edit, diff, export, discard")
+        post("tab", tab="issues")
+        post("issue", title="Review", body="Ready")
+        post("select", selected=1)
+        post("comment", selected=1, body="From the agent")
+        owner_view = cli("api", stdin=json.dumps({"action": "comment", "selected": 1, "body": "From the owner"}))
+        comments = owner_view["issues"][0]["comments"]
+        assert [m["author"] for m in comments] == ["Agent: Moss", "You"]
+        assert post("toggle", selected=1)["issues"][0]["open"] is False
+        post("search", query="Review")
+        assert post("scroll", scroll=12)["query"] == "Review"
+        assert cli("state")["scroll"] == 12
+        calls = [
+            ("initialize", {}), ("tools/list", {}),
+            ("tools/call", {"name": "grove_action", "arguments": {"action": "chat", "body": "hello"}}),
+        ]
+        with subprocess.Popen([BIN, "mcp", "--repo", repo], env={**env, "GROVE_AGENT_TOKEN": agent},
+                              stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as mcp:
+            data = "".join(json.dumps({"jsonrpc": "2.0", "id": i, "method": method, "params": params}) + "\n"
+                           for i, (method, params) in enumerate(calls))
+            output, _ = mcp.communicate(data, timeout=20)
+            replies = [json.loads(line)["result"] for line in output.splitlines()]
+            assert len(replies) == 3 and not replies[-1]["isError"]
+        assert post("state", bearer=owner)["chat"][0]["body"] == "hello"
+        cli("revoke", "--id", ident)
+        post("state", 401)
+        print("PASS real CLI, MCP and HTTP clients share issues and chat. Revocation enforced")
+        if os.environ.get("GROVE_TEST_DOCKER") == "1":
+            run = cli("run", "--command", "cat src/hello.txt && echo changed > output")
+            job = post("state", bearer=owner)["runs"][0]
+            assert job["id"] == run["id"] and job["status"] == "passed" and job["log"] == "original\n", job
+            bundle = base64.b64decode(cli("run_changes", "--id", str(run["id"]))["archive"], validate=True)
+            with tarfile.open(mode="r:", fileobj=io.BytesIO(bundle)) as tar:
+                assert tar.extractfile("./output").read() == b"changed\n"
+            assert not (repo / "output").exists()
+            post("run", bearer=owner, command="echo failure && exit 9")
+            runs = cli("state")["runs"]
+            assert len(runs) == 2 and runs[0]["status"] == "failed" and runs[0]["exit_code"] == 9
+            print("PASS explicit CLI and API sandbox runs, logs, failures and archive")
+    finally:
+        server.terminate()
+        server.wait(timeout=10)
+
+
+if __name__ == "__main__":
+    with tempfile.TemporaryDirectory(prefix="grove-check-") as scratch:
+        exercise(Path(scratch).resolve())
+
