@@ -1,23 +1,21 @@
-# Grove on Mac
+# Grove backend and native bridge
 
-Open a real Git repository, inspect a committed branch and discuss a change with an agent. The [Rust GPUI desktop](desktop/README.md) links the same [Zig core](../zig/grove.zig) as the CLI. It needs no account, network connection, daemon or separate Hub installation. The local database survives quitting and restarting.
+Open a real Git repository, inspect a committed branch and discuss a change with an agent. The [Rust GPUI desktop](https://github.com/smithersai/grove/blob/main/desktop/README.md) links the same [Zig core](../zig/grove.zig) as the CLI. It needs no account, network connection, daemon or separate Hub installation. The local database survives quitting and restarting.
 
 ## Two first-class apps
 
-The shipping [web workspace](https://grovefs.org/app/) is the source of truth for product design and behavior. Design, deploy, review and test there first. The web direction is standard TypeScript. The current browser workspace includes JavaScript `.mjs` modules. The [Mac app](desktop/README.md) independently implements the same experience with Rust and GPUI, native platform integration and an embedded Zig core. We do not plan to share the GPUI view tree through WebAssembly. Compare the same flows at the same window sizes and document differences. [Agent guidance](AGENTS.md) covers the review process. Full parity is still a goal.
+The shipping [web workspace](https://grovefs.org/app/) is the source of truth for product design and behavior. Design, deploy, review and test there first. The web direction is standard TypeScript. The current browser workspace includes JavaScript `.mjs` modules. The [Mac app](https://github.com/smithersai/grove/blob/main/desktop/README.md) independently implements the same experience with Rust and GPUI, native platform integration and an embedded Zig core. We do not plan to share the GPUI view tree through WebAssembly. Compare the same flows at the same window sizes and document differences. [Agent guidance](AGENTS.md) covers the review process. Full parity is still a goal.
 
 This parity rule covers shared productivity features. The planned multiplayer 3D world is a **native-only** experience with the same local-first principles. There will be no web game. No engine has been selected and there is no game mode to enable in this build.
 
 ## Try a repository
 
-Use Apple silicon, Xcode command line tools, Git, Zig 0.17.1, SQLite, zlib and the Rust toolchain. From the Hub checkout, build the CLI and the desktop library.
+Use Apple silicon, Xcode command line tools, Git, Zig 0.17.1, SQLite and zlib. To run the desktop client, follow the [Grove build guide](https://github.com/smithersai/grove/blob/main/desktop/README.md#build-and-verify). To try just the CLI and build the library, run these commands from Hub.
 
 ```sh
 zig build grove
 export PATH="$PWD/zig-out/bin:$PATH"
 grove state --repo "$PWD"
-(cd grove/desktop && ./bundle.sh)
-open grove/desktop/target/Grove.app --args --repo "$PWD"
 ```
 
 The response includes `ok: true`, the selected Git commit, the root directory and an empty issue list on first use. Use **Choose a folder** to change projects. Use the root of an existing, trusted, non-bare Git checkout. The tree shows the selected commit. Changes already on disk stay in the original working tree. A detached HEAD can be viewed.
@@ -135,7 +133,7 @@ Grove follows [Guillotine’s testing approach](https://github.com/evmts/guillot
 | `pnpm run test:grove:formal` | Checks the theorem inventory, builds Lean, tests source drift detection and regenerates each fixture byte for byte. Requires the toolchain in `formal/lean-toolchain`. |
 | `pnpm run bench:grove:work` | Fails when a production operation exceeds a deterministic work budget. The timing harness below measures latency separately. |
 
-Run `pnpm run test:grove` for the whole native binary and end-to-end suite. The native binary checks the named test inventory against the compiler's test list and exercises the Lean fixtures. Set `GROVE_TEST_DOCKER=1` with Docker running and `alpine:3.20` preloaded to require the local sandbox test. For the TypeScript adapters run `(cd grove/cloud && npm ci --ignore-scripts && npm run check && npm test)`. The [Mac tests](desktop/README.md) exercise the Rust and Zig bridge and a separate GPUI interaction smoke test.
+Run `pnpm run test:grove` for the whole native binary and end-to-end suite. The native binary checks the named test inventory against the compiler's test list and exercises the Lean fixtures. Set `GROVE_TEST_DOCKER=1` with Docker running and `alpine:3.20` preloaded to require the local sandbox test. For the TypeScript adapters run `(cd grove/cloud && npm ci --ignore-scripts && npm run check && npm test)`. The [Mac tests](https://github.com/smithersai/grove/blob/main/desktop/README.md) exercise the Rust and Zig bridge and a separate GPUI interaction smoke test.
 
 The device suite gives each clone its own Grove home. A temporary file remote permits deterministic disconnects, rewinds, competing updates and delayed pushes. It checks refs, working files, index, commit history, saved agreements and status. Replay a subset with `python3 -Bu zig/check_grove_devices.py ignored_collision overlap`. Production sync uses HTTPS. These fixtures exercise Git locally and simulate S3 with a test transport. Live network providers require separate integration testing.
 

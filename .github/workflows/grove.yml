@@ -155,8 +155,19 @@ jobs:
         with:
           version: 0.17.1
       - run: zig build grove -Doptimize=ReleaseSafe
+      # Exercise this Hub revision against the real desktop consumer.
+      - name: Check out Grove UI
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: smithersai/grove
+          ref: 024fd4b33eaf2d9d0892748702deba2aa98fdb03
+          path: grove-client
+          persist-credentials: false
       - name: Rust unit tests and native bridge
-        working-directory: grove/desktop
+        working-directory: grove-client/desktop
+        env:
+          GROVE_LIB_DIR: ${{ github.workspace }}/zig-out/lib
+          GROVE_CLI: ${{ github.workspace }}/zig-out/bin/grove
         run: |
           cargo fmt --check
           cargo test --locked --features gpui_platform/runtime_shaders

@@ -1,6 +1,6 @@
 # Working on Grove
 
-Read [the product contract](README.md), [Mac instructions](desktop/README.md) and the repository [engineering rules](../AGENTS.md). Apply these rules to the app, CLI, Zig core, HTTP and MCP, even when editing files outside this folder.
+Read [the product contract](README.md), [Mac instructions](https://github.com/smithersai/grove/blob/main/desktop/README.md) and the repository [engineering rules](../AGENTS.md). Keep UI work in [Grove](https://github.com/smithersai/grove). Apply these rules to the CLI, Zig core, HTTP and MCP. For ABI changes, check the pinned consumer in [Grove CI](../.github/workflows/grove.yml) against the new core before updating the app pin.
 
 ## Web first, two implementations
 
@@ -22,7 +22,7 @@ Preserve the [scope and sharing boundaries](README.md#copies-privacy-and-teams).
 
 ## Acceptance evidence
 
-Use the [native component library](desktop/COMPONENTS.md). Open the gallery with `--components` and check the same control in its real workflow. Keep preview examples offline and separate from live workspace data. Include states, keyboard and pointer checks in the same change as the component.
+Use the [native component library](https://github.com/smithersai/grove/blob/main/desktop/COMPONENTS.md). Open the gallery with `--components` and check the same control in its real workflow. Keep preview examples offline and separate from live workspace data. Include states, keyboard and pointer checks in the same change as the component.
 
 Explain errors in the user's terms. Distinguish known causes from unknown ones. Say what operation failed, whether work is retained when known and what the user can safely do next. Keep paths, credentials, raw provider errors and private content out of messages. Test recovery, including stale responses, transient read errors and rejected saves. Preserve unsaved text and never automatically retry mutations. Do not equate unavailable logical sizes with a failed database write.
 
