@@ -2,7 +2,7 @@
 
 Engineering rules and verification commands for contributors and coding agents working on Layer 1 (`@smithers/hub`).
 
-**Working on Grove?** Hub owns Git hosting, the Zig core, CLI, APIs and storage adapters. All product UI belongs in [smithersai/grove](https://github.com/smithersai/grove), including browser and native. Start with [Grove agent guidance](grove/AGENTS.md), including for `zig/grove*` and the CLI. The [shipping web workspace](https://grovefs.org/app/) defines UX and behavior. Validate on web first and match it in a separate native Rust/GPUI implementation backed by Zig. [Local scope and measurement rules](grove/README.md#storage-used-and-saved) apply across clients.
+**Working on Banian?** Hub owns Git hosting, the Zig core, CLI, APIs and storage adapters. All product UI belongs in [smithersai/banian](https://github.com/smithersai/banian), including browser and native. Start with [Banian agent guidance](grove/AGENTS.md), including for `zig/grove*` and the CLI. The [shipping web workspace](https://banian.ai/app/) defines UX and behavior. Validate on web first and match it in a separate native Rust/GPUI implementation backed by Zig. [Local scope and measurement rules](grove/README.md#storage-used-and-saved) apply across clients.
 
 ## Version Control
 

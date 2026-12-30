@@ -1,4 +1,4 @@
-name: Grove
+name: Banian
 on:
   pull_request:
   push:
@@ -156,11 +156,11 @@ jobs:
           version: 0.17.1
       - run: zig build grove -Doptimize=ReleaseSafe
       # Exercise this Hub revision against the real desktop consumer.
-      - name: Check out Grove UI
+      - name: Check out Banian UI
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          repository: smithersai/grove
-          ref: 024fd4b33eaf2d9d0892748702deba2aa98fdb03
+          repository: smithersai/banian
+          ref: f86af4ccbe16561393c4ee7a6249e067b23e570e
           path: grove-client
           persist-credentials: false
       - name: Rust unit tests and native bridge
