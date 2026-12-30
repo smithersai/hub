@@ -41,7 +41,7 @@ See [`docs/architecture.md`](docs/architecture.md) for the full technical design
 
 [Run the native Hub daemon](docs/zig.md) for local Git hosting, SFS reads, snapshots and peer sync. Use a fresh data directory. The native binary uses its own SQLite schema and runs independently of the Node and Worker entry points. The [S3 push log](docs/s3-push-log.md) has a separately tested [storage adapter](grove/cloud/README.md). The live daemon still stores its data in SQLite.
 
-[**Try Banian on Mac**](https://github.com/smithersai/banian/tree/main/desktop) to browse a local Git repository, edit a private copy, connect an MCP agent, discuss issues and run a sandbox by hand. The Rust GPUI app embeds [the Zig core from Hub](grove/README.md) and includes a CLI. The [website, browser and Mac UI](https://github.com/smithersai/banian) live in Banian. [SFS](https://github.com/smithersai/sfs) is a separate filesystem library.
+[**Try Banian on Mac**](https://github.com/smithersai/banian/tree/main/desktop) to browse a local Git repository, edit a private copy, connect an MCP agent, discuss issues and run a sandbox by hand. The Zig app built with zgpui embeds [the Zig core from Hub](grove/README.md) and includes a CLI. The [website, browser and Mac UI](https://github.com/smithersai/banian) live in Banian. [SFS](https://github.com/smithersai/sfs) is a separate filesystem library.
 
 ## Features
 

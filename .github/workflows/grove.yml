@@ -143,7 +143,7 @@ jobs:
       - run: npm run check && npm test
 
   mac:
-    name: GPUI linked to Zig
+    name: Banian with zgpui linked to the Hub core
     if: github.event_name != 'schedule'
     runs-on: macos-26
     timeout-minutes: 35
@@ -160,15 +160,15 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           repository: smithersai/banian
-          ref: f86af4ccbe16561393c4ee7a6249e067b23e570e
+          ref: 57402a9a3717daaf32795e6dd46e3a28d2565dcc
           path: grove-client
           persist-credentials: false
-      - name: Rust unit tests and native bridge
+      - name: Zig client tests and native bridge
         working-directory: grove-client/desktop
         env:
           GROVE_LIB_DIR: ${{ github.workspace }}/zig-out/lib
           GROVE_CLI: ${{ github.workspace }}/zig-out/bin/grove
         run: |
-          cargo fmt --check
-          cargo test --locked --features gpui_platform/runtime_shaders
-          cargo build --locked --features capture,gpui_platform/runtime_shaders
+          zig fmt --check build.zig build.zig.zon src
+          zig build test -Dcore="$GROVE_LIB_DIR/libgrove.a" --summary all
+          zig build -Dcapture=true -Dcore="$GROVE_LIB_DIR/libgrove.a"
