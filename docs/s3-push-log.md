@@ -1,6 +1,6 @@
 # Decision: S3 is the durable record of Git pushes
 
-**Accepted design for Hub.** The [Grove preview](../grove/cloud/README.md) implements the pack log, conditional S3 adapter and recovery interface with offline tests. The native Git server still needs to publish through this interface. Compaction and migration remain open. The current Cloudflare service uses R2 and Durable Object storage. This decision leaves the running service, existing repositories and credentials untouched.
+**Accepted design for Hub.** The [Grove preview](../grove/cloud/README.md) implements the pack log, conditional S3 adapter and recovery interface with offline tests. The [single-project Node host](../grove/cloud/README.md#single-project-git-host) uses this log for Git smart HTTP. The native Git server still needs to publish through this interface. Compaction and migration remain open. The current Cloudflare service uses R2 and Durable Object storage. This decision leaves the running service, existing repositories and credentials untouched.
 
 A successful push must survive the loss of every local Git cache. Hub will store the data needed to rebuild a repository in Amazon S3. A push can succeed only after S3 has both its data and a published index entry. A local disk write alone is insufficient.
 
