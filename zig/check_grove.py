@@ -211,6 +211,53 @@ def exercise(root):
         server.terminate()
         server.wait(timeout=10)
 
+    # Capture the exact sandbox input even when Docker is unavailable. Never execute
+    # the command or extract the tar onto the host.
+    captured = root / "input.tar"
+    docker = root / "docker"
+    docker.write_text('#!/bin/sh\nset -eu\n[ "$1" = run ]\ncat >"$CAPTURE"\n'
+                      "printf '000 00000000\\n'\n" 'cat "$CAPTURE"\n')
+    docker.chmod(0o755)
+    env.update(PATH=str(root) + os.pathsep + env["PATH"], CAPTURE=str(captured))
+    attrs = b"src/sample.bin export-ignore\nversion export-subst\n"
+    (repo / ".gitattributes").write_bytes(attrs)
+    version = b"object $Format:%H$\n"
+    (repo / "version").write_bytes(version)
+    script = src / "test executable"
+    script.write_bytes(b"#!/bin/sh\nexit 1\n")
+    script.chmod(0o755)
+    payload = bytes(range(256)) * 513
+    (src / "multi\tblock").write_bytes(payload)
+    git("add", ".gitattributes", "version", "src/test executable", "src/multi\tblock")
+    git("update-index", "--add", "--cacheinfo", "160000", git("rev-parse", "HEAD"), "module")
+    git("commit", "-qm", "Archive attributes")
+    (repo / ".git/info/attributes").write_text("README.md export-ignore\n")
+    (repo / "version").write_text("uncommitted")
+    cli("run", "--branch", "main", "--command", "false")
+    job = cli("state")["runs"][0]
+    assert job["status"] == "passed" and job["head"] == git("rev-parse", "HEAD"), job
+    with tarfile.open(captured, "r:") as tar:
+        assert tar.extractfile("version").read() == version
+        assert tar.extractfile(".gitattributes").read() == attrs
+        assert tar.extractfile("README.md").read() == b"# Example\nWelcome\n"
+        assert tar.extractfile("src/sample.bin").read() == b"\x00\x12"
+        assert tar.extractfile("src/hello.txt").read() == b"original\n"
+        assert tar.extractfile("src/multi\tblock").read() == payload
+        assert tar.getmember("module").isdir()
+        assert tar.getmember("src/test executable").mode & 0o111 == 0o111
+        assert tar.getmember("version").mode & 0o111 == 0
+        link = tar.getmember("outside")
+        assert link.issym() and link.linkname == str(root / "private")
+    captured.unlink()
+    with (repo / "large").open("wb") as f:
+        f.truncate(32 << 20)
+    git("add", "large")
+    git("commit", "-qm", "Too large once packaged")
+    cli("run", "--branch", "main", "--command", "false")
+    job = cli("state")["runs"][0]
+    assert job["status"] == "error" and "32 MiB" in job["log"] and not captured.exists(), job
+    print("PASS sandbox input preserves committed blobs, modes and symlinks and rejects oversized archives")
+
 
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="grove-check-") as scratch:

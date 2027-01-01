@@ -43,7 +43,7 @@ Choose the local path whenever possible. Every feature should disclose its prere
 | Optional [single-project Git host](cloud/README.md#single-project-git-host) | A trusted operator supplies a TLS proxy, Git, Node, a project policy, Hub signing key and scoped Amazon S3 access. Authenticated HTTP carries the chosen project's Git history. S3 receives the packs and ref transactions. | Clients can keep working locally offline. Hosting fails closed without storage. Test with the isolated Git client in `cloud/check_host.ts` and verify the deployed bucket and recovery separately. |
 | Optional Git sync | Opt into one branch at an HTTPS origin. Git credentials, commits and ref updates go to that origin. It need not be Banian Cloud. | Without a network keep local work. Reconnect to retry. [Device tests](../zig/check_grove_devices.py) simulate remote failures and divergence. |
 | Manual local run | Local Docker and preloaded image. A committed archive goes to an isolated local container. | Works offline once provisioned. Run the client tests with `GROVE_TEST_DOCKER=1`. Missing Docker must report an error without remote fallback. |
-| Optional hosted run | Explicitly configured trusted Cloudflare endpoint for remote execution. A Git archive and command leave this device. Logs and results return. | Network required for that job. Verify the [adapter tests](cloud/README.md) and test the chosen deployment separately. A deployment is distinct from a required Banian account. |
+| Optional hosted run | Explicitly configured trusted Cloudflare endpoint for remote execution. All tracked files at the selected commit and the command leave this device. Logs and results return. | Network required for that job. Verify the [adapter tests](cloud/README.md) and test the chosen deployment separately. A deployment is distinct from a required Banian account. |
 | Browser pairing and remote collaboration | A same-machine browser agent should pair directly without a Banian relay. Browser integration is owned by the web app. Separately hosted coordination would require its chosen service to transport authorized messages between machines. | Check the deployed web version separately. Verify same-device pairing with hosted access blocked before claiming support. Native pairing does not establish browser support or hosted team sync. |
 
 ## What is local
@@ -112,7 +112,7 @@ Sync is off by default. `grove sync --branch feature --enabled true` opts one br
 
 ## Manual CI
 
-Only an explicit owner CLI or API action starts a run. The app shows results. No triggers or workflow files are read. For local execution start Docker and preload `alpine:3.20`. The command runs in a new network-disabled container on the selected Git archive, with no bind mounts. Private edits are excluded. A missing Docker service records a run error.
+Only an explicit owner CLI or API action starts a run. The app shows results. No triggers or workflow files are read. For local execution start Docker and preload `alpine:3.20`. The command runs in a new network-disabled container with no bind mounts. Both local and hosted runs use the exact file bytes and executable bits from the selected commit, including files marked `export-ignore`. Git archive substitutions and checkout filters do not apply. Symlinks stay links and submodule directories stay empty. The input tar must fit in 32 MiB. Private edits and uncommitted files are excluded. A missing Docker service records a run error.
 
 ```sh
 grove run --location local --command 'test -f README.md && echo verified'
@@ -121,7 +121,7 @@ grove tab --tab runs
 
 The call waits for completion. Inspect the run ID in the response and `runs` in the workspace for the exit code and log. Other clients can see the running record. The local command limit is ten minutes. The 20 most recent runs can retain bounded archives. `grove run_changes --id 1` returns a base64 tar of the resulting workspace. Treat all paths and links as untrusted and inspect in isolation. Never extract over the original checkout.
 
-See [cloud adapters](cloud/README.md) for the preview endpoint. Sending a job to Cloudflare transfers a Git archive and command. It requires an explicitly configured endpoint.
+See [cloud adapters](cloud/README.md) for the preview endpoint. Sending a job to Cloudflare requires an explicitly configured endpoint and transfers the entire committed file snapshot and command. Check for sensitive files before you send a job, including paths normally omitted by `git archive`.
 
 ## Verification
 

@@ -238,7 +238,76 @@ fn attempt(a: h.Allocator, io: std.Io, repo: Str, args: []const Str, limit: usiz
 
 extern "c" fn getenv(name: [*:0]const u8) ?[*:0]const u8;
 
-fn run(a: h.Allocator, io: std.Io, repo: Str, args: []const Str, limit: usize, reader: bool, ms: i64) !?Str {
+/// Read the pinned tree and raw blobs, never the worktree or Git's export filters.
+/// The run owns the deadline. One batch reader serves every blob, one request
+/// at a time, so a full pipe cannot block both sides of the exchange.
+pub fn snapshotTar(a: h.Allocator, io: std.Io, repo: Str, head: Str, limit: usize) !Str {
+    if (!isHash(head)) return error.invalid_request;
+    const tree = try read(a, io, repo, &.{ "ls-tree", "-r", "-t", "-z", "--full-tree", head }, limit);
+    const cmd = try command(a, repo, &.{ "cat-file", "--batch" }, true);
+    var child = try std.process.spawn(io, .{
+        .argv = cmd.argv,
+        .environ_map = &cmd.env,
+        .stdin = .pipe,
+        .stdout = .pipe,
+        .stderr = .ignore,
+    });
+    defer child.kill(io);
+    var buffer: [8192]u8 = undefined;
+    var out = child.stdout.?.readerStreaming(io, &buffer);
+    var dest = std.Io.Writer.fixed(try a.alloc(u8, limit));
+    var tar: std.tar.Writer = .{ .underlying_writer = &dest };
+    var entries = std.mem.tokenizeScalar(u8, tree, 0);
+    while (entries.next()) |entry| {
+        const tab = std.mem.findScalar(u8, entry, '\t') orelse return error.git_failed;
+        const path = entry[tab + 1 ..];
+        if (path.len == 0 or !validPath(path)) return error.unsupported_path;
+        var meta = std.mem.tokenizeScalar(u8, entry[0..tab], ' ');
+        const mode = meta.next() orelse return error.git_failed;
+        const kind = meta.next() orelse return error.git_failed;
+        const oid = meta.next() orelse return error.git_failed;
+        if (meta.next() != null or !isHash(oid) or oid.len != head.len) return error.git_failed;
+        // Keep gitlinks as empty directories. Never populate submodules.
+        if ((eq(mode, "040000") and eq(kind, "tree")) or (eq(mode, "160000") and eq(kind, "commit"))) {
+            try tar.writeDir(path, .{ .mode = 0o755 });
+            continue;
+        }
+        if (!eq(kind, "blob") or !(eq(mode, "100644") or eq(mode, "100755") or eq(mode, "120000"))) return error.git_failed;
+
+        var request: [65]u8 = undefined;
+        try child.stdin.?.writeStreamingAll(io, try std.fmt.bufPrint(&request, "{s}\n", .{oid}));
+        const reader = &out.interface;
+        const header = try reader.takeDelimiterInclusive('\n');
+        var fields = std.mem.splitScalar(u8, header[0 .. header.len - 1], ' ');
+        if (!eq(fields.next() orelse "", oid) or !eq(fields.next() orelse "", "blob")) return error.git_failed;
+        const size = try std.fmt.parseUnsigned(usize, fields.next() orelse return error.git_failed, 10);
+        if (fields.next() != null) return error.git_failed;
+        if (eq(mode, "120000")) {
+            if (size == 0 or size > 4096) return error.unsupported_path;
+            const target = try reader.take(size);
+            if (std.mem.findScalar(u8, target, 0) != null) return error.unsupported_path;
+            try tar.writeLink(path, target, .{});
+        } else {
+            // Reserve the header and two end blocks. The fixed writer also
+            // bounds padding, directory entries and long-name extensions.
+            if (size > limit - dest.end -| 3 * 512) return error.object_too_large;
+            try tar.writeFileStream(path, size, reader, .{ .mode = if (eq(mode, "100755")) 0o755 else 0o644 });
+        }
+        if (try reader.takeByte() != '\n') return error.git_failed;
+    }
+    child.stdin.?.close(io);
+    child.stdin = null;
+    switch (try child.wait(io)) {
+        .exited => |code| if (code != 0) return error.git_failed,
+        else => return error.git_failed,
+    }
+    try tar.finishPedantically();
+    return dest.buffered();
+}
+
+const Command = struct { argv: []const Str, env: std.process.Environ.Map };
+
+fn command(a: h.Allocator, repo: Str, args: []const Str, reader: bool) !Command {
     if (repo.len == 0 or repo.len > 4096 or repo[0] != '/' or args.len == 0) return error.invalid_request;
     if (std.mem.findScalar(u8, repo, 0) != null) return error.invalid_request;
     for (args) |arg| if (std.mem.findScalar(u8, arg, 0) != null) return error.invalid_request;
@@ -260,9 +329,14 @@ fn run(a: h.Allocator, io: std.Io, repo: Str, args: []const Str, limit: usize, r
     // Older Git ignores GIT_NO_LAZY_FETCH. An empty list denies every transport.
     if (reader) try env.put("GIT_ALLOW_PROTOCOL", "");
 
+    return .{ .argv = argv.items, .env = env };
+}
+
+fn run(a: h.Allocator, io: std.Io, repo: Str, args: []const Str, limit: usize, reader: bool, ms: i64) !?Str {
+    const cmd = try command(a, repo, args, reader);
     const result = std.process.run(a, io, .{
-        .argv = argv.items,
-        .environ_map = &env,
+        .argv = cmd.argv,
+        .environ_map = &cmd.env,
         .stdout_limit = .limited(limit),
         .stderr_limit = .limited(64 << 10),
         .timeout = .{ .duration = .{ .raw = .fromMilliseconds(ms), .clock = .awake } },

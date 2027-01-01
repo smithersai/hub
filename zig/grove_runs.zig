@@ -16,7 +16,7 @@ const max_log = 64 << 10;
 const max_active = 4;
 const kept_archives = 20;
 const command_seconds = 600;
-/// Covers git archive, container start and result transfer as well as the command.
+/// Covers commit packaging, container start and result transfer as well as the command.
 const deadline_seconds = 660;
 
 const schema =
@@ -196,8 +196,8 @@ const Job = struct {
     }
 
     fn snapshot(job: *Job) !Result {
-        const input = git.exec(job.a, job.io, job.repo, &.{ "archive", "--format=tar", job.head }, max_archive) catch |err|
-            return job.fail("Git could not archive {s} within 32 MiB: {t}", .{ job.head, err });
+        const input = git.snapshotTar(job.a, job.io, job.repo, job.head, max_archive) catch |err|
+            return job.fail("Could not package the committed files at {s} within 32 MiB: {t}", .{ job.head, err });
         if (job.cloudflare) return job.cloud(input);
         return job.local(input);
     }
