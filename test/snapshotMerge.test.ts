@@ -157,3 +157,69 @@ describe("conflict reporting", () => {
       .toMatchObject({ ok: false, merged: [], conflicts: [{ path: "guide" }] })
   })
 })
+
+describe("compatibility of simultaneous edits", () => {
+  it("accepts exactly the triples with a consistent assignment preserving both sets of edits", () => {
+    // A slot's possible values are shared only within the model. The merge receives fresh copies.
+    type Slot = TreeEntry | undefined
+    type Tree = readonly [Slot, Slot, Slot]
+    const trees: Tree[] = []
+    const blocks = (entry: Slot) => entry !== undefined && entry.kind !== "dir"
+    const roots = [undefined, dir("p"), dir("p", 0o40700), file("p"), link("p", "x")]
+    const middles = [undefined, dir("p/q"), file("p/q"), link("p/q", "y")]
+    const leaves = [undefined, file("p/q/r"), file("p/q/r", "b"), link("p/q/r", "z")]
+    for (const root of roots) {
+      for (const mid of middles) {
+        for (const leaf of leaves) {
+          if (blocks(root) && (mid || leaf)) continue
+          if (blocks(mid) && leaf) continue
+          trees.push([root, mid, leaf])
+        }
+      }
+    }
+    expect(trees).toHaveLength(32)
+    const snapshot = (tree: Tree) => tree.flatMap(entry => (entry ? [{ ...entry }] : []))
+    const complete = ([root, mid, leaf]: Tree) =>
+      snapshot([root ?? (mid || leaf ? dir("p") : undefined), mid ?? (leaf ? dir("p/q") : undefined), leaf])
+
+    // Search all valid candidate trees, including those with implicit directories.
+    // An edit fixes its slot (even a deletion). Untouched slots retain the base value.
+    const check = (before: Tree, ours: Tree, theirs: Tree) => {
+      const witness = trees.find(candidate =>
+        candidate.every(
+          (value, i) =>
+            (ours[i] === before[i] || value === ours[i]) &&
+            (theirs[i] === before[i] || value === theirs[i]) &&
+            (ours[i] !== before[i] || theirs[i] !== before[i] || value === before[i])
+        )
+      )
+      const result = merge(snapshot(before), snapshot(ours), snapshot(theirs))
+      const context = `base=${trees.indexOf(before)}, ours=${trees.indexOf(ours)}, theirs=${trees.indexOf(theirs)}`
+      expect([result.ok, result.merged, result.conflicts.length > 0], context).toStrictEqual(
+        witness ? [true, complete(witness), false] : [false, [], true]
+      )
+    }
+    for (const before of trees) {
+      for (const ours of trees) {
+        for (const theirs of trees) check(before, ours, theirs)
+      }
+    }
+  })
+
+  it("reports a modified old child once and every new descendant blocked by the same replacement", () => {
+    const folder = dir("pkg", 0o40700)
+    const replacement = link("pkg", "archive")
+    const changed = file("pkg/old", "b")
+    const sub = dir("pkg/new")
+    const added = file("pkg/new/item")
+    expect(merge([folder, file("pkg/old")], [replacement], [added, changed, sub, folder])).toStrictEqual({
+      ok: false,
+      merged: [],
+      conflicts: [
+        { path: "pkg/old", reason: "modify-delete", ours: undefined, theirs: changed },
+        { path: "pkg", reason: "file-dir-conflict", ours: replacement, theirs: sub },
+        { path: "pkg", reason: "file-dir-conflict", ours: replacement, theirs: added }
+      ]
+    })
+  })
+})
